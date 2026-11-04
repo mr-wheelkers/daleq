@@ -82,11 +82,11 @@ type Lock struct {
 // Request is what a client submits.
 type Request struct {
 	Schema   int               `json:"schema,omitempty"`
-	Cmd      string            `json:"cmd"`               // run by the shell (sh -c / cmd /C)
-	Cwd      string            `json:"cwd,omitempty"`     // default: the client's directory
-	Env      map[string]string `json:"env,omitempty"`     // added to the daemon's environment
-	Kind     Kind              `json:"kind,omitempty"`    // default cpu
-	Weight   int               `json:"weight,omitempty"`  // CPU budget units (default 1); ignored for io
+	Cmd      string            `json:"cmd"`              // run by the shell (sh -c / cmd /C)
+	Cwd      string            `json:"cwd,omitempty"`    // default: the client's directory
+	Env      map[string]string `json:"env,omitempty"`    // added to the daemon's environment
+	Kind     Kind              `json:"kind,omitempty"`   // default cpu
+	Weight   int               `json:"weight,omitempty"` // CPU budget units (default 1); ignored for io
 	Priority int               `json:"priority,omitempty"`
 	Label    string            `json:"label,omitempty"`
 	Session  string            `json:"session,omitempty"` // the submitting agent's session, for display and callbacks
@@ -119,22 +119,22 @@ type Event struct {
 
 // Job is a request plus everything that happened to it.
 type Job struct {
-	Schema      int        `json:"schema"`
-	ID          string     `json:"id"`
-	Seq         int64      `json:"seq"`
-	Key         string     `json:"key"`
-	Fingerprint string     `json:"fingerprint,omitempty"`
-	Request     Request    `json:"request"`
-	State       State      `json:"state"`
-	SubmittedAt time.Time  `json:"submitted_at"`
-	StartedAt   *time.Time `json:"started_at,omitempty"`
-	ReadyAt     *time.Time `json:"ready_at,omitempty"`
-	FinishedAt  *time.Time `json:"finished_at,omitempty"`
-	ExitCode    *int       `json:"exit_code,omitempty"`
-	KillReason  string     `json:"kill_reason,omitempty"`
-	SupervisorPID int      `json:"supervisor_pid,omitempty"`
-	CancelRequested bool   `json:"cancel_requested,omitempty"`
-	Events      []Event    `json:"events"`
+	Schema          int        `json:"schema"`
+	ID              string     `json:"id"`
+	Seq             int64      `json:"seq"`
+	Key             string     `json:"key"`
+	Fingerprint     string     `json:"fingerprint,omitempty"`
+	Request         Request    `json:"request"`
+	State           State      `json:"state"`
+	SubmittedAt     time.Time  `json:"submitted_at"`
+	StartedAt       *time.Time `json:"started_at,omitempty"`
+	ReadyAt         *time.Time `json:"ready_at,omitempty"`
+	FinishedAt      *time.Time `json:"finished_at,omitempty"`
+	ExitCode        *int       `json:"exit_code,omitempty"`
+	KillReason      string     `json:"kill_reason,omitempty"`
+	SupervisorPID   int        `json:"supervisor_pid,omitempty"`
+	CancelRequested bool       `json:"cancel_requested,omitempty"`
+	Events          []Event    `json:"events"`
 }
 
 // AddEvent appends a timestamped history line.
@@ -163,6 +163,6 @@ type View struct {
 	LogSize      int64      `json:"log_size"`
 	LastOutputAt *time.Time `json:"last_output_at,omitempty"`
 	DurationSec  *float64   `json:"duration_sec,omitempty"`
-	Tail         string     `json:"tail,omitempty"` // last lines of output, on finished jobs
+	Tail         string     `json:"tail,omitempty"`     // last lines of output, on finished jobs
 	Attached     bool       `json:"attached,omitempty"` // submit matched an existing job by key
 }

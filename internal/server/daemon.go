@@ -26,15 +26,15 @@ import (
 
 // Config of the daemon, from config.json in taskd's home; zero values take the defaults.
 type Config struct {
-	CPUBudget        int `json:"cpu_budget,omitempty"`         // weight units of CPU jobs at once; default: cores
-	IOSlots          int `json:"io_slots,omitempty"`           // IO jobs at once; default 32
-	AgingMinutes     int `json:"aging_minutes,omitempty"`      // +1 priority per this many minutes queued; default 5
-	StarvationMin    int `json:"starvation_minutes,omitempty"` // a CPU job blocked this long stops back-filling; default 10
-	MaxTimeoutSec    int `json:"max_timeout_sec,omitempty"`    // cap on any job's timeout; default 6h
-	ReuseHours       int `json:"reuse_hours,omitempty"`        // a success is reused by key for this long; default 24
-	RetainDays       int `json:"retain_days,omitempty"`        // finished jobs and logs are pruned after; default 7
-	PollMillis       int `json:"poll_millis,omitempty"`        // how often supervisors' status is read; default 500
-	OrphanGraceSec   int `json:"orphan_grace_sec,omitempty"`   // a started job without a live supervisor after this is orphaned; default 10
+	CPUBudget      int `json:"cpu_budget,omitempty"`         // weight units of CPU jobs at once; default: cores
+	IOSlots        int `json:"io_slots,omitempty"`           // IO jobs at once; default 32
+	AgingMinutes   int `json:"aging_minutes,omitempty"`      // +1 priority per this many minutes queued; default 5
+	StarvationMin  int `json:"starvation_minutes,omitempty"` // a CPU job blocked this long stops back-filling; default 10
+	MaxTimeoutSec  int `json:"max_timeout_sec,omitempty"`    // cap on any job's timeout; default 6h
+	ReuseHours     int `json:"reuse_hours,omitempty"`        // a success is reused by key for this long; default 24
+	RetainDays     int `json:"retain_days,omitempty"`        // finished jobs and logs are pruned after; default 7
+	PollMillis     int `json:"poll_millis,omitempty"`        // how often supervisors' status is read; default 500
+	OrphanGraceSec int `json:"orphan_grace_sec,omitempty"`   // a started job without a live supervisor after this is orphaned; default 10
 }
 
 func (c Config) withDefaults() Config {
@@ -63,8 +63,10 @@ type Daemon struct {
 	Paths  store.Paths
 	Config Config
 	Launch Launcher
-	Now    func() time.Time
-	Logf   func(format string, args ...any)
+	// SignalSupervisor nudges a supervisor to cancel (it also polls its cancel file). Default proc.Signal.
+	SignalSupervisor func(pid int)
+	Now              func() time.Time
+	Logf             func(format string, args ...any)
 
 	mu      sync.Mutex
 	jobs    map[string]*model.Job
@@ -83,7 +85,7 @@ func New(paths store.Paths, cfg Config, launch Launcher) (*Daemon, error) {
 	if err := paths.Ensure(); err != nil {
 		return nil, err
 	}
-	d := &Daemon{Paths: paths, Config: cfg.withDefaults(), Launch: launch, Now: time.Now,
+	d := &Daemon{Paths: paths, Config: cfg.withDefaults(), Launch: launch, SignalSupervisor: proc.Signal, Now: time.Now,
 		Logf: func(string, ...any) {}, jobs: map[string]*model.Job{}, changed: make(chan struct{}),
 		live: map[string]*liveInfo{}, stop: make(chan struct{})}
 	jobs, problems := paths.LoadAll()
@@ -636,7 +638,7 @@ func (d *Daemon) Cancel(ref string) (model.View, error) {
 			j.CancelRequested = true
 			j.AddEvent(now, "cancel requested")
 			_ = os.WriteFile(d.Paths.Cancel(j.ID), nil, 0o644)
-			proc.Signal(j.SupervisorPID)
+			d.SignalSupervisor(j.SupervisorPID)
 			d.saveLocked(j)
 			d.notifyLocked()
 		}
@@ -679,11 +681,11 @@ func (d *Daemon) Wait(ref string, maxWait time.Duration, untilReady bool) (model
 
 // LogChunk is a slice of a job's output.
 type LogChunk struct {
-	Text       string `json:"text"`
-	Offset     int64  `json:"offset"`
-	NextOffset int64  `json:"next_offset"`
-	Size       int64  `json:"size"`
-	EOF        bool   `json:"eof"` // the job is finished and everything has been read
+	Text       string      `json:"text"`
+	Offset     int64       `json:"offset"`
+	NextOffset int64       `json:"next_offset"`
+	Size       int64       `json:"size"`
+	EOF        bool        `json:"eof"` // the job is finished and everything has been read
 	State      model.State `json:"state"`
 }
 

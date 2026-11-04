@@ -134,8 +134,17 @@ func Run(paths store.Paths, id string, opt Options) error {
 		return fail(fmt.Errorf("open log: %w", err))
 	}
 	defer logf.Close()
+	var mu sync.Mutex
+	endsWithNewline := true
 	note := func(format string, args ...any) {
-		fmt.Fprintf(logf, "\n[taskd %s] %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
+		mu.Lock()
+		defer mu.Unlock()
+		prefix := ""
+		if !endsWithNewline {
+			prefix = "\n"
+		}
+		fmt.Fprintf(logf, "%s[taskd %s] %s\n", prefix, time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
+		endsWithNewline = true
 	}
 
 	cmd := proc.Shell(spec.Cmd)
@@ -163,7 +172,6 @@ func Run(paths store.Paths, id string, opt Options) error {
 	pid := cmd.Process.Pid
 	st.ChildPID = pid
 
-	var mu sync.Mutex
 	lastOutput := time.Now()
 	st.LastOutputAt = ptrTime(lastOutput.UTC())
 	_ = store.WriteJSON(paths.Status(id), st)
@@ -175,8 +183,9 @@ func Run(paths store.Paths, id string, opt Options) error {
 		for {
 			n, err := pr.Read(buf)
 			if n > 0 {
-				_, _ = logf.Write(buf[:n])
 				mu.Lock()
+				_, _ = logf.Write(buf[:n])
+				endsWithNewline = buf[n-1] == '\n'
 				lastOutput = time.Now()
 				m.feed(buf[:n])
 				mu.Unlock()
@@ -291,7 +300,6 @@ loop:
 	default:
 		st.State = model.Failed
 	}
-	note("exit %d, %s", code, st.State)
 	return store.WriteJSON(paths.Status(id), st)
 }
 
@@ -325,4 +333,3 @@ func buildEnv(extra map[string]string) []string {
 	}
 	return env
 }
-

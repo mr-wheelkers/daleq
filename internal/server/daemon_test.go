@@ -1,0 +1,294 @@
+//go:build !windows
+
+package server
+
+import (
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/store"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/supervisor"
+)
+
+// inProcess runs supervisors as goroutines; the "supervisor pid" is ours, so it always looks alive.
+func inProcess(paths store.Paths, id string) (int, error) {
+	go func() {
+		opt := supervisor.Options{Tick: 20 * time.Millisecond, KillGrace: 300 * time.Millisecond, StatusEvery: 50 * time.Millisecond, DrainTimeout: time.Second}
+		_ = supervisor.Run(paths, id, opt)
+	}()
+	return os.Getpid(), nil
+}
+
+func newDaemon(t *testing.T, cfg Config) *Daemon {
+	t.Helper()
+	if cfg.PollMillis == 0 {
+		cfg.PollMillis = 30
+	}
+	d, err := New(store.Paths{Root: t.TempDir()}, cfg, inProcess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.SignalSupervisor = func(int) {} // the "supervisor" is this test process
+	d.Start()
+	t.Cleanup(func() {
+		for _, v := range d.List(0, true) {
+			if v.State.Active() {
+				d.Cancel(v.ID)
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+		d.Stop()
+	})
+	return d
+}
+
+func req(t *testing.T, cmd string) model.Request {
+	return model.Request{Cmd: cmd, Cwd: t.TempDir(), Key: "-"}
+}
+
+func waitDone(t *testing.T, d *Daemon, id string) model.View {
+	t.Helper()
+	v, err := d.Wait(id, 20*time.Second, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !v.State.Terminal() {
+		t.Fatalf("%s still %s", id, v.State)
+	}
+	return v
+}
+
+func TestSubmitRunWaitWithTimestampsAndTail(t *testing.T) {
+	d := newDaemon(t, Config{})
+	v, err := d.Submit(req(t, "echo hello; echo world"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v = waitDone(t, d, v.ID)
+	if v.State != model.Succeeded || v.ExitCode == nil || *v.ExitCode != 0 {
+		t.Fatalf("%+v", v.Job)
+	}
+	if v.StartedAt == nil || v.FinishedAt == nil || v.FinishedAt.Before(*v.StartedAt) || v.StartedAt.Before(v.SubmittedAt) {
+		t.Fatal("timestamps")
+	}
+	if !strings.Contains(v.Tail, "hello\nworld") {
+		t.Fatalf("tail %q", v.Tail)
+	}
+	last := v.Events[len(v.Events)-1].What
+	if !strings.HasPrefix(last, "finished: succeeded") {
+		t.Fatal(last)
+	}
+	// Survives a daemon restart: the record is on disk.
+	d2, err := New(d.Paths, Config{}, inProcess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := d2.Status(v.ID)
+	if err != nil || v2.State != model.Succeeded || v2.FinishedAt == nil {
+		t.Fatalf("%v %+v", err, v2.Job)
+	}
+}
+
+func TestWaitIsBounded(t *testing.T) {
+	d := newDaemon(t, Config{})
+	v, _ := d.Submit(req(t, "sleep 5"))
+	start := time.Now()
+	v, err := d.Wait(v.ID, 300*time.Millisecond, false)
+	if err != nil || v.State.Terminal() || time.Since(start) > 2*time.Second {
+		t.Fatalf("%v %s after %s", err, v.State, time.Since(start))
+	}
+	if v.State.ExitCode() != model.StillRunning {
+		t.Fatal(v.State)
+	}
+}
+
+func TestIdempotentResubmitAttachesAndForceReruns(t *testing.T) {
+	d := newDaemon(t, Config{})
+	dir := t.TempDir()
+	r := model.Request{Cmd: "sleep 0.5; echo once", Cwd: dir}
+	a, _ := d.Submit(r)
+	b, _ := d.Submit(r)
+	if !b.Attached || b.ID != a.ID {
+		t.Fatalf("active resubmit should attach: %s vs %s", a.ID, b.ID)
+	}
+	waitDone(t, d, a.ID)
+	c, _ := d.Submit(r)
+	if !c.Attached || c.ID != a.ID {
+		t.Fatal("a finished success should be reused")
+	}
+	r.Force = true
+	e, _ := d.Submit(r)
+	if e.Attached || e.ID == a.ID {
+		t.Fatal("force reruns")
+	}
+	waitDone(t, d, e.ID)
+	// By key: status, cancel and wait accept it.
+	s, err := d.Status(a.Key)
+	if err != nil || s.ID != e.ID {
+		t.Fatalf("key resolves to the latest: %v %s", err, s.ID)
+	}
+	// A failed run is not reused.
+	f := model.Request{Cmd: "exit 3", Cwd: dir, Key: "flaky"}
+	g, _ := d.Submit(f)
+	waitDone(t, d, g.ID)
+	h, _ := d.Submit(f)
+	if h.Attached {
+		t.Fatal("failures rerun")
+	}
+}
+
+func TestCPUBudgetAndWeights(t *testing.T) {
+	d := newDaemon(t, Config{CPUBudget: 2})
+	heavy, _ := d.Submit(model.Request{Cmd: "sleep 1", Cwd: t.TempDir(), Key: "-", Weight: 2})
+	light, _ := d.Submit(req(t, "true"))
+	io, _ := d.Submit(model.Request{Cmd: "true", Cwd: t.TempDir(), Key: "-", Kind: model.IO})
+	time.Sleep(200 * time.Millisecond)
+	if s, _ := d.Status(light.ID); s.State != model.Queued || s.Position == nil {
+		t.Fatalf("light should wait for the heavy job: %s", s.State)
+	}
+	if s := waitDone(t, d, io.ID); s.State != model.Succeeded {
+		t.Fatal("IO jobs do not use the CPU budget")
+	}
+	waitDone(t, d, heavy.ID)
+	if s := waitDone(t, d, light.ID); s.State != model.Succeeded {
+		t.Fatal(s.State)
+	}
+}
+
+func TestExclusiveAndSharedLocks(t *testing.T) {
+	d := newDaemon(t, Config{CPUBudget: 8})
+	lock := func(mode model.LockMode) []model.Lock { return []model.Lock{{Name: "node_modules", Mode: mode}} }
+	r1 := model.Request{Cmd: "sleep 0.6", Cwd: t.TempDir(), Key: "-", Locks: lock(model.Shared)}
+	r2 := r1
+	r3 := model.Request{Cmd: "true", Cwd: t.TempDir(), Key: "-", Locks: lock(model.Exclusive)}
+	a, _ := d.Submit(r1)
+	b, _ := d.Submit(r2)
+	c, _ := d.Submit(r3)
+	time.Sleep(200 * time.Millisecond)
+	sa, _ := d.Status(a.ID)
+	sb, _ := d.Status(b.ID)
+	sc, _ := d.Status(c.ID)
+	if sa.State != model.Running || sb.State != model.Running || sc.State != model.Queued {
+		t.Fatalf("shared together, exclusive waits: %s %s %s", sa.State, sb.State, sc.State)
+	}
+	vc := waitDone(t, d, c.ID)
+	va := waitDone(t, d, a.ID)
+	if vc.StartedAt.Before(*va.FinishedAt) {
+		t.Fatal("exclusive started before the shared holder finished")
+	}
+}
+
+func TestPriorityAndAging(t *testing.T) {
+	d := newDaemon(t, Config{CPUBudget: 1, AgingMinutes: 1})
+	clock := time.Now()
+	var mu sync.Mutex
+	d.Now = func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+	blocker, _ := d.Submit(req(t, "sleep 0.5"))
+	old, _ := d.Submit(model.Request{Cmd: "true", Cwd: t.TempDir(), Key: "-", Priority: 0})
+	mu.Lock()
+	clock = clock.Add(3 * time.Minute) // `old` has aged 3 points
+	mu.Unlock()
+	urgent, _ := d.Submit(model.Request{Cmd: "true", Cwd: t.TempDir(), Key: "-", Priority: 2})
+	if s, _ := d.Status(old.ID); s.Position == nil || *s.Position != 0 {
+		t.Fatalf("aged job should be first: %+v", s.Position)
+	}
+	waitDone(t, d, blocker.ID)
+	vo := waitDone(t, d, old.ID)
+	vu := waitDone(t, d, urgent.ID)
+	if vu.Seq < vo.Seq || vu.StartedAt.Before(*vo.StartedAt) {
+		t.Fatal("aging should have put the old job first")
+	}
+}
+
+func TestCancelQueuedRunningAndByKey(t *testing.T) {
+	d := newDaemon(t, Config{CPUBudget: 1})
+	run, _ := d.Submit(req(t, "sleep 30"))
+	queued, _ := d.Submit(model.Request{Cmd: "true", Cwd: t.TempDir(), Key: "later"})
+	if v, _ := d.Cancel("later"); v.State != model.Cancelled || v.ID != queued.ID {
+		t.Fatalf("cancel by key: %s", v.State)
+	}
+	time.Sleep(100 * time.Millisecond)
+	d.Cancel(run.ID)
+	v := waitDone(t, d, run.ID)
+	if v.State != model.Cancelled || v.FinishedAt == nil {
+		t.Fatal(v.State)
+	}
+}
+
+func TestWatchdogStatesReachTheJob(t *testing.T) {
+	d := newDaemon(t, Config{})
+	zero := 1
+	idle, _ := d.Submit(model.Request{Cmd: "sleep 30", Cwd: t.TempDir(), Key: "-", IdleTimeoutSec: &zero})
+	to, _ := d.Submit(model.Request{Cmd: "while :; do echo x; sleep 0.1; done", Cwd: t.TempDir(), Key: "-", TimeoutSec: 1})
+	fail, _ := d.Submit(model.Request{Cmd: "echo 'npm ERR! broken'; sleep 30", Cwd: t.TempDir(), Key: "-", FailOn: "npm ERR!"})
+	if v := waitDone(t, d, idle.ID); v.State != model.IdleKilled || v.State.ExitCode() != 3 {
+		t.Fatal(v.State)
+	}
+	if v := waitDone(t, d, to.ID); v.State != model.TimedOut {
+		t.Fatal(v.State)
+	}
+	if v := waitDone(t, d, fail.ID); v.State != model.Failed || !strings.Contains(v.KillReason, "npm ERR") {
+		t.Fatal(v.State, v.KillReason)
+	}
+}
+
+func TestReadyOnAndWaitUntilReady(t *testing.T) {
+	d := newDaemon(t, Config{})
+	v, _ := d.Submit(model.Request{Cmd: "sleep 0.2; echo 'Listening on http://localhost:3000'; sleep 30", Cwd: t.TempDir(),
+		Key: "-", Kind: model.IO, ReadyOn: "Listening on"})
+	r, err := d.Wait(v.ID, 10*time.Second, true)
+	if err != nil || r.State != model.Ready || r.ReadyAt == nil {
+		t.Fatalf("%v %s", err, r.State)
+	}
+}
+
+func TestLogsByOffsetAndTail(t *testing.T) {
+	d := newDaemon(t, Config{})
+	v, _ := d.Submit(req(t, "for i in 1 2 3 4 5; do echo line$i; done"))
+	waitDone(t, d, v.ID)
+	c, err := d.Logs(v.ID, 0, 12, 0)
+	if err != nil || c.Text != "line1\nline2\n" || c.NextOffset != 12 || c.EOF {
+		t.Fatalf("%v %+v", err, c)
+	}
+	c2, _ := d.Logs(v.ID, c.NextOffset, 0, 0)
+	if !strings.HasPrefix(c2.Text, "line3\nline4\nline5\n") || !c2.EOF {
+		t.Fatalf("%+v", c2)
+	}
+	tail, _ := d.Logs(v.ID, 0, 0, 2)
+	if !strings.Contains(tail.Text, "line5") || strings.Contains(tail.Text, "line3") {
+		t.Fatalf("%q", tail.Text)
+	}
+}
+
+func TestOrphanedWhenSupervisorVanishes(t *testing.T) {
+	p := store.Paths{Root: t.TempDir()}
+	gone := func(store.Paths, string) (int, error) { return 999999, nil } // no such process, writes no status
+	d, _ := New(p, Config{PollMillis: 30, OrphanGraceSec: 1}, gone)
+	d.Start()
+	defer d.Stop()
+	v, _ := d.Submit(req(t, "true"))
+	v = waitDone(t, d, v.ID)
+	if v.State != model.Orphaned || v.State.ExitCode() != 4 {
+		t.Fatal(v.State)
+	}
+}
+
+func TestBadRequests(t *testing.T) {
+	d := newDaemon(t, Config{})
+	for _, r := range []model.Request{
+		{Cmd: "", Cwd: t.TempDir()},
+		{Cmd: "true", Cwd: "relative"},
+		{Cmd: "true", Cwd: "/nonexistent-dir-xyz"},
+		{Cmd: "true", Cwd: t.TempDir(), Kind: "gpu"},
+		{Cmd: "true", Cwd: t.TempDir(), FailOn: "("},
+		{Cmd: "true", Cwd: t.TempDir(), Schema: 99},
+	} {
+		if _, err := d.Submit(r); err == nil {
+			t.Errorf("accepted %+v", r)
+		}
+	}
+}
