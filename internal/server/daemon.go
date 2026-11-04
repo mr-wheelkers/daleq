@@ -471,6 +471,9 @@ func (d *Daemon) startLocked(j *model.Job, now time.Time) bool {
 	r := j.Request
 	spec := supervisor.Spec{Cmd: r.Cmd, Cwd: r.Cwd, Env: r.Env, TimeoutSec: r.TimeoutSec, IdleTimeoutSec: *r.IdleTimeoutSec,
 		FailOn: r.FailOn, ReadyOn: r.ReadyOn, Path: r.Path, Plugin: r.Plugin, Args: r.Args}
+	if r.Plugin != "" {
+		spec.PluginConfig = d.Config.Plugins[r.Plugin]
+	}
 	for _, sl := range j.Slots {
 		spec.Slots = append(spec.Slots, plugin.Slot{Pool: sl.Pool, Index: sl.Index})
 	}

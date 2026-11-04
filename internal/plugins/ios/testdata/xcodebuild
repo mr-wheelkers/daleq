@@ -1,0 +1,77 @@
+#!/bin/bash
+# Fake xcodebuild for simq's tests. State and behaviour live in $FAKE_STATE:
+#   builds, tests        one line appended per invocation (args)
+#   build-fail           exists → build-for-testing fails
+#   test-mode            pass (default) | fail | noresult | hang
+#   build-seconds, test-seconds   how long each step sleeps
+#   active-<udid>        exists while a test run uses that destination; a second run on it = clash
+#   fail-class           e.g. FakeTests/B: runs selecting it fail (for sharding)
+#   enumerations         one line per -enumerate-tests
+set -u
+S="${FAKE_STATE:?FAKE_STATE not set}"
+mkdir -p "$S"
+num() { [ -f "$S/$1" ] && cat "$S/$1" || echo 0; }
+action="${1:-}"
+case "$action" in
+  -version) printf 'Xcode 26.6\nBuild version FAKE26\n'; exit 0 ;;
+esac
+dd="" bundle="" dest="" enumout="" args="$*"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -derivedDataPath) dd="$2"; shift ;;
+    -resultBundlePath) bundle="$2"; shift ;;
+    -destination) dest="$2"; shift ;;
+    -test-enumeration-output-path) enumout="$2"; shift ;;
+  esac
+  shift
+done
+case "$action" in
+  build-for-testing)
+    echo "$(date +%s) $args" >> "$S/builds"
+    src() { find . -name '*.swift' -type f -exec cat {} + 2>/dev/null | (shasum 2>/dev/null || sha1sum); }
+    before="$(src)"
+    sleep "$(num build-seconds)"
+    # The sources must not change while a build reads them.
+    [ "$(src)" = "$before" ] || echo "$PWD" >> "$S/source-changed-during-build"
+    if [ -f "$S/build-fail" ]; then echo "/src/App.swift:3:1: error: fake build error"; exit 65; fi
+    mkdir -p "$dd/Build/Products"
+    cat > "$dd/Build/Products/Fake_iphonesimulator26.5-arm64.xctestrun" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>TestConfigurations</key><array><dict><key>TestTargets</key><array>
+    <dict><key>BlueprintName</key><string>FakeTests</string><key>IsUITestBundle</key><false/></dict>
+    <dict><key>BlueprintName</key><string>FakeUITests</string><key>IsUITestBundle</key><true/></dict>
+  </array></dict></array>
+  <key>__xctestrun_metadata__</key><dict><key>FormatVersion</key><integer>2</integer></dict>
+</dict></plist>
+PLIST
+    echo "** TEST BUILD SUCCEEDED **"; exit 0 ;;
+  test-without-building)
+    if [ -n "$enumout" ]; then
+      # Fake test list: FakeTests/A…D (one or two tests each), FakeUITests/UI.
+      echo "$args" >> "$S/enumerations"
+      printf '{"errors":[],"values":[{"testPlan":"Fake","disabledTests":[],"enabledTests":[%s]}]}\n' \
+        '{"identifier":"FakeTests/A/test1()"},{"identifier":"FakeTests/A/test2()"},{"identifier":"FakeTests/B/test1()"},{"identifier":"FakeTests/C/test1()"},{"identifier":"FakeTests/D/test1()"},{"identifier":"FakeUITests/UI/testLaunch()"}' > "$enumout"
+      exit 0
+    fi
+    echo "$(date +%s) $args" >> "$S/tests"
+    udid="${dest##*id=}"
+    if [ -f "$S/active-$udid" ]; then echo clash >> "$S/clashes"; fi
+    touch "$S/active-$udid"
+    trap 'rm -f "$S/active-$udid"; echo "$(date +%s)" >> "$S/test-ends"' EXIT
+    mode="$(cat "$S/test-mode" 2>/dev/null || echo pass)"
+    # fail-class: fail only the runs that select that class.
+    if [ -f "$S/fail-class" ] && grep -q -- "-only-testing:$(cat "$S/fail-class")" <<<"$args"; then mode=fail; fi
+    if [ "$mode" = hang ]; then sleep 1000; fi
+    sleep "$(num test-seconds)"
+    [ "$mode" = noresult ] && { echo "Testing failed: (ipc/mig) server died"; exit 70; }
+    mkdir -p "$bundle"
+    if [ "$mode" = fail ]; then
+      echo '{"result":"Failed","passedTests":3,"failedTests":1,"skippedTests":0,"totalTestCount":4,"testFailures":[{"testName":"testBad()","targetName":"FakeTests","testIdentifierString":"FakeTests/testBad()","failureText":"XCTAssertEqual failed: (1) is not equal to (2)"}]}' > "$bundle/summary.json"
+      echo "** TEST EXECUTE FAILED **"; exit 65
+    fi
+    echo '{"result":"Passed","passedTests":4,"failedTests":0,"skippedTests":0,"totalTestCount":4,"testFailures":[]}' > "$bundle/summary.json"
+    echo "** TEST EXECUTE SUCCEEDED **"; exit 0 ;;
+esac
+echo "fake xcodebuild: unsupported $action" >&2; exit 64

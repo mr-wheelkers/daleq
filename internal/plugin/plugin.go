@@ -100,7 +100,8 @@ type ExecOptions struct {
 	Timeout     time.Duration // 0 = no limit beyond the job's own
 	IdleTimeout time.Duration // 0 = the job's default
 	FailOn      string
-	Capture     bool // also return the output (it always goes to output.log)
+	Capture     bool // also return the output
+	Quiet       bool // keep the output out of output.log (e.g. machine-readable output that is parsed)
 }
 
 // ExecResult is the outcome of one step.
@@ -130,6 +131,8 @@ type Env interface {
 	Logf(format string, args ...any)
 	// Cancelled reports whether the job is being cancelled.
 	Cancelled() bool
+	// Config is the plugin's section of taskd's config.json ("plugins": {"<name>": …}); may be empty.
+	Config() json.RawMessage
 }
 
 // Status is the normalised outcome of a plugin job.

@@ -40,45 +40,48 @@ Still open in phase 1, in order:
 3. Output size cap per job (rotate or truncate `output.log` beyond e.g. 200 MB, keeping head and tail).
 4. Optional launchd/systemd units for people who want the daemon always on (auto-start covers the rest).
 
-## Phase 2 — plugin protocol and resource pools
+## Phase 2 — plugin protocol and resource pools ✅ (branch `phase2-plugins`)
 
-- **A plugin** is a Go package compiled into `taskd`. One binary keeps install and versioning simple. It
-  registers:
-  - a name and the job types it runs (`ios.test`, `android.test`, `qemu.run`)
-  - the resource pools it provides (`sim`, `avd`, `vm`)
-  - a config schema
-  - hooks: `Provision(pool)`, `Run(job, lease) → events`, `Heal(resource)`, `Doctor()`, `Prune()`
-- **Resource pools.** Slots have a state: `ready | busy | dirty | broken`.
-  - A job declares what it needs (`resources: {sim: 1}`), and the scheduler leases a slot alongside the
-    CPU/IO budget and the locks.
-  - A timeout, idle kill or infrastructure failure marks the slot `dirty`, and the plugin's `Heal` runs before
-    the slot is reused.
-  - Repeated heal failures mark it `broken`, and `doctor` warns.
-- **Plugin runs go through the same supervisor.** The plugin's steps are commands with watchdogs, plus structured
-  events (phase, progress, artifact, result) written to `events.jsonl` next to `output.log`. Idle detection
-  counts events as activity.
-- **Normalised result** fields: `status`, `exit_code`, `summary`, `failures[]` (id, message, attachments),
-  `artifacts{}`, `timings{}`. MCP returns them, and the CLI prints them.
+Done:
+- **`internal/plugin`.** Plugins register a name, pools, `Prepare` (at submit: args, resources, locks, weight,
+  timeout), `Run` and `Heal`.
+- **Plugin execution in the supervisor.** `Run` gets an `Env` whose `Exec` runs each step as a watched command
+  in the job's log. `Phase`, `Logf`, `Cancelled` and `Config` are available. The job's wall clock bounds
+  everything (it is the context deadline), and panics become infrastructure errors.
+- **Result.** It is stored as `result.json` and folded into the job (`status`, `summary`, `counts`,
+  `failures[]`, `errors[]`, `artifacts`, `timings`). Exit codes follow simq: 2 = build failed.
+- **Pools.** The scheduler leases ready slots next to the CPU/IO budget and locks, and starving jobs reserve
+  the pool. A timeout, idle kill, cancel, orphan or infrastructure error leaves the slot dirty, and a heal job
+  (priority 1000) runs before reuse. After 3 failed heals the slot is broken. Slot state survives restarts:
+  slots that were busy or healing become dirty.
+- **CLI and MCP.** CLI: `--plugin/--args`, `taskd pools`. MCP: `plugin`/`args`, plus `phase`/`slots`/`result`
+  in summaries.
 
-## Phase 3 — iOS plugin (port of simq to Go)
+Open: child jobs (`Result.Children`) for fan-out, which iOS sharding needs.
 
-- **Port:**
-  - fingerprint / build-skip stamps
-  - `build-for-testing` into per-project DerivedData, with an exclusive build lock and shared test locks
-    (taskd locks)
-  - `test-without-building` from an APFS clone of the products
-  - xcresult summary, failures, attachments
-  - per-class durations and sharding (a parent job fans out child jobs)
-  - snapshot checkouts
-- **Simulators become the `sim` pool.** The golden simulator plus clones is `Provision`, and
-  reboot → erase → reclone is `Heal`. Only `simq-*` devices are ever touched.
-- **Compatibility:**
-  - `.simq.toml` keeps working
-  - `simq submit/wait/status/log/cancel` stays as a thin alias for `taskd submit --plugin ios`, with the same
-    exit codes
-  - the simq skill becomes part of the taskd plugin
-- **Port the tests too:** the fake `xcodebuild`/`xcrun` shims and the FaultApp fixture. Develop on the Mac,
-  since nothing here runs in the cloud.
+## Phase 3 — iOS plugin (port of simq to Go) ✅ first cut (branch `phase2-plugins`)
+
+Done in `internal/plugins/ios`, tested on Linux against simq's fake `xcodebuild`/`xcrun` shims:
+- `.simq.toml` and autodetection, plus a source fingerprint (git tree + diff + untracked; mtime walk
+  elsewhere)
+- build stamps per DerivedData, so an unchanged tree skips the build
+- a shared/exclusive project build lock and a global build slot, taken by polling so waiting stays cancellable
+  and bounded
+- `build-for-testing`, then tests from a copy of the products (APFS clone on macOS)
+- `test-without-building` with parallel testing off and per-test allowances
+- xcresult summary, failures with exported attachments, recorded per-class durations
+- one in-job retry after a simulator reboot when a run yields no results
+- the `sim` pool: golden simulator + clones `simq-N`, and heal = reboot → erase → re-clone (→
+  CoreSimulatorService restart if allowed). Only `simq-*` devices are touched.
+- idle watchdog on every xcodebuild step (default max(900 s, test_timeout + 300 s)), timeouts as results
+
+Still open:
+1. **Run it on the Mac against a real project** (nothing here has touched real Xcode or simulators). Compare
+   with simq on the same project.
+2. Sharding: needs child jobs (phase 2 open item). The planner is already ported.
+3. Snapshot mode (build a sha + patch in a plugin-owned checkout shared by worktrees).
+4. `simq` CLI alias (`simq submit` → `taskd submit --plugin ios`, same flags and exit codes) and the merged
+   skill, then retire simq's broker and workers.
 
 ## Phase 4 — Android plugin
 

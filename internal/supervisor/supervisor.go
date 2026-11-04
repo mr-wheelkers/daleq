@@ -37,6 +37,8 @@ type Spec struct {
 	Args   json.RawMessage `json:"args,omitempty"`
 	Slots  []plugin.Slot   `json:"slots,omitempty"`
 	Heal   *plugin.Slot    `json:"heal,omitempty"`
+	// PluginConfig is the plugin's section of the daemon's config.
+	PluginConfig json.RawMessage `json:"plugin_config,omitempty"`
 }
 
 // Options tune a run; tests shorten the intervals.
@@ -175,6 +177,7 @@ type watch struct {
 	FailOn  *regexp.Regexp
 	ReadyOn *regexp.Regexp
 	Capture bool
+	Quiet   bool // output is not written to the job's log
 }
 
 // stepResult is how a step ended.
@@ -228,8 +231,10 @@ func (s *session) exec(cmd *exec.Cmd, w watch) stepResult {
 			n, err := pr.Read(buf)
 			if n > 0 {
 				s.mu.Lock()
-				_, _ = s.log.Write(buf[:n])
-				s.endsNL = buf[n-1] == '\n'
+				if !w.Quiet {
+					_, _ = s.log.Write(buf[:n])
+					s.endsNL = buf[n-1] == '\n'
+				}
 				s.lastOutput = time.Now()
 				m.feed(buf[:n])
 				if w.Capture && len(captured) < maxCapture {

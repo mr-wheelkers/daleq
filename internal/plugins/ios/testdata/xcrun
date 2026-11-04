@@ -1,0 +1,20 @@
+#!/bin/bash
+# Fake xcrun: `xcresulttool get test-results summary|tests`, `export attachments`, `version`.
+if [ "$1" = xcresulttool ] && [ "$2" = version ]; then echo "xcresulttool version fake"; exit 0; fi
+if [ "$1" = xcresulttool ] && [ "$2" = export ]; then
+  bundle="" out=""
+  while [ $# -gt 0 ]; do case "$1" in --path) bundle="$2"; shift ;; --output-path) out="$2"; shift ;; esac; shift; done
+  mkdir -p "$out"
+  if grep -q '"failedTests":0' "$bundle/summary.json"; then echo '[]' > "$out/manifest.json"; exit 0; fi
+  printf 'PNG' > "$out/testBad_1.png"
+  echo '[{"testIdentifier":"testBad()","attachments":[{"exportedFileName":"testBad_1.png","suggestedHumanReadableName":"Screenshot","isAssociatedWithFailure":true,"configurationName":"c","deviceName":"d","deviceId":"x"}]}]' > "$out/manifest.json"
+  exit 0
+fi
+if [ "$1" = xcresulttool ] && [ "$3" = test-results ] && [ "$4" = tests ]; then
+  echo '{"testNodes":[{"nodeType":"Test Plan","name":"Fake","children":[{"nodeType":"Unit test bundle","name":"FakeTests","children":[{"nodeType":"Test Suite","name":"A","children":[{"nodeType":"Test Case","name":"test1()","nodeIdentifier":"A/test1()","durationInSeconds":30}]},{"nodeType":"Test Suite","name":"Display name of B","children":[{"nodeType":"Test Case","name":"test1()","nodeIdentifier":"B/test1()","durationInSeconds":2}]}]}]}]}'
+  exit 0
+fi
+if [ "$1" = xcresulttool ]; then
+  while [ $# -gt 0 ]; do [ "$1" = --path ] && { cat "$2/summary.json"; exit $?; }; shift; done
+fi
+echo "fake xcrun: unsupported $*" >&2; exit 64

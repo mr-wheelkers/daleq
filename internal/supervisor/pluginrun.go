@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os/exec"
 	"regexp"
@@ -32,7 +33,7 @@ func (e *pluginEnv) Exec(ctx context.Context, argv []string, opt plugin.ExecOpti
 	if remaining <= 0 {
 		return plugin.ExecResult{ExitCode: -1, TimedOut: true}
 	}
-	w := watch{Timeout: remaining, Idle: e.idle, Capture: opt.Capture}
+	w := watch{Timeout: remaining, Idle: e.idle, Capture: opt.Capture, Quiet: opt.Quiet}
 	if opt.Timeout > 0 && opt.Timeout < remaining {
 		w.Timeout = opt.Timeout
 	}
@@ -88,6 +89,8 @@ func (e *pluginEnv) Logf(format string, args ...any) { e.s.note(format, args...)
 
 func (e *pluginEnv) Cancelled() bool { return e.s.checkCancel() }
 
+func (e *pluginEnv) Config() json.RawMessage { return e.spec.PluginConfig }
+
 // stateOf maps a plugin status to a job state.
 func stateOf(st plugin.Status) model.State {
 	switch st {
@@ -111,7 +114,8 @@ func (s *session) runPlugin(spec Spec, w watch, fail func(error) error) error {
 	if w.Timeout <= 0 {
 		env.deadline = time.Now().Add(24 * time.Hour)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	// The job's wall clock bounds everything the plugin does, not only its Exec steps (e.g. waiting on a lock).
+	ctx, cancel := context.WithDeadline(context.Background(), env.deadline)
 	defer cancel()
 
 	result := func() (r plugin.Result) {

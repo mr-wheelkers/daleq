@@ -116,6 +116,25 @@ The daemon tests cover:
 - idempotency, bounded waits
 - logs by offset, orphans, restarts
 
+## Plugins
+
+Plugins add job types and resource pools, all compiled into the one binary. A plugin job runs under the same
+supervisor and watchdogs, leases slots from its pools, and returns a structured result. Slots left in a bad state
+(timeout, hang, crash) are healed before anyone reuses them.
+
+**iOS** (`--plugin ios`, simq's harness ported):
+
+```bash
+cd MyApp && taskd submit --plugin ios --args '{"kind":"unit"}' --wait   # 0 passed, 1 failed, 2 build failed, 3 timeout, 4 infra
+taskd pools                                                             # sim/1 ready, sim/2 busy …
+```
+
+It reads `.simq.toml`. Configure it in `config.json`:
+
+```json
+{"plugins": {"ios": {"workers": 2, "model": "iPhone 17", "runtime": "26.5"}}}
+```
+
 ## Roadmap
 
 taskd grows into a general runner with plugins (iOS simulators from
