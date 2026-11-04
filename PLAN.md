@@ -1,0 +1,94 @@
+# Plan
+
+taskd is one Go codebase: a general core plus plugins for device-bound work (iOS simulators, Android emulators,
+QEMU VMs). The core owns everything generic: queue, scheduling, locks, watchdogs, persistence, bounded waits,
+idempotency, MCP/CLI. Plugins own domain logic and the resources they manage.
+
+## Phase 0 — stop simq hanging (Swift, in simq) ✅ PR open
+
+[mr-wheelkers/simq#30](https://github.com/mr-wheelkers/simq/pull/30). Still needs `swift build && swift test` on a
+Mac before merging. What it adds:
+- an idle-output watchdog on xcodebuild
+- `--max-wait` (default 540 s, exit 6) on `submit --wait` / `wait` / `log --follow`
+- heartbeats that carry the last-output time, with a broker-side takeover of silent jobs
+- `maxAttempts` 2, `build_timeout` 1800
+
+Its behaviour is the spec for the Go iOS plugin.
+
+## Phase 1 — taskd core ✅ v0.1 (this repo)
+
+Done:
+- daemon + detached per-job supervisor
+- unix-socket JSON-lines protocol
+- CLI, MCP server, PreToolUse hook, Claude Code plugin packaging
+- CPU weight pool + IO pool, priority with aging, starvation guard, exclusive/shared locks
+- watchdogs: wall clock, idle output, fail_on, ready_on; process-group kill with grace; non-interactive environment
+- idempotency keys with a git-tree fingerprint; cancel/status/wait by key
+- persistence and restart: supervisors outlive the daemon, orphan detection, pruning
+- timestamps, events, queue position, exit codes, log offsets and tails in every response
+
+Still open in phase 1, in order:
+1. **Run it for real on the Mac** for a few days with the hook on, and tune the hook patterns and defaults.
+2. **Completion callback**: optional `notify` on submit, run by the daemon when the job ends, with
+   `TASKD_ID`/`TASKD_STATE`/`TASKD_EXIT` in the environment. The built-in preset
+   `claude --resume $SESSION -p "taskd job … finished: …"` retries with backoff while the session is rate-limited.
+3. **Windows Job Objects**: assign each command to a job object with KILL_ON_JOB_CLOSE, replacing `taskkill /T`.
+   Then test on Windows. The socket already works there (AF_UNIX on Windows 10 1803+).
+4. `taskd doctor`: daemon up, socket, disk use of the home, stale jobs, hook installed, PATH.
+5. Output size cap per job (rotate or truncate `output.log` beyond e.g. 200 MB, keeping head and tail).
+6. Optional launchd/systemd units for people who want the daemon always on (auto-start covers the rest).
+
+## Phase 2 — plugin protocol and resource pools
+
+- **A plugin** is a Go package compiled into `taskd`. One binary keeps install and versioning simple. It
+  registers:
+  - a name and the job types it runs (`ios.test`, `android.test`, `qemu.run`)
+  - the resource pools it provides (`sim`, `avd`, `vm`)
+  - a config schema
+  - hooks: `Provision(pool)`, `Run(job, lease) → events`, `Heal(resource)`, `Doctor()`, `Prune()`
+- **Resource pools.** Slots have a state: `ready | busy | dirty | broken`.
+  - A job declares what it needs (`resources: {sim: 1}`), and the scheduler leases a slot alongside the
+    CPU/IO budget and the locks.
+  - A timeout, idle kill or infrastructure failure marks the slot `dirty`, and the plugin's `Heal` runs before
+    the slot is reused.
+  - Repeated heal failures mark it `broken`, and `doctor` warns.
+- **Plugin runs go through the same supervisor.** The plugin's steps are commands with watchdogs, plus structured
+  events (phase, progress, artifact, result) written to `events.jsonl` next to `output.log`. Idle detection
+  counts events as activity.
+- **Normalised result** fields: `status`, `exit_code`, `summary`, `failures[]` (id, message, attachments),
+  `artifacts{}`, `timings{}`. MCP returns them, and the CLI prints them.
+
+## Phase 3 — iOS plugin (port of simq to Go)
+
+- **Port:**
+  - fingerprint / build-skip stamps
+  - `build-for-testing` into per-project DerivedData, with an exclusive build lock and shared test locks
+    (taskd locks)
+  - `test-without-building` from an APFS clone of the products
+  - xcresult summary, failures, attachments
+  - per-class durations and sharding (a parent job fans out child jobs)
+  - snapshot checkouts
+- **Simulators become the `sim` pool.** The golden simulator plus clones is `Provision`, and
+  reboot → erase → reclone is `Heal`. Only `simq-*` devices are ever touched.
+- **Compatibility:**
+  - `.simq.toml` keeps working
+  - `simq submit/wait/status/log/cancel` stays as a thin alias for `taskd submit --plugin ios`, with the same
+    exit codes
+  - the simq skill becomes part of the taskd plugin
+- **Port the tests too:** the fake `xcodebuild`/`xcrun` shims and the FaultApp fixture. Develop on the Mac,
+  since nothing here runs in the cloud.
+
+## Phase 4 — Android plugin
+
+- `avd` pool cloned from a golden AVD/snapshot. Boot with `-no-window -no-snapshot-save` and a bounded
+  `adb wait-for-device` + `sys.boot_completed` poll.
+- `Heal`: cold boot → wipe data → recreate from golden.
+- Jobs: Gradle `connectedAndroidTest` / `am instrument`, with JUnit XML parsed into the normalised result. The
+  Gradle daemon and build cache are shared under an exclusive build lock per project.
+
+## Phase 5 — QEMU plugin
+
+- `vm` pool from base images, with a qcow2 overlay per job. `Heal` = discard the overlay.
+- The serial console is the progress stream, and boot readiness uses `ready_on`. Commands go over SSH or the
+  guest agent.
+- Networking: user-mode with port forwards per slot.

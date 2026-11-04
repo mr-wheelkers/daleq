@@ -1,3 +1,3 @@
 module github.com/mr-wheelkers/claude-the-dispatcher
 
-go 1.24.7
+go 1.22

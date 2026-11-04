@@ -1,0 +1,11 @@
+{
+  "name": "taskd",
+  "version": "0.1.0",
+  "description": "Run long and waiting commands (builds, tests, installs, servers, polling) through a local daemon with watchdogs, so agents never hang on a process and results survive cooldowns.",
+  "author": {
+    "name": "Sviatoslav Kolesnyk"
+  },
+  "keywords": ["queue", "background", "watchdog", "timeout", "mcp", "tasks"],
+  "license": "MIT",
+  "repository": "https://github.com/mr-wheelkers/claude-the-dispatcher"
+}

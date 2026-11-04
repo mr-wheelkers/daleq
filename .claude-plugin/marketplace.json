@@ -1,0 +1,14 @@
+{
+  "name": "claude-the-dispatcher",
+  "description": "taskd: a local task runner for Claude Code sessions.",
+  "owner": {
+    "name": "Sviatoslav Kolesnyk"
+  },
+  "plugins": [
+    {
+      "name": "taskd",
+      "source": "./",
+      "description": "Queue long and waiting commands through taskd: bounded waits, watchdogs, persisted output."
+    }
+  ]
+}
