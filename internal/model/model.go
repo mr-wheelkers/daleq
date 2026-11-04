@@ -2,6 +2,7 @@
 package model
 
 import (
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -108,7 +109,22 @@ type Request struct {
 	// TASKD_KILL_REASON, TASKD_LABEL, TASKD_CMD, TASKD_LOG and TASKD_SESSION set. A failing notify is retried
 	// with backoff (rate-limited agents). "claude" is a preset: resume the submitting session headlessly.
 	Notify string `json:"notify,omitempty"`
+
+	// Plugin jobs: run a plugin's job type with these arguments instead of Cmd. Resources are slots of the
+	// plugins' pools the job needs, e.g. {"sim": 1}; the plugin's Prepare usually fills them in.
+	Plugin    string          `json:"plugin,omitempty"`
+	Args      json.RawMessage `json:"args,omitempty"`
+	Resources map[string]int  `json:"resources,omitempty"`
+	HealSlot  *SlotRef        `json:"heal_slot,omitempty"` // internal: this job heals a dirty slot
 }
+
+// SlotRef names one slot of a resource pool.
+type SlotRef struct {
+	Pool  string `json:"pool"`
+	Index int    `json:"index"`
+}
+
+func (s SlotRef) String() string { return fmt.Sprintf("%s/%d", s.Pool, s.Index) }
 
 // Defaults the daemon applies to a request before queueing it.
 const (
@@ -125,23 +141,25 @@ type Event struct {
 
 // Job is a request plus everything that happened to it.
 type Job struct {
-	Schema          int          `json:"schema"`
-	ID              string       `json:"id"`
-	Seq             int64        `json:"seq"`
-	Key             string       `json:"key"`
-	Fingerprint     string       `json:"fingerprint,omitempty"`
-	Request         Request      `json:"request"`
-	State           State        `json:"state"`
-	SubmittedAt     time.Time    `json:"submitted_at"`
-	StartedAt       *time.Time   `json:"started_at,omitempty"`
-	ReadyAt         *time.Time   `json:"ready_at,omitempty"`
-	FinishedAt      *time.Time   `json:"finished_at,omitempty"`
-	ExitCode        *int         `json:"exit_code,omitempty"`
-	KillReason      string       `json:"kill_reason,omitempty"`
-	SupervisorPID   int          `json:"supervisor_pid,omitempty"`
-	CancelRequested bool         `json:"cancel_requested,omitempty"`
-	Notify          *NotifyState `json:"notify,omitempty"`
-	Events          []Event      `json:"events"`
+	Schema          int             `json:"schema"`
+	ID              string          `json:"id"`
+	Seq             int64           `json:"seq"`
+	Key             string          `json:"key"`
+	Fingerprint     string          `json:"fingerprint,omitempty"`
+	Request         Request         `json:"request"`
+	State           State           `json:"state"`
+	SubmittedAt     time.Time       `json:"submitted_at"`
+	StartedAt       *time.Time      `json:"started_at,omitempty"`
+	ReadyAt         *time.Time      `json:"ready_at,omitempty"`
+	FinishedAt      *time.Time      `json:"finished_at,omitempty"`
+	ExitCode        *int            `json:"exit_code,omitempty"`
+	KillReason      string          `json:"kill_reason,omitempty"`
+	SupervisorPID   int             `json:"supervisor_pid,omitempty"`
+	CancelRequested bool            `json:"cancel_requested,omitempty"`
+	Notify          *NotifyState    `json:"notify,omitempty"`
+	Slots           []SlotRef       `json:"slots,omitempty"`  // leased while running
+	Result          json.RawMessage `json:"result,omitempty"` // a plugin job's result
+	Events          []Event         `json:"events"`
 }
 
 // AddEvent appends a timestamped history line.
@@ -171,6 +189,7 @@ type View struct {
 	Position     *int       `json:"position,omitempty"` // in the queue, 0 = next
 	LogSize      int64      `json:"log_size"`
 	LastOutputAt *time.Time `json:"last_output_at,omitempty"`
+	Phase        string     `json:"phase,omitempty"`
 	DurationSec  *float64   `json:"duration_sec,omitempty"`
 	Tail         string     `json:"tail,omitempty"`     // last lines of output, on finished jobs
 	Attached     bool       `json:"attached,omitempty"` // submit matched an existing job by key

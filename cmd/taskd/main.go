@@ -40,12 +40,14 @@ const usage = `taskd — run long commands for agents without blocking them
       --lock NAME[:shared]  named lock, repeatable               --env K=V   repeatable
       --notify CMD        run when the job ends (env TASKD_ID, TASKD_STATE, TASKD_EXIT, …), retried with backoff;
                           "claude" = resume --session headlessly with a one-line report
+      --plugin NAME --args JSON   run a plugin's job type instead of CMD (e.g. --plugin ios --args '{"kind":"unit"}')
       --cwd DIR  --label TEXT  --session ID  --wait  --until-ready  --max-wait SEC  --json
   taskd status [REF] [--json]       one job (REF = id, key, or a unique part of an id); without REF: list
   taskd list [--all] [--limit N] [--json]
   taskd wait REF [--max-wait SEC] [--until-ready] [--json]
   taskd logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]
   taskd cancel REF
+  taskd pools                        resource pools of plugins and the state of each slot
   taskd prune                        remove finished jobs older than retain_days
   taskd doctor                       check the install, the daemon and the Claude Code hook
   taskd mcp                          MCP server on stdio (for Claude Code); starts the daemon when needed
@@ -98,6 +100,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 		code, err = logs(cl, args[1:], stdout, stderr)
 	case "cancel":
 		code, err = cancel(cl, args[1:], stdout)
+	case "pools":
+		var res server.Response
+		if res, err = cl.Call(server.Request{Op: server.OpPools}); err == nil {
+			if len(res.Pools) == 0 {
+				fmt.Fprintln(stdout, "no resource pools (no plugin provides any)")
+			}
+			for name, p := range res.Pools {
+				for i, sl := range p.Slots {
+					fmt.Fprintf(stdout, "%s/%d  %-8s %s %s\n", name, i+1, sl.State, sl.Job, sl.Note)
+				}
+			}
+		}
 	case "prune":
 		var res server.Response
 		if res, err = cl.Call(server.Request{Op: server.OpPrune}); err == nil {
@@ -241,6 +255,8 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	fs.StringVar(&r.Cwd, "cwd", "", "")
 	fs.StringVar(&r.Label, "label", "", "")
 	fs.StringVar(&r.Notify, "notify", "", "")
+	fs.StringVar(&r.Plugin, "plugin", "", "")
+	argsJSON := fs.String("args", "", "")
 	fs.StringVar(&r.Session, "session", "", "")
 	fs.Var(&envs, "env", "")
 	fs.Var(&locks, "lock", "")
@@ -252,8 +268,14 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	if err != nil {
 		return 64, err
 	}
-	if len(pos) == 0 {
-		return 64, usageError{"usage: taskd submit [flags] -- CMD..."}
+	if len(pos) == 0 && r.Plugin == "" {
+		return 64, usageError{"usage: taskd submit [flags] -- CMD...   (or --plugin NAME --args JSON)"}
+	}
+	if *argsJSON != "" {
+		if !json.Valid([]byte(*argsJSON)) {
+			return 64, usageError{"--args is not valid JSON"}
+		}
+		r.Args = json.RawMessage(*argsJSON)
 	}
 	r.Cmd = strings.Join(pos, " ")
 	r.Kind = model.Kind(*kind)
@@ -326,6 +348,9 @@ func finishWait(cl client.Client, ref string, maxWait time.Duration, untilReady,
 	}
 	if untilReady && v.State == model.Ready {
 		return 0, nil
+	}
+	if v.Request.Plugin != "" && v.State.Terminal() && v.ExitCode != nil {
+		return *v.ExitCode, nil // plugins have finer codes (e.g. 2 = build failed)
 	}
 	if !v.State.Terminal() {
 		fmt.Fprintf(stderr, "taskd: stopped waiting after %s; %s keeps running — taskd wait %s\n", maxWait, v.ID, v.ID)
@@ -481,6 +506,9 @@ func describeState(v model.View) string {
 		return "queued"
 	case model.Running, model.Ready:
 		s := string(v.State)
+		if v.Phase != "" {
+			s += " (" + v.Phase + ")"
+		}
 		if v.DurationSec != nil {
 			s += " " + dur(*v.DurationSec)
 		}
@@ -521,6 +549,36 @@ func printView(w io.Writer, v model.View, withTail bool) {
 	ts("finished", v.FinishedAt)
 	if v.KillReason != "" {
 		fmt.Fprintf(w, "  reason: %s\n", v.KillReason)
+	}
+	for _, sl := range v.Slots {
+		fmt.Fprintf(w, "  slot: %s\n", sl)
+	}
+	if len(v.Result) > 0 {
+		var r struct {
+			Status   string `json:"status"`
+			Summary  string `json:"summary"`
+			Failures []struct {
+				ID      string `json:"id"`
+				Message string `json:"message"`
+			} `json:"failures"`
+			Errors []string `json:"errors"`
+		}
+		if json.Unmarshal(v.Result, &r) == nil {
+			fmt.Fprintf(w, "  result: %s — %s\n", r.Status, r.Summary)
+			for i, f := range r.Failures {
+				if i == 20 {
+					fmt.Fprintf(w, "    … %d more\n", len(r.Failures)-20)
+					break
+				}
+				fmt.Fprintf(w, "    ✗ %s: %s\n", f.ID, short(f.Message, 200))
+			}
+			for i, e := range r.Errors {
+				if i == 10 {
+					break
+				}
+				fmt.Fprintf(w, "    %s\n", short(e, 200))
+			}
+		}
 	}
 	fmt.Fprintf(w, "  output: %d bytes (taskd logs %s)\n", v.LogSize, v.ID)
 	if withTail && v.Tail != "" {

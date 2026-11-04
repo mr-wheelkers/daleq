@@ -28,6 +28,7 @@ const (
 	OpLogs   Op = "logs"
 	OpCancel Op = "cancel"
 	OpPrune  Op = "prune"
+	OpPools  Op = "pools"
 )
 
 // Request is one JSON line from a client; one request per connection.
@@ -47,15 +48,16 @@ type Request struct {
 
 // Response is the JSON line the daemon answers with.
 type Response struct {
-	Schema  int          `json:"schema"`
-	OK      bool         `json:"ok"`
-	Error   string       `json:"error,omitempty"`
-	Code    string       `json:"code,omitempty"` // with Error: not_found, bad_request or internal
-	Job     *model.View  `json:"job,omitempty"`
-	Jobs    []model.View `json:"jobs,omitempty"`
-	Logs    *LogChunk    `json:"logs,omitempty"`
-	Pruned  []string     `json:"pruned,omitempty"`
-	Version string       `json:"version,omitempty"`
+	Schema  int             `json:"schema"`
+	OK      bool            `json:"ok"`
+	Error   string          `json:"error,omitempty"`
+	Code    string          `json:"code,omitempty"` // with Error: not_found, bad_request or internal
+	Job     *model.View     `json:"job,omitempty"`
+	Jobs    []model.View    `json:"jobs,omitempty"`
+	Logs    *LogChunk       `json:"logs,omitempty"`
+	Pruned  []string        `json:"pruned,omitempty"`
+	Pools   map[string]Pool `json:"pools,omitempty"`
+	Version string          `json:"version,omitempty"`
 }
 
 // Handle answers one request.
@@ -112,6 +114,9 @@ func (d *Daemon) Handle(req Request) Response {
 		return res
 	case OpPrune:
 		res.Pruned = d.Prune()
+		return res
+	case OpPools:
+		res.Pools = d.Pools()
 		return res
 	}
 	return fail(fmt.Errorf("%w: unknown op %q", ErrBadRequest, req.Op))

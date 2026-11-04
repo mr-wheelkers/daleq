@@ -159,7 +159,9 @@ func tools() []any {
 				"wait_sec": num("Wait up to this long (max 120) for the job to finish before returning"),
 				"notify":   str("Shell command run when the job ends (TASKD_ID, TASKD_STATE, TASKD_EXIT… in env), retried with backoff. \"claude\" resumes your session with a one-line report (needs session)."),
 				"session":  str("Your Claude Code session id, for notify=\"claude\""),
-			}, "cmd"),
+				"plugin":   str("Run a plugin job type instead of cmd (cmd may then be empty), e.g. \"ios\""),
+				"args":     map[string]any{"type": "object", "description": "Arguments of the plugin job"},
+			}),
 		},
 		map[string]any{
 			"name":        "taskd_wait",
@@ -193,29 +195,33 @@ func tools() []any {
 
 // summary is what tools return about a job: everything needed to act, nothing more.
 type summary struct {
-	ID           string      `json:"id"`
-	Key          string      `json:"key,omitempty"`
-	State        model.State `json:"state"`
-	Attached     bool        `json:"attached,omitempty"`
-	Position     *int        `json:"queue_position,omitempty"`
-	ExitCode     *int        `json:"exit_code,omitempty"`
-	KillReason   string      `json:"kill_reason,omitempty"`
-	SubmittedAt  time.Time   `json:"submitted_at"`
-	StartedAt    *time.Time  `json:"started_at,omitempty"`
-	ReadyAt      *time.Time  `json:"ready_at,omitempty"`
-	FinishedAt   *time.Time  `json:"finished_at,omitempty"`
-	DurationSec  *float64    `json:"duration_sec,omitempty"`
-	LastOutputAt *time.Time  `json:"last_output_at,omitempty"`
-	LogSize      int64       `json:"log_bytes"`
-	Cmd          string      `json:"cmd"`
-	Tail         string      `json:"tail,omitempty"`
-	Next         string      `json:"next,omitempty"`
+	ID           string          `json:"id"`
+	Key          string          `json:"key,omitempty"`
+	State        model.State     `json:"state"`
+	Attached     bool            `json:"attached,omitempty"`
+	Position     *int            `json:"queue_position,omitempty"`
+	ExitCode     *int            `json:"exit_code,omitempty"`
+	KillReason   string          `json:"kill_reason,omitempty"`
+	SubmittedAt  time.Time       `json:"submitted_at"`
+	StartedAt    *time.Time      `json:"started_at,omitempty"`
+	ReadyAt      *time.Time      `json:"ready_at,omitempty"`
+	FinishedAt   *time.Time      `json:"finished_at,omitempty"`
+	DurationSec  *float64        `json:"duration_sec,omitempty"`
+	LastOutputAt *time.Time      `json:"last_output_at,omitempty"`
+	LogSize      int64           `json:"log_bytes"`
+	Cmd          string          `json:"cmd"`
+	Tail         string          `json:"tail,omitempty"`
+	Phase        string          `json:"phase,omitempty"`
+	Slots        []model.SlotRef `json:"slots,omitempty"`
+	Result       json.RawMessage `json:"result,omitempty"`
+	Next         string          `json:"next,omitempty"`
 }
 
 func summarize(v model.View) summary {
 	s := summary{ID: v.ID, Key: v.Key, State: v.State, Attached: v.Attached, Position: v.Position, ExitCode: v.ExitCode,
 		KillReason: v.KillReason, SubmittedAt: v.SubmittedAt, StartedAt: v.StartedAt, ReadyAt: v.ReadyAt,
-		FinishedAt: v.FinishedAt, LastOutputAt: v.LastOutputAt, LogSize: v.LogSize, Cmd: v.Request.Cmd, Tail: v.Tail}
+		FinishedAt: v.FinishedAt, LastOutputAt: v.LastOutputAt, LogSize: v.LogSize, Cmd: v.Request.Cmd, Tail: v.Tail,
+		Phase: v.Phase, Slots: v.Slots, Result: v.Result}
 	if v.DurationSec != nil {
 		d := float64(int(*v.DurationSec*10)) / 10
 		s.DurationSec = &d
