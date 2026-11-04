@@ -1,0 +1,523 @@
+// Command taskd is a local task runner for coding agents: submit commands, get an id back at once, and read
+// status, output and results later, while a daemon runs them under watchdogs and keeps every outcome on disk.
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/client"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/hook"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/mcp"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/proc"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/server"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/store"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/supervisor"
+)
+
+const usage = `taskd — run long commands for agents without blocking them
+
+  taskd submit [flags] -- CMD...    queue a command; prints its id (or waits with --wait)
+      --kind cpu|io       pool: cpu (builds, tests; weighted) or io (downloads, servers, polling)
+      --weight N          CPU budget units (default 1)          --priority N   higher first
+      --key K             idempotency key ("-" = none; default: cmd+cwd+env, plus the source fingerprint)
+      --force             rerun even if the key matches a finished success
+      --timeout SEC       wall clock (default 1800)             --idle-timeout SEC  no output → killed (default 600, 0 = off)
+      --fail-on RE        output regex that ends the job as failed
+      --ready-on RE       output regex that marks the job ready (keeps running)
+      --lock NAME[:shared]  named lock, repeatable               --env K=V   repeatable
+      --cwd DIR  --label TEXT  --wait  --until-ready  --max-wait SEC  --json
+  taskd status [REF] [--json]       one job (REF = id, key, or a unique part of an id); without REF: list
+  taskd list [--all] [--limit N] [--json]
+  taskd wait REF [--max-wait SEC] [--until-ready] [--json]
+  taskd logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]
+  taskd cancel REF
+  taskd prune                        remove finished jobs older than retain_days
+  taskd mcp                          MCP server on stdio (for Claude Code); starts the daemon when needed
+  taskd hook pretooluse              Claude Code PreToolUse hook: send long/waiting Bash commands to taskd
+  taskd serve                        run the daemon in the foreground (normally started on demand)
+  taskd version
+
+Exit codes of submit --wait / wait: 0 succeeded, 1 failed, 3 timed out or idle-killed, 4 orphaned / daemon
+unreachable, 5 cancelled, 6 still running when --max-wait ran out (default 540s, TASKD_MAX_WAIT; 0 = no limit).
+Home: TASKD_HOME (default: per-OS state dir); socket: TASKD_SOCKET.
+`
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+type usageError struct{ msg string }
+
+func (e usageError) Error() string { return e.msg }
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Fprint(stdout, usage)
+		if len(args) == 0 {
+			return 64
+		}
+		return 0
+	}
+	paths := store.Paths{Root: store.DefaultRoot()}
+	cl := client.Client{Paths: paths, AutoStart: true}
+	var code int
+	var err error
+	switch args[0] {
+	case "serve":
+		code, err = serve(paths, stderr)
+	case "supervise":
+		if len(args) != 2 {
+			return 64
+		}
+		err = supervisor.Run(paths, args[1], supervisor.DefaultOptions())
+	case "submit":
+		code, err = submit(cl, args[1:], stdout, stderr)
+	case "status":
+		code, err = status(cl, args[1:], stdout)
+	case "list", "ls":
+		code, err = list(cl, args[1:], stdout)
+	case "wait":
+		code, err = waitCmd(cl, args[1:], stdout, stderr)
+	case "logs", "log":
+		code, err = logs(cl, args[1:], stdout, stderr)
+	case "cancel":
+		code, err = cancel(cl, args[1:], stdout)
+	case "prune":
+		var res server.Response
+		if res, err = cl.Call(server.Request{Op: server.OpPrune}); err == nil {
+			fmt.Fprintf(stdout, "pruned %d job(s)\n", len(res.Pruned))
+		}
+	case "mcp":
+		err = mcp.Serve(cl, os.Stdin, stdout)
+	case "hook":
+		if len(args) < 2 || args[1] != "pretooluse" {
+			return 64
+		}
+		code = hook.PreToolUse(os.Stdin, stdout, stderr)
+	case "ping":
+		var res server.Response
+		if res, err = cl.Call(server.Request{Op: server.OpPing}); err == nil {
+			fmt.Fprintf(stdout, "taskd daemon %s at %s\n", res.Version, paths.Socket())
+		}
+	case "version", "--version":
+		fmt.Fprintf(stdout, "taskd %s (schema %d)\n", server.Version, model.SchemaVersion)
+	default:
+		err = usageError{"unknown command " + args[0]}
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "taskd: %v\n", err)
+		var ue usageError
+		switch {
+		case errors.As(err, &ue):
+			return 64
+		case errors.Is(err, flag.ErrHelp):
+			return 0
+		case errors.Is(err, server.ErrNotFound):
+			return 64
+		}
+		return 4
+	}
+	return code
+}
+
+// --- daemon ---
+
+func launchSupervisor(paths store.Paths, id string) (int, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return 0, err
+	}
+	logf, err := os.OpenFile(filepath.Join(paths.JobDir(id), "supervisor.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return 0, err
+	}
+	defer logf.Close()
+	cmd := exec.Command(exe, "supervise", id)
+	cmd.Env = append(os.Environ(), "TASKD_HOME="+paths.Root)
+	cmd.Stdout, cmd.Stderr = logf, logf
+	proc.Detach(cmd)
+	if err := cmd.Start(); err != nil {
+		return 0, err
+	}
+	go cmd.Wait() //nolint:errcheck // reap it, or it would look alive as a zombie
+	return cmd.Process.Pid, nil
+}
+
+func serve(paths store.Paths, stderr io.Writer) (int, error) {
+	var cfg server.Config
+	if err := store.ReadJSON(paths.Config(), &cfg); err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(stderr, "taskd: %s: %v (using defaults)\n", paths.Config(), err)
+	}
+	d, err := server.New(paths, cfg, launchSupervisor)
+	if err != nil {
+		return 4, err
+	}
+	d.Logf = func(format string, args ...any) {
+		fmt.Fprintf(stderr, "%s %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
+	}
+	l, err := d.Serve(paths.Socket())
+	if err != nil {
+		return 4, err
+	}
+	_ = store.WriteFileAtomic(paths.PIDFile(), []byte(strconv.Itoa(os.Getpid())+"\n"))
+	d.Start()
+	d.Logf("taskd %s serving on %s (cpu budget %d, io slots %d)", server.Version, paths.Socket(), d.Config.CPUBudget, d.Config.IOSlots)
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGTERM, os.Interrupt)
+	<-sigs
+	d.Logf("stopping (running jobs keep going under their supervisors)")
+	l.Close()
+	d.Stop()
+	os.Remove(paths.Socket())
+	os.Remove(paths.PIDFile())
+	return 0, nil
+}
+
+// --- client commands ---
+
+type multi []string
+
+func (m *multi) String() string     { return strings.Join(*m, ",") }
+func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
+
+func defaultMaxWait() int {
+	if v, err := strconv.Atoi(os.Getenv("TASKD_MAX_WAIT")); err == nil {
+		return v
+	}
+	return 540
+}
+
+// parse accepts flags anywhere before "--" (Go's flag package stops at the first positional).
+func parse(fs *flag.FlagSet, args []string) ([]string, error) {
+	fs.SetOutput(io.Discard)
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, usageError{err.Error()}
+		}
+		args = fs.Args()
+		if len(args) == 0 {
+			return pos, nil
+		}
+		if args[0] == "--" {
+			return append(pos, args[1:]...), nil
+		}
+		pos = append(pos, args[0])
+		args = args[1:]
+	}
+}
+
+func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, error) {
+	fs := flag.NewFlagSet("submit", flag.ContinueOnError)
+	var r model.Request
+	var envs, locks multi
+	kind := fs.String("kind", "cpu", "")
+	fs.IntVar(&r.Weight, "weight", 1, "")
+	fs.IntVar(&r.Priority, "priority", 0, "")
+	fs.StringVar(&r.Key, "key", "", "")
+	fs.BoolVar(&r.Force, "force", false, "")
+	fs.IntVar(&r.TimeoutSec, "timeout", 0, "")
+	idle := fs.Int("idle-timeout", -1, "")
+	fs.StringVar(&r.FailOn, "fail-on", "", "")
+	fs.StringVar(&r.ReadyOn, "ready-on", "", "")
+	fs.StringVar(&r.Cwd, "cwd", "", "")
+	fs.StringVar(&r.Label, "label", "", "")
+	fs.Var(&envs, "env", "")
+	fs.Var(&locks, "lock", "")
+	wait := fs.Bool("wait", false, "")
+	untilReady := fs.Bool("until-ready", false, "")
+	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
+	asJSON := fs.Bool("json", false, "")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return 64, err
+	}
+	if len(pos) == 0 {
+		return 64, usageError{"usage: taskd submit [flags] -- CMD..."}
+	}
+	r.Cmd = strings.Join(pos, " ")
+	r.Kind = model.Kind(*kind)
+	if *idle >= 0 {
+		r.IdleTimeoutSec = idle
+	}
+	if r.Cwd == "" {
+		r.Cwd, _ = os.Getwd()
+	}
+	if abs, err := filepath.Abs(r.Cwd); err == nil {
+		r.Cwd = abs
+	}
+	for _, e := range envs {
+		k, v, ok := strings.Cut(e, "=")
+		if !ok {
+			return 64, usageError{"--env wants K=V, got " + e}
+		}
+		if r.Env == nil {
+			r.Env = map[string]string{}
+		}
+		r.Env[k] = v
+	}
+	for _, l := range locks {
+		name, mode, _ := strings.Cut(l, ":")
+		r.Locks = append(r.Locks, model.Lock{Name: name, Mode: model.LockMode(mode)})
+	}
+	r.Session = os.Getenv("CLAUDE_SESSION_ID")
+	res, err := cl.Call(server.Request{Op: server.OpSubmit, Job: &r})
+	if err != nil {
+		return 4, err
+	}
+	v := *res.Job
+	if !*wait && !*untilReady {
+		if *asJSON {
+			return 0, printJSON(stdout, v)
+		}
+		note := ""
+		if v.Attached {
+			note = fmt.Sprintf(" (attached to existing job, %s)", v.State)
+		}
+		fmt.Fprintln(stdout, v.ID)
+		fmt.Fprintf(stderr, "taskd: %s %s%s\n", v.ID, describeState(v), note)
+		return 0, nil
+	}
+	if v.Attached {
+		fmt.Fprintf(stderr, "taskd: attached to %s (%s)\n", v.ID, v.State)
+	}
+	return finishWait(cl, v.ID, time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, stdout, stderr)
+}
+
+func finishWait(cl client.Client, ref string, maxWait time.Duration, untilReady, asJSON bool, stdout, stderr io.Writer) (int, error) {
+	last := ""
+	v, err := cl.WaitFor(ref, maxWait, untilReady, func(v model.View) {
+		if s := describeState(v); s != last {
+			fmt.Fprintf(stderr, "taskd: %s %s\n", v.ID, s)
+			last = s
+		}
+	})
+	if err != nil {
+		return 4, err
+	}
+	if asJSON {
+		if err := printJSON(stdout, v); err != nil {
+			return 4, err
+		}
+	} else {
+		printView(stdout, v, true)
+	}
+	if untilReady && v.State == model.Ready {
+		return 0, nil
+	}
+	if !v.State.Terminal() {
+		fmt.Fprintf(stderr, "taskd: stopped waiting after %s; %s keeps running — taskd wait %s\n", maxWait, v.ID, v.ID)
+	}
+	return v.State.ExitCode(), nil
+}
+
+func waitCmd(cl client.Client, args []string, stdout, stderr io.Writer) (int, error) {
+	fs := flag.NewFlagSet("wait", flag.ContinueOnError)
+	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
+	untilReady := fs.Bool("until-ready", false, "")
+	asJSON := fs.Bool("json", false, "")
+	pos, err := parse(fs, args)
+	if err != nil || len(pos) != 1 {
+		return 64, usageError{"usage: taskd wait REF [--max-wait SEC] [--until-ready] [--json]"}
+	}
+	return finishWait(cl, pos[0], time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, stdout, stderr)
+}
+
+func status(cl client.Client, args []string, stdout io.Writer) (int, error) {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return 64, err
+	}
+	if len(pos) == 0 {
+		return list(cl, args, stdout)
+	}
+	res, err := cl.Call(server.Request{Op: server.OpStatus, Ref: pos[0]})
+	if err != nil {
+		return 4, err
+	}
+	if *asJSON {
+		return 0, printJSON(stdout, *res.Job)
+	}
+	printView(stdout, *res.Job, true)
+	return 0, nil
+}
+
+func list(cl client.Client, args []string, stdout io.Writer) (int, error) {
+	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	all := fs.Bool("all", false, "")
+	limit := fs.Int("limit", 10, "")
+	asJSON := fs.Bool("json", false, "")
+	if _, err := parse(fs, args); err != nil {
+		return 64, err
+	}
+	res, err := cl.Call(server.Request{Op: server.OpList, All: *all, Limit: *limit})
+	if err != nil {
+		return 4, err
+	}
+	if *asJSON {
+		return 0, printJSON(stdout, res.Jobs)
+	}
+	if len(res.Jobs) == 0 {
+		fmt.Fprintln(stdout, "no jobs")
+	}
+	for _, v := range res.Jobs {
+		fmt.Fprintf(stdout, "%s  %-30s  %s\n", v.ID, describeState(v), short(v.Request.Cmd, 60))
+	}
+	return 0, nil
+}
+
+func logs(cl client.Client, args []string, stdout, stderr io.Writer) (int, error) {
+	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
+	tail := fs.Int("tail", 0, "")
+	offset := fs.Int64("offset", 0, "")
+	follow := fs.Bool("follow", false, "")
+	fs.BoolVar(follow, "f", false, "")
+	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
+	pos, err := parse(fs, args)
+	if err != nil || len(pos) != 1 {
+		return 64, usageError{"usage: taskd logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]"}
+	}
+	ref := pos[0]
+	if *tail > 0 {
+		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, TailLines: *tail})
+		if err != nil {
+			return 4, err
+		}
+		fmt.Fprintln(stdout, res.Logs.Text)
+		if !*follow {
+			return 0, nil
+		}
+		*offset = res.Logs.NextOffset
+	}
+	var deadline time.Time
+	if *maxWait > 0 {
+		deadline = time.Now().Add(time.Duration(*maxWait) * time.Second)
+	}
+	for {
+		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, Offset: *offset, MaxBytes: 1 << 20})
+		if err != nil {
+			return 4, err
+		}
+		c := res.Logs
+		io.WriteString(stdout, c.Text)
+		*offset = c.NextOffset
+		if c.EOF || (!*follow && c.NextOffset >= c.Size) {
+			return 0, nil
+		}
+		if c.NextOffset < c.Size {
+			continue
+		}
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			fmt.Fprintf(stderr, "taskd: stopped following at offset %d; still %s — taskd logs %s --offset %d --follow\n", *offset, c.State, ref, *offset)
+			return model.StillRunning, nil
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+func cancel(cl client.Client, args []string, stdout io.Writer) (int, error) {
+	if len(args) != 1 {
+		return 64, usageError{"usage: taskd cancel REF"}
+	}
+	res, err := cl.Call(server.Request{Op: server.OpCancel, Ref: args[0]})
+	if err != nil {
+		return 4, err
+	}
+	fmt.Fprintf(stdout, "%s %s\n", res.Job.ID, describeState(*res.Job))
+	return 0, nil
+}
+
+// --- output ---
+
+func printJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func short(s string, n int) string {
+	s = strings.ReplaceAll(s, "\n", " ")
+	if len(s) > n {
+		return s[:n-1] + "…"
+	}
+	return s
+}
+
+func dur(sec float64) string {
+	d := time.Duration(sec * float64(time.Second)).Round(time.Second)
+	return d.String()
+}
+
+func describeState(v model.View) string {
+	switch v.State {
+	case model.Queued:
+		if v.Position != nil {
+			return fmt.Sprintf("queued (position %d)", *v.Position+1)
+		}
+		return "queued"
+	case model.Running, model.Ready:
+		s := string(v.State)
+		if v.DurationSec != nil {
+			s += " " + dur(*v.DurationSec)
+		}
+		if v.LastOutputAt != nil {
+			if quiet := time.Since(*v.LastOutputAt); quiet >= time.Minute {
+				s += fmt.Sprintf(", no output for %s", quiet.Round(time.Second))
+			}
+		}
+		if v.CancelRequested {
+			s += ", cancelling"
+		}
+		return s
+	}
+	s := string(v.State)
+	if v.ExitCode != nil {
+		s += fmt.Sprintf(" (exit %d)", *v.ExitCode)
+	}
+	if v.DurationSec != nil {
+		s += " in " + dur(*v.DurationSec)
+	}
+	return s
+}
+
+func printView(w io.Writer, v model.View, withTail bool) {
+	fmt.Fprintf(w, "%s  %s\n", v.ID, describeState(v))
+	fmt.Fprintf(w, "  cmd: %s\n  cwd: %s\n", short(v.Request.Cmd, 200), v.Request.Cwd)
+	if v.Key != "" {
+		fmt.Fprintf(w, "  key: %s\n", v.Key)
+	}
+	ts := func(name string, t *time.Time) {
+		if t != nil {
+			fmt.Fprintf(w, "  %s: %s\n", name, t.UTC().Format(time.RFC3339))
+		}
+	}
+	ts("submitted", &v.SubmittedAt)
+	ts("started", v.StartedAt)
+	ts("ready", v.ReadyAt)
+	ts("finished", v.FinishedAt)
+	if v.KillReason != "" {
+		fmt.Fprintf(w, "  reason: %s\n", v.KillReason)
+	}
+	fmt.Fprintf(w, "  output: %d bytes (taskd logs %s)\n", v.LogSize, v.ID)
+	if withTail && v.Tail != "" {
+		fmt.Fprintln(w, "  --- last lines ---")
+		for _, l := range strings.Split(v.Tail, "\n") {
+			fmt.Fprintf(w, "  %s\n", l)
+		}
+	}
+}

@@ -1,0 +1,144 @@
+// Package client talks to the taskd daemon, starting it when it is not running.
+package client
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"time"
+
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/proc"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/server"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/store"
+)
+
+// Client sends requests to the daemon on Paths.Socket().
+type Client struct {
+	Paths     store.Paths
+	AutoStart bool // start `taskd serve` in the background when nobody answers
+}
+
+// ErrUnavailable means the daemon could not be reached (and could not be started).
+var ErrUnavailable = errors.New("taskd daemon unavailable")
+
+// Call sends one request and returns the response. A response with ok=false becomes an error.
+func (c Client) Call(req server.Request) (server.Response, error) {
+	req.Schema = model.SchemaVersion
+	res, err := c.send(req)
+	if err != nil && c.AutoStart && isUnreachable(err) {
+		if serr := c.startDaemon(); serr != nil {
+			return res, fmt.Errorf("%w: %v (start failed: %v)", ErrUnavailable, err, serr)
+		}
+		res, err = c.send(req)
+	}
+	if err != nil {
+		if isUnreachable(err) {
+			return res, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+		return res, err
+	}
+	if !res.OK {
+		return res, errors.New(res.Error)
+	}
+	return res, nil
+}
+
+func isUnreachable(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
+
+func (c Client) send(req server.Request) (server.Response, error) {
+	var res server.Response
+	conn, err := net.DialTimeout("unix", c.Paths.Socket(), 3*time.Second)
+	if err != nil {
+		return res, err
+	}
+	defer conn.Close()
+	timeout := 30*time.Second + time.Duration(req.MaxWaitSec*float64(time.Second))
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	data, _ := json.Marshal(req)
+	if _, err := conn.Write(append(data, '\n')); err != nil {
+		return res, err
+	}
+	line, err := bufio.NewReaderSize(conn, 1<<20).ReadBytes('\n')
+	if err != nil && len(line) == 0 {
+		return res, fmt.Errorf("read response: %w", err)
+	}
+	if err := json.Unmarshal(line, &res); err != nil {
+		return res, fmt.Errorf("bad response: %w", err)
+	}
+	return res, nil
+}
+
+// startDaemon runs `taskd serve` detached and waits for it to answer.
+func (c Client) startDaemon() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := c.Paths.Ensure(); err != nil {
+		return err
+	}
+	logf, err := os.OpenFile(c.Paths.DaemonLog(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer logf.Close()
+	cmd := exec.Command(exe, "serve")
+	cmd.Env = append(os.Environ(), "TASKD_HOME="+c.Paths.Root)
+	cmd.Stdout, cmd.Stderr = logf, logf
+	proc.Detach(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go cmd.Wait() //nolint:errcheck // reap it if it exits while we are still here
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := c.send(server.Request{Schema: model.SchemaVersion, Op: server.OpPing}); err == nil {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("daemon did not come up; see %s", c.Paths.DaemonLog())
+}
+
+// WaitFor waits up to maxWait in total (0 = no limit), in server-bounded chunks, and returns the last view.
+func (c Client) WaitFor(ref string, maxWait time.Duration, untilReady bool, progress func(model.View)) (model.View, error) {
+	var deadline time.Time
+	if maxWait > 0 {
+		deadline = time.Now().Add(maxWait)
+	}
+	for {
+		chunk := server.MaxWait
+		if !deadline.IsZero() {
+			left := time.Until(deadline)
+			if left <= 0 {
+				left = time.Millisecond
+			}
+			if left < chunk {
+				chunk = left
+			}
+		}
+		res, err := c.Call(server.Request{Op: server.OpWait, Ref: ref, MaxWaitSec: chunk.Seconds(), UntilReady: untilReady})
+		if err != nil {
+			return model.View{}, err
+		}
+		v := *res.Job
+		if v.State.Terminal() || (untilReady && v.State == model.Ready) {
+			return v, nil
+		}
+		if progress != nil {
+			progress(v)
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return v, nil
+		}
+		ref = v.ID
+	}
+}
