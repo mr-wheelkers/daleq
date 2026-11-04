@@ -159,7 +159,8 @@ type Status struct {
 	LastOutputAt   *time.Time `json:"last_output_at,omitempty"`
 	FinishedAt     *time.Time `json:"finished_at,omitempty"`
 	ExitCode       *int       `json:"exit_code,omitempty"`
-	State          State      `json:"state"` // running, ready, or a terminal state
+	State          State      `json:"state"`           // running, ready, or a terminal state
+	Phase          string     `json:"phase,omitempty"` // plugin jobs: what they are doing now
 	KillReason     string     `json:"kill_reason,omitempty"`
 	Error          string     `json:"error,omitempty"` // could not start the command
 }

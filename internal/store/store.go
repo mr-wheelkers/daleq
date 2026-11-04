@@ -50,6 +50,7 @@ func (p Paths) Status(id string) string  { return filepath.Join(p.JobDir(id), "s
 func (p Paths) Log(id string) string     { return filepath.Join(p.JobDir(id), "output.log") }
 func (p Paths) Cancel(id string) string  { return filepath.Join(p.JobDir(id), "cancel") }
 func (p Paths) Spec(id string) string    { return filepath.Join(p.JobDir(id), "spec.json") }
+func (p Paths) Result(id string) string  { return filepath.Join(p.JobDir(id), "result.json") }
 func (p Paths) DaemonLog() string        { return filepath.Join(p.Root, "daemon.log") }
 func (p Paths) DaemonLock() string       { return filepath.Join(p.Root, "daemon.lock") }
 
