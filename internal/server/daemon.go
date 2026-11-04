@@ -1,0 +1,732 @@
+// Package server is the taskd daemon: it queues jobs, schedules them on a CPU pool and an IO pool, starts a
+// supervisor per job, follows the supervisors' status files, and answers clients over a unix socket.
+package server
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/fingerprint"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/proc"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/store"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/supervisor"
+)
+
+// Config of the daemon, from config.json in taskd's home; zero values take the defaults.
+type Config struct {
+	CPUBudget        int `json:"cpu_budget,omitempty"`         // weight units of CPU jobs at once; default: cores
+	IOSlots          int `json:"io_slots,omitempty"`           // IO jobs at once; default 32
+	AgingMinutes     int `json:"aging_minutes,omitempty"`      // +1 priority per this many minutes queued; default 5
+	StarvationMin    int `json:"starvation_minutes,omitempty"` // a CPU job blocked this long stops back-filling; default 10
+	MaxTimeoutSec    int `json:"max_timeout_sec,omitempty"`    // cap on any job's timeout; default 6h
+	ReuseHours       int `json:"reuse_hours,omitempty"`        // a success is reused by key for this long; default 24
+	RetainDays       int `json:"retain_days,omitempty"`        // finished jobs and logs are pruned after; default 7
+	PollMillis       int `json:"poll_millis,omitempty"`        // how often supervisors' status is read; default 500
+	OrphanGraceSec   int `json:"orphan_grace_sec,omitempty"`   // a started job without a live supervisor after this is orphaned; default 10
+}
+
+func (c Config) withDefaults() Config {
+	def := func(v *int, d int) {
+		if *v <= 0 {
+			*v = d
+		}
+	}
+	def(&c.CPUBudget, runtime.NumCPU())
+	def(&c.IOSlots, 32)
+	def(&c.AgingMinutes, 5)
+	def(&c.StarvationMin, 10)
+	def(&c.MaxTimeoutSec, model.MaxTimeoutSec)
+	def(&c.ReuseHours, 24)
+	def(&c.RetainDays, 7)
+	def(&c.PollMillis, 500)
+	def(&c.OrphanGraceSec, 10)
+	return c
+}
+
+// Launcher starts the supervisor of a job and returns its pid.
+type Launcher func(paths store.Paths, id string) (int, error)
+
+// Daemon is the scheduler and bookkeeper. All exported methods are safe for concurrent use.
+type Daemon struct {
+	Paths  store.Paths
+	Config Config
+	Launch Launcher
+	Now    func() time.Time
+	Logf   func(format string, args ...any)
+
+	mu      sync.Mutex
+	jobs    map[string]*model.Job
+	seq     int64
+	changed chan struct{} // closed and replaced on every change, to wake waiters
+	live    map[string]*liveInfo
+	stop    chan struct{}
+}
+
+type liveInfo struct {
+	lastOutput *time.Time
+}
+
+// New loads the jobs on disk and returns a daemon ready to Start.
+func New(paths store.Paths, cfg Config, launch Launcher) (*Daemon, error) {
+	if err := paths.Ensure(); err != nil {
+		return nil, err
+	}
+	d := &Daemon{Paths: paths, Config: cfg.withDefaults(), Launch: launch, Now: time.Now,
+		Logf: func(string, ...any) {}, jobs: map[string]*model.Job{}, changed: make(chan struct{}),
+		live: map[string]*liveInfo{}, stop: make(chan struct{})}
+	jobs, problems := paths.LoadAll()
+	for _, p := range problems {
+		d.Logf("unreadable job record moved aside: %s", p)
+	}
+	for _, j := range jobs {
+		d.jobs[j.ID] = j
+		if j.Seq >= d.seq {
+			d.seq = j.Seq
+		}
+	}
+	return d, nil
+}
+
+// Start begins scheduling and following supervisors. Jobs that were running when the daemon stopped are
+// picked up again: their supervisors kept going on their own.
+func (d *Daemon) Start() {
+	d.mu.Lock()
+	d.scheduleLocked()
+	d.mu.Unlock()
+	go func() {
+		t := time.NewTicker(time.Duration(d.Config.PollMillis) * time.Millisecond)
+		defer t.Stop()
+		lastPrune := time.Time{}
+		for {
+			select {
+			case <-d.stop:
+				return
+			case <-t.C:
+				d.poll()
+				if time.Since(lastPrune) > time.Hour {
+					lastPrune = time.Now()
+					d.Prune()
+				}
+			}
+		}
+	}()
+}
+
+// Stop ends the background loop (running supervisors are not touched).
+func (d *Daemon) Stop() { close(d.stop) }
+
+func (d *Daemon) notifyLocked() {
+	close(d.changed)
+	d.changed = make(chan struct{})
+}
+
+func (d *Daemon) saveLocked(j *model.Job) {
+	if err := d.Paths.SaveJob(j); err != nil {
+		d.Logf("save %s: %v", j.ID, err)
+	}
+}
+
+// ErrNotFound is returned for an unknown job id or key.
+var ErrNotFound = errors.New("no such job")
+
+// normalize validates a request and fills in defaults.
+func (d *Daemon) normalize(r model.Request) (model.Request, error) {
+	if r.Schema > model.SchemaVersion {
+		return r, fmt.Errorf("request schema %d is newer than this daemon's %d; update taskd", r.Schema, model.SchemaVersion)
+	}
+	r.Schema = model.SchemaVersion
+	if strings.TrimSpace(r.Cmd) == "" {
+		return r, errors.New("cmd is empty")
+	}
+	if r.Cwd == "" {
+		return r, errors.New("cwd is required")
+	}
+	if !filepath.IsAbs(r.Cwd) {
+		return r, fmt.Errorf("cwd must be absolute: %s", r.Cwd)
+	}
+	if fi, err := os.Stat(r.Cwd); err != nil || !fi.IsDir() {
+		return r, fmt.Errorf("cwd is not a directory: %s", r.Cwd)
+	}
+	switch r.Kind {
+	case "":
+		r.Kind = model.CPU
+	case model.CPU, model.IO:
+	default:
+		return r, fmt.Errorf("kind is cpu or io, not %q", r.Kind)
+	}
+	if r.Weight <= 0 {
+		r.Weight = 1
+	}
+	if r.Weight > d.Config.CPUBudget {
+		r.Weight = d.Config.CPUBudget
+	}
+	if r.TimeoutSec <= 0 {
+		r.TimeoutSec = model.DefaultTimeoutSec
+	}
+	if r.TimeoutSec > d.Config.MaxTimeoutSec {
+		r.TimeoutSec = d.Config.MaxTimeoutSec
+	}
+	if r.IdleTimeoutSec == nil {
+		v := model.DefaultIdleTimeoutSec
+		r.IdleTimeoutSec = &v
+	} else if *r.IdleTimeoutSec < 0 {
+		v := 0
+		r.IdleTimeoutSec = &v
+	}
+	for _, re := range []string{r.FailOn, r.ReadyOn} {
+		if re != "" {
+			if _, err := regexp.Compile(re); err != nil {
+				return r, fmt.Errorf("bad regex %q: %v", re, err)
+			}
+		}
+	}
+	for i := range r.Locks {
+		if r.Locks[i].Name == "" {
+			return r, errors.New("lock without a name")
+		}
+		switch r.Locks[i].Mode {
+		case "":
+			r.Locks[i].Mode = model.Exclusive
+		case model.Exclusive, model.Shared:
+		default:
+			return r, fmt.Errorf("lock mode is exclusive or shared, not %q", r.Locks[i].Mode)
+		}
+	}
+	return r, nil
+}
+
+// autoKey derives an idempotency key from what makes two submits "the same task".
+func autoKey(r model.Request) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\x00%s\x00", r.Cmd, r.Cwd)
+	keys := make([]string, 0, len(r.Env))
+	for k := range r.Env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		fmt.Fprintf(h, "%s=%s\x00", k, r.Env[k])
+	}
+	return "auto:" + hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+func newID(at time.Time) string {
+	b := make([]byte, 2)
+	_, _ = rand.Read(b)
+	return at.UTC().Format("20060102-150405") + "-" + hex.EncodeToString(b)
+}
+
+// Submit queues a request, or attaches to an earlier job with the same key and source fingerprint that is still
+// active or finished successfully (unless Force).
+func (d *Daemon) Submit(r model.Request) (model.View, error) {
+	r, err := d.normalize(r)
+	if err != nil {
+		return model.View{}, err
+	}
+	fp := fingerprint.Of(r.Cwd) // outside the lock: it runs git
+	key := r.Key
+	switch key {
+	case "-":
+		key = ""
+	case "":
+		key = autoKey(r)
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := d.Now()
+	if key != "" {
+		var match *model.Job
+		for _, j := range d.jobs {
+			if j.Key != key || j.Fingerprint != fp || j.CancelRequested {
+				continue
+			}
+			reusable := j.State.Active() ||
+				(!r.Force && j.State == model.Succeeded && j.FinishedAt != nil &&
+					now.Sub(*j.FinishedAt) < time.Duration(d.Config.ReuseHours)*time.Hour)
+			if reusable && (match == nil || j.Seq > match.Seq) {
+				match = j
+			}
+		}
+		if match != nil {
+			match.AddEvent(now, "resubmitted; attached (key %s)", key)
+			d.saveLocked(match)
+			v := d.viewLocked(match)
+			v.Attached = true
+			return v, nil
+		}
+	}
+	d.seq++
+	j := &model.Job{Schema: model.SchemaVersion, ID: newID(now), Seq: d.seq, Key: key, Fingerprint: fp, Request: r,
+		State: model.Queued, SubmittedAt: now.UTC()}
+	j.AddEvent(now, "submitted (%s, weight %d, priority %d)", r.Kind, r.Weight, r.Priority)
+	if err := os.MkdirAll(d.Paths.JobDir(j.ID), 0o755); err != nil {
+		return model.View{}, err
+	}
+	d.jobs[j.ID] = j
+	d.saveLocked(j)
+	d.scheduleLocked()
+	d.notifyLocked()
+	return d.viewLocked(j), nil
+}
+
+// effectivePriority adds one point per AgingMinutes queued, so nothing starves forever.
+func (d *Daemon) effectivePriority(j *model.Job, now time.Time) int {
+	return j.Request.Priority + int(now.Sub(j.SubmittedAt)/(time.Duration(d.Config.AgingMinutes)*time.Minute))
+}
+
+// queueLocked returns queued jobs in the order they are considered.
+func (d *Daemon) queueLocked(now time.Time) []*model.Job {
+	var q []*model.Job
+	for _, j := range d.jobs {
+		if j.State == model.Queued {
+			q = append(q, j)
+		}
+	}
+	sort.Slice(q, func(a, b int) bool {
+		pa, pb := d.effectivePriority(q[a], now), d.effectivePriority(q[b], now)
+		if pa != pb {
+			return pa > pb
+		}
+		return q[a].Seq < q[b].Seq
+	})
+	return q
+}
+
+type lockState struct {
+	exclusive bool
+	shared    int
+}
+
+// usageLocked sums what running jobs hold.
+func (d *Daemon) usageLocked() (cpu, io int, locks map[string]*lockState) {
+	locks = map[string]*lockState{}
+	for _, j := range d.jobs {
+		if j.State != model.Running && j.State != model.Ready {
+			continue
+		}
+		if j.Request.Kind == model.IO {
+			io++
+		} else {
+			cpu += j.Request.Weight
+		}
+		for _, l := range j.Request.Locks {
+			s := locks[l.Name]
+			if s == nil {
+				s = &lockState{}
+				locks[l.Name] = s
+			}
+			if l.Mode == model.Shared {
+				s.shared++
+			} else {
+				s.exclusive = true
+			}
+		}
+	}
+	return
+}
+
+func locksFree(want []model.Lock, held map[string]*lockState) bool {
+	for _, l := range want {
+		s := held[l.Name]
+		if s == nil {
+			continue
+		}
+		if s.exclusive || (l.Mode != model.Shared && s.shared > 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func takeLocks(want []model.Lock, held map[string]*lockState) {
+	for _, l := range want {
+		s := held[l.Name]
+		if s == nil {
+			s = &lockState{}
+			held[l.Name] = s
+		}
+		if l.Mode == model.Shared {
+			s.shared++
+		} else {
+			s.exclusive = true
+		}
+	}
+}
+
+// scheduleLocked starts every queued job that fits, highest effective priority first. Smaller CPU jobs may
+// back-fill around one that does not fit yet, until that one has waited StarvationMin.
+func (d *Daemon) scheduleLocked() {
+	now := d.Now()
+	cpu, io, held := d.usageLocked()
+	cpuReserved := false
+	for _, j := range d.queueLocked(now) {
+		r := j.Request
+		if !locksFree(r.Locks, held) {
+			continue
+		}
+		if r.Kind == model.IO {
+			if io >= d.Config.IOSlots {
+				continue
+			}
+		} else {
+			if cpuReserved {
+				continue
+			}
+			if cpu+r.Weight > d.Config.CPUBudget {
+				if now.Sub(j.SubmittedAt) >= time.Duration(d.Config.StarvationMin)*time.Minute {
+					cpuReserved = true // let the pool drain for this one
+				}
+				continue
+			}
+		}
+		if d.startLocked(j, now) {
+			if r.Kind == model.IO {
+				io++
+			} else {
+				cpu += r.Weight
+			}
+			takeLocks(r.Locks, held)
+		}
+	}
+}
+
+func (d *Daemon) startLocked(j *model.Job, now time.Time) bool {
+	r := j.Request
+	spec := supervisor.Spec{Cmd: r.Cmd, Cwd: r.Cwd, Env: r.Env, TimeoutSec: r.TimeoutSec, IdleTimeoutSec: *r.IdleTimeoutSec,
+		FailOn: r.FailOn, ReadyOn: r.ReadyOn}
+	os.Remove(d.Paths.Status(j.ID))
+	os.Remove(d.Paths.Cancel(j.ID))
+	if err := store.WriteJSON(d.Paths.Spec(j.ID), spec); err != nil {
+		d.finishLocked(j, now, model.Failed, nil, "could not write spec: "+err.Error())
+		return false
+	}
+	t := now.UTC()
+	j.State, j.StartedAt = model.Running, &t
+	pid, err := d.Launch(d.Paths, j.ID)
+	if err != nil {
+		d.finishLocked(j, now, model.Failed, nil, "could not start supervisor: "+err.Error())
+		return false
+	}
+	j.SupervisorPID = pid
+	j.AddEvent(now, "started (supervisor %d)", pid)
+	d.saveLocked(j)
+	d.notifyLocked()
+	return true
+}
+
+func (d *Daemon) finishLocked(j *model.Job, now time.Time, s model.State, code *int, reason string) {
+	t := now.UTC()
+	j.State, j.FinishedAt, j.ExitCode, j.KillReason = s, &t, code, reason
+	what := "finished: " + string(s)
+	if code != nil {
+		what += fmt.Sprintf(" (exit %d)", *code)
+	}
+	if reason != "" {
+		what += " — " + reason
+	}
+	j.AddEvent(now, "%s", what)
+	d.saveLocked(j)
+	d.notifyLocked()
+}
+
+// poll folds supervisors' status files into jobs, detects orphans, and schedules freed capacity.
+func (d *Daemon) poll() {
+	d.mu.Lock()
+	var running []*model.Job
+	for _, j := range d.jobs {
+		if j.State == model.Running || j.State == model.Ready {
+			running = append(running, j)
+		}
+	}
+	d.mu.Unlock()
+
+	type update struct {
+		j     *model.Job
+		st    model.Status
+		ok    bool
+		alive bool
+	}
+	var ups []update
+	for _, j := range running {
+		st, ok, _ := d.Paths.ReadStatus(j.ID)
+		ups = append(ups, update{j, st, ok, proc.Alive(j.SupervisorPID)})
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := d.Now()
+	for _, u := range ups {
+		j := u.j
+		if j.State != model.Running && j.State != model.Ready {
+			continue
+		}
+		if u.ok {
+			if u.st.LastOutputAt != nil {
+				d.live[j.ID] = &liveInfo{lastOutput: u.st.LastOutputAt}
+			}
+			if u.st.State.Terminal() {
+				reason := u.st.KillReason
+				if u.st.Error != "" {
+					reason = u.st.Error
+				}
+				state := u.st.State
+				if j.CancelRequested && state != model.Succeeded {
+					state = model.Cancelled
+				}
+				if u.st.ReadyAt != nil && j.ReadyAt == nil {
+					j.ReadyAt = u.st.ReadyAt
+				}
+				d.finishLocked(j, now, state, u.st.ExitCode, reason)
+				delete(d.live, j.ID)
+				continue
+			}
+			if u.st.State == model.Ready && j.State != model.Ready {
+				j.State, j.ReadyAt = model.Ready, u.st.ReadyAt
+				j.AddEvent(now, "ready (ready_on matched)")
+				d.saveLocked(j)
+				d.notifyLocked()
+			}
+		}
+		if !u.alive && j.StartedAt != nil && now.Sub(*j.StartedAt) > time.Duration(d.Config.OrphanGraceSec)*time.Second {
+			// One last look: the supervisor may have written its outcome just before exiting.
+			if st, ok, _ := d.Paths.ReadStatus(j.ID); ok && st.State.Terminal() {
+				continue // folded in on the next poll
+			} else if ok && st.ChildPID > 0 && proc.GroupAlive(st.ChildPID) {
+				proc.Kill(st.ChildPID) // nobody is watching it any more
+			}
+			d.finishLocked(j, now, model.Orphaned, nil, "supervisor gone without an outcome")
+			delete(d.live, j.ID)
+		}
+	}
+	d.scheduleLocked()
+}
+
+// Resolve finds a job by id, by key (latest), or by a unique id prefix/suffix.
+func (d *Daemon) Resolve(ref string) (*model.Job, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.resolveLocked(ref)
+}
+
+func (d *Daemon) resolveLocked(ref string) (*model.Job, error) {
+	if j, ok := d.jobs[ref]; ok {
+		return j, nil
+	}
+	var byKey *model.Job
+	for _, j := range d.jobs {
+		if j.Key == ref && (byKey == nil || j.Seq > byKey.Seq) {
+			byKey = j
+		}
+	}
+	if byKey != nil {
+		return byKey, nil
+	}
+	var matches []*model.Job
+	for id, j := range d.jobs {
+		if ref != "" && (strings.HasPrefix(id, ref) || strings.HasSuffix(id, ref)) {
+			matches = append(matches, j)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		return nil, fmt.Errorf("%q matches %d jobs", ref, len(matches))
+	}
+	return nil, fmt.Errorf("%w: %s", ErrNotFound, ref)
+}
+
+// Status returns a job's view.
+func (d *Daemon) Status(ref string) (model.View, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	j, err := d.resolveLocked(ref)
+	if err != nil {
+		return model.View{}, err
+	}
+	return d.viewLocked(j), nil
+}
+
+func (d *Daemon) viewLocked(j *model.Job) model.View {
+	v := model.View{Job: *j}
+	v.Events = append([]model.Event(nil), j.Events...)
+	v.LogSize = d.Paths.LogSize(j.ID)
+	if j.State == model.Queued {
+		for i, q := range d.queueLocked(d.Now()) {
+			if q.ID == j.ID {
+				i := i
+				v.Position = &i
+				break
+			}
+		}
+	}
+	if l := d.live[j.ID]; l != nil {
+		v.LastOutputAt = l.lastOutput
+	}
+	if j.StartedAt != nil {
+		end := d.Now()
+		if j.FinishedAt != nil {
+			end = *j.FinishedAt
+		}
+		s := end.Sub(*j.StartedAt).Seconds()
+		v.DurationSec = &s
+	}
+	if j.State.Terminal() {
+		v.Tail = d.Paths.TailLines(j.ID, 30)
+	}
+	return v
+}
+
+// List returns active jobs and the most recent finished ones.
+func (d *Daemon) List(limit int, all bool) []model.View {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var active, done []*model.Job
+	for _, j := range d.jobs {
+		if j.State.Active() {
+			active = append(active, j)
+		} else if all || limit > 0 {
+			done = append(done, j)
+		}
+	}
+	sort.Slice(active, func(a, b int) bool { return active[a].Seq < active[b].Seq })
+	sort.Slice(done, func(a, b int) bool { return done[a].Seq > done[b].Seq })
+	if !all && len(done) > limit {
+		done = done[:limit]
+	}
+	var out []model.View
+	for _, j := range append(active, done...) {
+		v := d.viewLocked(j)
+		v.Events = nil
+		v.Tail = ""
+		out = append(out, v)
+	}
+	return out
+}
+
+// Cancel stops a job: a queued one at once, a running one through its supervisor.
+func (d *Daemon) Cancel(ref string) (model.View, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	j, err := d.resolveLocked(ref)
+	if err != nil {
+		return model.View{}, err
+	}
+	now := d.Now()
+	switch j.State {
+	case model.Queued:
+		j.CancelRequested = true
+		d.finishLocked(j, now, model.Cancelled, nil, "cancelled before it started")
+		d.scheduleLocked()
+	case model.Running, model.Ready:
+		if !j.CancelRequested {
+			j.CancelRequested = true
+			j.AddEvent(now, "cancel requested")
+			_ = os.WriteFile(d.Paths.Cancel(j.ID), nil, 0o644)
+			proc.Signal(j.SupervisorPID)
+			d.saveLocked(j)
+			d.notifyLocked()
+		}
+	}
+	return d.viewLocked(j), nil
+}
+
+// MaxWait is the longest a single Wait call blocks.
+const MaxWait = 120 * time.Second
+
+// Wait blocks until the job finishes (or, with untilReady, is ready), or maxWait passes, and returns its view.
+func (d *Daemon) Wait(ref string, maxWait time.Duration, untilReady bool) (model.View, error) {
+	if maxWait <= 0 || maxWait > MaxWait {
+		maxWait = MaxWait
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	for {
+		d.mu.Lock()
+		j, err := d.resolveLocked(ref)
+		if err != nil {
+			d.mu.Unlock()
+			return model.View{}, err
+		}
+		if j.State.Terminal() || (untilReady && j.State == model.Ready) {
+			v := d.viewLocked(j)
+			d.mu.Unlock()
+			return v, nil
+		}
+		ch := d.changed
+		ref = j.ID // a key could start matching a newer job; stay on this one
+		d.mu.Unlock()
+		select {
+		case <-ch:
+		case <-timer.C:
+			return d.Status(ref)
+		}
+	}
+}
+
+// LogChunk is a slice of a job's output.
+type LogChunk struct {
+	Text       string `json:"text"`
+	Offset     int64  `json:"offset"`
+	NextOffset int64  `json:"next_offset"`
+	Size       int64  `json:"size"`
+	EOF        bool   `json:"eof"` // the job is finished and everything has been read
+	State      model.State `json:"state"`
+}
+
+// Logs reads output: from offset (up to maxBytes), or the last tailLines lines when tailLines > 0.
+func (d *Daemon) Logs(ref string, offset, maxBytes int64, tailLines int) (LogChunk, error) {
+	j, err := d.Resolve(ref)
+	if err != nil {
+		return LogChunk{}, err
+	}
+	d.mu.Lock()
+	state := j.State
+	d.mu.Unlock()
+	size := d.Paths.LogSize(j.ID)
+	if tailLines > 0 {
+		text := d.Paths.TailLines(j.ID, tailLines)
+		return LogChunk{Text: text, Offset: size - int64(len(text)), NextOffset: size, Size: size,
+			EOF: state.Terminal(), State: state}, nil
+	}
+	if maxBytes <= 0 || maxBytes > 1<<20 {
+		maxBytes = 64 * 1024
+	}
+	data, next, err := d.Paths.ReadLog(j.ID, offset, maxBytes)
+	if err != nil {
+		return LogChunk{}, err
+	}
+	return LogChunk{Text: string(data), Offset: offset, NextOffset: next, Size: size,
+		EOF: state.Terminal() && next >= size, State: state}, nil
+}
+
+// Prune removes finished jobs older than RetainDays, with their logs.
+func (d *Daemon) Prune() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	cutoff := d.Now().Add(-time.Duration(d.Config.RetainDays) * 24 * time.Hour)
+	var removed []string
+	for id, j := range d.jobs {
+		if j.State.Terminal() && j.FinishedAt != nil && j.FinishedAt.Before(cutoff) {
+			if err := os.RemoveAll(d.Paths.JobDir(id)); err == nil {
+				delete(d.jobs, id)
+				removed = append(removed, id)
+			}
+		}
+	}
+	sort.Strings(removed)
+	return removed
+}
