@@ -1,0 +1,168 @@
+// Package model holds the job types shared by the daemon, the supervisor, the CLI and the MCP shim.
+package model
+
+import (
+	"fmt"
+	"time"
+)
+
+// SchemaVersion is bumped on any incompatible change to the request, job or protocol JSON.
+const SchemaVersion = 1
+
+// State of a job. Terminal states never change again.
+type State string
+
+const (
+	Queued     State = "queued"
+	Running    State = "running"
+	Ready      State = "ready" // ready_on matched: still running, but usable (e.g. a server listening)
+	Succeeded  State = "succeeded"
+	Failed     State = "failed"
+	TimedOut   State = "timed_out"
+	IdleKilled State = "idle_killed"
+	Cancelled  State = "cancelled"
+	Orphaned   State = "orphaned" // its supervisor vanished without recording an outcome
+)
+
+// Terminal reports whether s is a final state.
+func (s State) Terminal() bool {
+	switch s {
+	case Succeeded, Failed, TimedOut, IdleKilled, Cancelled, Orphaned:
+		return true
+	}
+	return false
+}
+
+// Active reports whether a job in s still occupies (or waits for) resources.
+func (s State) Active() bool { return s == Queued || s == Running || s == Ready }
+
+// ExitCode is the CLI exit code for a finished job: 0 ok, 1 failed, 3 timeout, 4 infra, 5 cancelled.
+// StillRunning (6) is returned when a bounded wait ran out first.
+func (s State) ExitCode() int {
+	switch s {
+	case Succeeded:
+		return 0
+	case Failed:
+		return 1
+	case TimedOut, IdleKilled:
+		return 3
+	case Cancelled:
+		return 5
+	case Queued, Running, Ready:
+		return StillRunning
+	}
+	return 4
+}
+
+// StillRunning is the exit code of a wait that handed back before the job finished.
+const StillRunning = 6
+
+// Kind says which pool a job runs in, as in .NET: CPU-bound work vs. waiting (downloads, servers, polling).
+type Kind string
+
+const (
+	CPU Kind = "cpu"
+	IO  Kind = "io"
+)
+
+// LockMode of a named lock: many shared holders, or one exclusive holder.
+type LockMode string
+
+const (
+	Exclusive LockMode = "exclusive"
+	Shared    LockMode = "shared"
+)
+
+// Lock is a named resource a job holds while it runs, e.g. "repo-x/node_modules".
+type Lock struct {
+	Name string   `json:"name"`
+	Mode LockMode `json:"mode,omitempty"` // default exclusive
+}
+
+// Request is what a client submits.
+type Request struct {
+	Schema   int               `json:"schema,omitempty"`
+	Cmd      string            `json:"cmd"`               // run by the shell (sh -c / cmd /C)
+	Cwd      string            `json:"cwd,omitempty"`     // default: the client's directory
+	Env      map[string]string `json:"env,omitempty"`     // added to the daemon's environment
+	Kind     Kind              `json:"kind,omitempty"`    // default cpu
+	Weight   int               `json:"weight,omitempty"`  // CPU budget units (default 1); ignored for io
+	Priority int               `json:"priority,omitempty"`
+	Label    string            `json:"label,omitempty"`
+	Session  string            `json:"session,omitempty"` // the submitting agent's session, for display and callbacks
+
+	// Key makes submits idempotent: resubmitting an active or successfully finished job with the same key (and an
+	// unchanged source tree) attaches to it instead of running again. Empty = derived from cmd + cwd + env + the
+	// cwd's source fingerprint. "-" = never deduplicate.
+	Key   string `json:"key,omitempty"`
+	Force bool   `json:"force,omitempty"` // run even if the key matches a finished success
+
+	TimeoutSec     int    `json:"timeout_sec,omitempty"`      // wall clock; default 1800, capped by the daemon
+	IdleTimeoutSec *int   `json:"idle_timeout_sec,omitempty"` // no output for this long = hung; default 600, 0 = off
+	FailOn         string `json:"fail_on,omitempty"`          // regex on output: end the job early as failed
+	ReadyOn        string `json:"ready_on,omitempty"`         // regex on output: mark ready, keep running
+	Locks          []Lock `json:"locks,omitempty"`
+}
+
+// Defaults the daemon applies to a request before queueing it.
+const (
+	DefaultTimeoutSec     = 1800
+	DefaultIdleTimeoutSec = 600
+	MaxTimeoutSec         = 6 * 3600
+)
+
+// Event is one line of a job's history.
+type Event struct {
+	At   time.Time `json:"at"`
+	What string    `json:"what"`
+}
+
+// Job is a request plus everything that happened to it.
+type Job struct {
+	Schema      int        `json:"schema"`
+	ID          string     `json:"id"`
+	Seq         int64      `json:"seq"`
+	Key         string     `json:"key"`
+	Fingerprint string     `json:"fingerprint,omitempty"`
+	Request     Request    `json:"request"`
+	State       State      `json:"state"`
+	SubmittedAt time.Time  `json:"submitted_at"`
+	StartedAt   *time.Time `json:"started_at,omitempty"`
+	ReadyAt     *time.Time `json:"ready_at,omitempty"`
+	FinishedAt  *time.Time `json:"finished_at,omitempty"`
+	ExitCode    *int       `json:"exit_code,omitempty"`
+	KillReason  string     `json:"kill_reason,omitempty"`
+	SupervisorPID int      `json:"supervisor_pid,omitempty"`
+	CancelRequested bool   `json:"cancel_requested,omitempty"`
+	Events      []Event    `json:"events"`
+}
+
+// AddEvent appends a timestamped history line.
+func (j *Job) AddEvent(at time.Time, format string, args ...any) {
+	j.Events = append(j.Events, Event{At: at.UTC(), What: fmt.Sprintf(format, args...)})
+}
+
+// Status is what the supervisor records in the job directory; the daemon folds it into the job.
+type Status struct {
+	SupervisorPID int        `json:"supervisor_pid"`
+	ChildPID      int        `json:"child_pid,omitempty"`
+	StartedAt     time.Time  `json:"started_at"`
+	ReadyAt       *time.Time `json:"ready_at,omitempty"`
+	LastOutputAt  *time.Time `json:"last_output_at,omitempty"`
+	FinishedAt    *time.Time `json:"finished_at,omitempty"`
+	ExitCode      *int       `json:"exit_code,omitempty"`
+	State         State      `json:"state"` // running, ready, or a terminal state
+	KillReason    string     `json:"kill_reason,omitempty"`
+	Error         string     `json:"error,omitempty"` // could not start the command
+}
+
+// View is a job as clients see it: the job plus live, derived fields.
+type View struct {
+	Job
+	Position     *int       `json:"position,omitempty"` // in the queue, 0 = next
+	LogSize      int64      `json:"log_size"`
+	LastOutputAt *time.Time `json:"last_output_at,omitempty"`
+	DurationSec  *float64   `json:"duration_sec,omitempty"`
+	Tail         string     `json:"tail,omitempty"` // last lines of output, on finished jobs
+	Attached     bool       `json:"attached,omitempty"` // submit matched an existing job by key
+}
