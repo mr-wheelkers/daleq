@@ -161,3 +161,25 @@ func TestBadCommandDirectory(t *testing.T) {
 		t.Fatalf("%+v", st)
 	}
 }
+
+func TestReadyJobIsNotIdleKilled(t *testing.T) {
+	st, _, _ := run(t, Spec{Cmd: "echo listening; sleep 2", ReadyOn: "listening", IdleTimeoutSec: 1}, nil)
+	if st.State != model.Succeeded || st.ReadyAt == nil {
+		t.Fatalf("%+v", st)
+	}
+}
+
+func TestOneSupervisorPerJob(t *testing.T) {
+	p := store.Paths{Root: t.TempDir()}
+	p.Ensure()
+	store.WriteJSON(p.Spec("j"), Spec{Cmd: "sleep 1", Cwd: t.TempDir(), TimeoutSec: 5})
+	done := make(chan error)
+	go func() { done <- Run(p, "j", fast()) }()
+	time.Sleep(200 * time.Millisecond)
+	if err := Run(p, "j", fast()); err == nil {
+		t.Fatal("a second supervisor for the same job must refuse")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

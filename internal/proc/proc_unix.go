@@ -6,7 +6,10 @@ package proc
 import (
 	"errors"
 	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
+	"time"
 )
 
 // Shell returns the command that runs cmd through the platform shell.
@@ -51,3 +54,37 @@ func Alive(pid int) bool {
 
 // Signal sends SIGTERM to a single process (the supervisor).
 func Signal(pid int) { _ = syscall.Kill(pid, syscall.SIGTERM) }
+
+// StartTime returns when process pid started, from ps (elapsed time), or false if it cannot tell.
+func StartTime(pid int) (time.Time, bool) {
+	out, err := exec.Command("ps", "-o", "etime=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return time.Time{}, false
+	}
+	return parseEtime(strings.TrimSpace(string(out)))
+}
+
+// parseEtime reads ps's [[dd-]hh:]mm:ss.
+func parseEtime(s string) (time.Time, bool) {
+	if s == "" {
+		return time.Time{}, false
+	}
+	days := 0
+	if d, rest, ok := strings.Cut(s, "-"); ok {
+		n, err := strconv.Atoi(d)
+		if err != nil {
+			return time.Time{}, false
+		}
+		days, s = n, rest
+	}
+	parts := strings.Split(s, ":")
+	secs := 0
+	for _, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return time.Time{}, false
+		}
+		secs = secs*60 + n
+	}
+	return time.Now().Add(-time.Duration(days*86400+secs) * time.Second), true
+}

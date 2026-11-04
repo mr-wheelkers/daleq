@@ -51,8 +51,14 @@ func (p Paths) Log(id string) string     { return filepath.Join(p.JobDir(id), "o
 func (p Paths) Cancel(id string) string  { return filepath.Join(p.JobDir(id), "cancel") }
 func (p Paths) Spec(id string) string    { return filepath.Join(p.JobDir(id), "spec.json") }
 func (p Paths) DaemonLog() string        { return filepath.Join(p.Root, "daemon.log") }
-func (p Paths) PIDFile() string          { return filepath.Join(p.Root, "daemon.pid") }
-func (p Paths) Config() string           { return filepath.Join(p.Root, "config.json") }
+func (p Paths) DaemonLock() string       { return filepath.Join(p.Root, "daemon.lock") }
+
+// SupervisorLock is held by a job's supervisor for as long as it lives.
+func (p Paths) SupervisorLock(id string) string {
+	return filepath.Join(p.JobDir(id), "supervisor.lock")
+}
+func (p Paths) PIDFile() string { return filepath.Join(p.Root, "daemon.pid") }
+func (p Paths) Config() string  { return filepath.Join(p.Root, "config.json") }
 
 // Socket is $TASKD_SOCKET, else taskd.sock in the root (unix sockets work on Windows 10+ too).
 func (p Paths) Socket() string {

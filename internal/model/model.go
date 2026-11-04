@@ -90,6 +90,7 @@ type Request struct {
 	Priority int               `json:"priority,omitempty"`
 	Label    string            `json:"label,omitempty"`
 	Session  string            `json:"session,omitempty"` // the submitting agent's session, for display and callbacks
+	Path     string            `json:"path,omitempty"`    // the client's PATH, so jobs find the same tools (not part of the key)
 
 	// Key makes submits idempotent: resubmitting an active or successfully finished job with the same key (and an
 	// unchanged source tree) attaches to it instead of running again. Empty = derived from cmd + cwd + env + the
@@ -150,16 +151,17 @@ func (j *Job) AddEvent(at time.Time, format string, args ...any) {
 
 // Status is what the supervisor records in the job directory; the daemon folds it into the job.
 type Status struct {
-	SupervisorPID int        `json:"supervisor_pid"`
-	ChildPID      int        `json:"child_pid,omitempty"`
-	StartedAt     time.Time  `json:"started_at"`
-	ReadyAt       *time.Time `json:"ready_at,omitempty"`
-	LastOutputAt  *time.Time `json:"last_output_at,omitempty"`
-	FinishedAt    *time.Time `json:"finished_at,omitempty"`
-	ExitCode      *int       `json:"exit_code,omitempty"`
-	State         State      `json:"state"` // running, ready, or a terminal state
-	KillReason    string     `json:"kill_reason,omitempty"`
-	Error         string     `json:"error,omitempty"` // could not start the command
+	SupervisorPID  int        `json:"supervisor_pid"`
+	ChildPID       int        `json:"child_pid,omitempty"`
+	ChildStartedAt *time.Time `json:"child_started_at,omitempty"`
+	StartedAt      time.Time  `json:"started_at"`
+	ReadyAt        *time.Time `json:"ready_at,omitempty"`
+	LastOutputAt   *time.Time `json:"last_output_at,omitempty"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
+	ExitCode       *int       `json:"exit_code,omitempty"`
+	State          State      `json:"state"` // running, ready, or a terminal state
+	KillReason     string     `json:"kill_reason,omitempty"`
+	Error          string     `json:"error,omitempty"` // could not start the command
 }
 
 // View is a job as clients see it: the job plus live, derived fields.

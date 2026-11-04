@@ -39,7 +39,8 @@ func Of(dir string) string {
 	}
 	fmt.Fprintf(h, "diff %d\n", len(diff))
 	h.Write(diff)
-	untracked, _ := git("ls-files", "--others", "--exclude-standard", "-z")
+	// From the top: run in a subdirectory, ls-files would list only that subtree, relative to it.
+	untracked, _ := git("-C", top, "ls-files", "--others", "--exclude-standard", "-z")
 	var hashed int64
 	for _, name := range bytes.Split(untracked, []byte{0}) {
 		if len(name) == 0 {

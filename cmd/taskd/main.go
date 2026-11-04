@@ -130,7 +130,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 64
 		case errors.Is(err, flag.ErrHelp):
 			return 0
-		case errors.Is(err, server.ErrNotFound):
+		case client.IsUsage(err):
 			return 64
 		}
 		return 4

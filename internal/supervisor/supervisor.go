@@ -25,7 +25,8 @@ type Spec struct {
 	Cwd            string            `json:"cwd"`
 	Env            map[string]string `json:"env,omitempty"`
 	TimeoutSec     int               `json:"timeout_sec"`
-	IdleTimeoutSec int               `json:"idle_timeout_sec"` // 0 = off
+	IdleTimeoutSec int               `json:"idle_timeout_sec"` // 0 = off; also off once ready
+	Path           string            `json:"path,omitempty"`   // the submitting client's PATH
 	FailOn         string            `json:"fail_on,omitempty"`
 	ReadyOn        string            `json:"ready_on,omitempty"`
 }
@@ -103,6 +104,18 @@ func indexByte(b []byte, c byte) int {
 
 // Run executes the job in paths.JobDir(id) and returns when it has ended and status.json holds the outcome.
 func Run(paths store.Paths, id string, opt Options) error {
+	// Before anything else: a cancel arriving this early must not kill us with the default action and leave the
+	// command unsupervised.
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, syscall.SIGTERM, os.Interrupt)
+	defer signal.Stop(sigs)
+	// The lock is how the daemon knows we are alive, immune to pid reuse.
+	release, err := proc.HoldLock(paths.SupervisorLock(id))
+	if err != nil {
+		return fmt.Errorf("supervisor lock: %w", err)
+	}
+	defer release()
+
 	var spec Spec
 	if err := store.ReadJSON(paths.Spec(id), &spec); err != nil {
 		return fmt.Errorf("read spec: %w", err)
@@ -117,7 +130,6 @@ func Run(paths store.Paths, id string, opt Options) error {
 	}
 
 	m := &matcher{}
-	var err error
 	if spec.FailOn != "" {
 		if m.failOn, err = regexp.Compile(spec.FailOn); err != nil {
 			return fail(fmt.Errorf("fail_on: %w", err))
@@ -149,7 +161,7 @@ func Run(paths store.Paths, id string, opt Options) error {
 
 	cmd := proc.Shell(spec.Cmd)
 	cmd.Dir = spec.Cwd
-	cmd.Env = buildEnv(spec.Env)
+	cmd.Env = buildEnv(spec.Path, spec.Env)
 	proc.NewGroup(cmd)
 	devnull, err := os.Open(os.DevNull)
 	if err != nil {
@@ -171,6 +183,7 @@ func Run(paths store.Paths, id string, opt Options) error {
 	pw.Close()
 	pid := cmd.Process.Pid
 	st.ChildPID = pid
+	st.ChildStartedAt = ptrTime(time.Now().UTC())
 
 	lastOutput := time.Now()
 	st.LastOutputAt = ptrTime(lastOutput.UTC())
@@ -201,10 +214,6 @@ func Run(paths store.Paths, id string, opt Options) error {
 
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
-
-	sigs := make(chan os.Signal, 2)
-	signal.Notify(sigs, syscall.SIGTERM, os.Interrupt)
-	defer signal.Stop(sigs)
 
 	deadline := time.Now().Add(time.Duration(spec.TimeoutSec) * time.Second)
 	idle := time.Duration(spec.IdleTimeoutSec) * time.Second
@@ -248,7 +257,7 @@ loop:
 			if spec.TimeoutSec > 0 && now.After(deadline) {
 				stop(model.TimedOut, fmt.Sprintf("timed out after %s", time.Duration(spec.TimeoutSec)*time.Second))
 			}
-			if idle > 0 && now.Sub(lo) >= idle {
+			if idle > 0 && st.ReadyAt == nil && !readyHit && now.Sub(lo) >= idle { // a ready server may go quiet
 				stop(model.IdleKilled, fmt.Sprintf("no output for %s", idle))
 			}
 			changed := false
@@ -320,8 +329,11 @@ func exitCode(err error) int {
 }
 
 // buildEnv is the daemon's environment, made non-interactive, plus the job's own variables.
-func buildEnv(extra map[string]string) []string {
+func buildEnv(path string, extra map[string]string) []string {
 	env := os.Environ()
+	if path != "" {
+		env = append(env, "PATH="+path)
+	}
 	for k, v := range map[string]string{
 		"CI": "true", "TERM": "dumb", "NO_COLOR": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true",
 		"PAGER": "cat", "GIT_PAGER": "cat", "DEBIAN_FRONTEND": "noninteractive", "npm_config_yes": "true",
