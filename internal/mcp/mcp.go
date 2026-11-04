@@ -157,6 +157,8 @@ func tools() []any {
 				"env":      map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Extra environment variables"},
 				"label":    str("Short label shown in listings"),
 				"wait_sec": num("Wait up to this long (max 120) for the job to finish before returning"),
+				"notify":   str("Shell command run when the job ends (TASKD_ID, TASKD_STATE, TASKD_EXIT… in env), retried with backoff. \"claude\" resumes your session with a one-line report (needs session)."),
+				"session":  str("Your Claude Code session id, for notify=\"claude\""),
 			}, "cmd"),
 		},
 		map[string]any{
@@ -268,7 +270,9 @@ func call(cl client.Client, name string, raw json.RawMessage) (string, error) {
 		if r.Cwd == "" {
 			r.Cwd, _ = os.Getwd()
 		}
-		r.Session = os.Getenv("CLAUDE_SESSION_ID")
+		if r.Session == "" {
+			r.Session = os.Getenv("CLAUDE_SESSION_ID")
+		}
 		res, err := cl.Call(server.Request{Op: server.OpSubmit, Job: &r})
 		if err != nil {
 			return "", err

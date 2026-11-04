@@ -102,6 +102,11 @@ type Request struct {
 	FailOn         string `json:"fail_on,omitempty"`          // regex on output: end the job early as failed
 	ReadyOn        string `json:"ready_on,omitempty"`         // regex on output: mark ready, keep running
 	Locks          []Lock `json:"locks,omitempty"`
+
+	// Notify is a shell command the daemon runs when the job ends, with TASKD_ID, TASKD_STATE, TASKD_EXIT,
+	// TASKD_KILL_REASON, TASKD_LABEL, TASKD_CMD, TASKD_LOG and TASKD_SESSION set. A failing notify is retried
+	// with backoff (rate-limited agents). "claude" is a preset: resume the submitting session headlessly.
+	Notify string `json:"notify,omitempty"`
 }
 
 // Defaults the daemon applies to a request before queueing it.
@@ -119,22 +124,23 @@ type Event struct {
 
 // Job is a request plus everything that happened to it.
 type Job struct {
-	Schema          int        `json:"schema"`
-	ID              string     `json:"id"`
-	Seq             int64      `json:"seq"`
-	Key             string     `json:"key"`
-	Fingerprint     string     `json:"fingerprint,omitempty"`
-	Request         Request    `json:"request"`
-	State           State      `json:"state"`
-	SubmittedAt     time.Time  `json:"submitted_at"`
-	StartedAt       *time.Time `json:"started_at,omitempty"`
-	ReadyAt         *time.Time `json:"ready_at,omitempty"`
-	FinishedAt      *time.Time `json:"finished_at,omitempty"`
-	ExitCode        *int       `json:"exit_code,omitempty"`
-	KillReason      string     `json:"kill_reason,omitempty"`
-	SupervisorPID   int        `json:"supervisor_pid,omitempty"`
-	CancelRequested bool       `json:"cancel_requested,omitempty"`
-	Events          []Event    `json:"events"`
+	Schema          int          `json:"schema"`
+	ID              string       `json:"id"`
+	Seq             int64        `json:"seq"`
+	Key             string       `json:"key"`
+	Fingerprint     string       `json:"fingerprint,omitempty"`
+	Request         Request      `json:"request"`
+	State           State        `json:"state"`
+	SubmittedAt     time.Time    `json:"submitted_at"`
+	StartedAt       *time.Time   `json:"started_at,omitempty"`
+	ReadyAt         *time.Time   `json:"ready_at,omitempty"`
+	FinishedAt      *time.Time   `json:"finished_at,omitempty"`
+	ExitCode        *int         `json:"exit_code,omitempty"`
+	KillReason      string       `json:"kill_reason,omitempty"`
+	SupervisorPID   int          `json:"supervisor_pid,omitempty"`
+	CancelRequested bool         `json:"cancel_requested,omitempty"`
+	Notify          *NotifyState `json:"notify,omitempty"`
+	Events          []Event      `json:"events"`
 }
 
 // AddEvent appends a timestamped history line.
@@ -165,4 +171,13 @@ type View struct {
 	DurationSec  *float64   `json:"duration_sec,omitempty"`
 	Tail         string     `json:"tail,omitempty"`     // last lines of output, on finished jobs
 	Attached     bool       `json:"attached,omitempty"` // submit matched an existing job by key
+}
+
+// NotifyState tracks the completion callback of a finished job.
+type NotifyState struct {
+	Attempts int        `json:"attempts"`
+	NextAt   *time.Time `json:"next_at,omitempty"`
+	DoneAt   *time.Time `json:"done_at,omitempty"`
+	GaveUp   bool       `json:"gave_up,omitempty"`
+	Error    string     `json:"error,omitempty"`
 }

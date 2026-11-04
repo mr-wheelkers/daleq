@@ -74,6 +74,8 @@ type Daemon struct {
 	changed chan struct{} // closed and replaced on every change, to wake waiters
 	live    map[string]*liveInfo
 	stop    chan struct{}
+
+	notifying map[string]bool // callbacks in flight
 }
 
 type liveInfo struct {
@@ -87,7 +89,7 @@ func New(paths store.Paths, cfg Config, launch Launcher) (*Daemon, error) {
 	}
 	d := &Daemon{Paths: paths, Config: cfg.withDefaults(), Launch: launch, SignalSupervisor: proc.Signal, Now: time.Now,
 		Logf: func(string, ...any) {}, jobs: map[string]*model.Job{}, changed: make(chan struct{}),
-		live: map[string]*liveInfo{}, stop: make(chan struct{})}
+		live: map[string]*liveInfo{}, stop: make(chan struct{}), notifying: map[string]bool{}}
 	jobs, problems := paths.LoadAll()
 	for _, p := range problems {
 		d.Logf("unreadable job record moved aside: %s", p)
@@ -186,6 +188,9 @@ func (d *Daemon) normalize(r model.Request) (model.Request, error) {
 	} else if *r.IdleTimeoutSec < 0 {
 		v := 0
 		r.IdleTimeoutSec = &v
+	}
+	if r.Notify == "claude" && r.Session == "" {
+		return r, errors.New(`notify "claude" needs the submitting session id (session)`)
 	}
 	for _, re := range []string{r.FailOn, r.ReadyOn} {
 		if re != "" {
@@ -440,6 +445,7 @@ func (d *Daemon) finishLocked(j *model.Job, now time.Time, s model.State, code *
 		what += " — " + reason
 	}
 	j.AddEvent(now, "%s", what)
+	d.armNotifyLocked(j, now)
 	d.saveLocked(j)
 	d.notifyLocked()
 }
@@ -514,6 +520,7 @@ func (d *Daemon) poll() {
 		}
 	}
 	d.scheduleLocked()
+	d.notifyDueLocked(now)
 }
 
 // Resolve finds a job by id, by key (latest), or by a unique id prefix/suffix.

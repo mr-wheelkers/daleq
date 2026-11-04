@@ -292,3 +292,40 @@ func TestBadRequests(t *testing.T) {
 		}
 	}
 }
+
+func TestNotifyRunsOnceWithJobEnvironmentAndRetries(t *testing.T) {
+	d := newDaemon(t, Config{})
+	out := t.TempDir() + "/notified"
+	v, _ := d.Submit(model.Request{Cmd: "exit 3", Cwd: t.TempDir(), Key: "-", Label: "lbl",
+		Notify: `echo "$TASKD_ID $TASKD_STATE $TASKD_EXIT $TASKD_LABEL" >> ` + out})
+	waitDone(t, d, v.ID)
+	var data []byte
+	for i := 0; i < 100 && len(data) == 0; i++ {
+		time.Sleep(50 * time.Millisecond)
+		data, _ = os.ReadFile(out)
+	}
+	if strings.TrimSpace(string(data)) != v.ID+" failed 3 lbl" {
+		t.Fatalf("%q", data)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if data, _ = os.ReadFile(out); strings.Count(string(data), "\n") != 1 {
+		t.Fatalf("notified more than once: %q", data)
+	}
+	s, _ := d.Status(v.ID)
+	if s.Notify == nil || s.Notify.DoneAt == nil || s.Notify.Attempts != 1 {
+		t.Fatalf("%+v", s.Notify)
+	}
+
+	f, _ := d.Submit(model.Request{Cmd: "true", Cwd: t.TempDir(), Key: "-", Notify: "exit 1"})
+	waitDone(t, d, f.ID)
+	for i := 0; i < 100; i++ {
+		time.Sleep(50 * time.Millisecond)
+		if s, _ := d.Status(f.ID); s.Notify != nil && s.Notify.Attempts == 1 {
+			if s.Notify.DoneAt != nil || s.Notify.NextAt == nil || s.Notify.NextAt.Sub(time.Now()) < 50*time.Second {
+				t.Fatalf("a failed notify is retried later: %+v", s.Notify)
+			}
+			return
+		}
+	}
+	t.Fatal("notify never attempted")
+}

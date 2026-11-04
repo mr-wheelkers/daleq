@@ -38,7 +38,9 @@ const usage = `taskd — run long commands for agents without blocking them
       --fail-on RE        output regex that ends the job as failed
       --ready-on RE       output regex that marks the job ready (keeps running)
       --lock NAME[:shared]  named lock, repeatable               --env K=V   repeatable
-      --cwd DIR  --label TEXT  --wait  --until-ready  --max-wait SEC  --json
+      --notify CMD        run when the job ends (env TASKD_ID, TASKD_STATE, TASKD_EXIT, …), retried with backoff;
+                          "claude" = resume --session headlessly with a one-line report
+      --cwd DIR  --label TEXT  --session ID  --wait  --until-ready  --max-wait SEC  --json
   taskd status [REF] [--json]       one job (REF = id, key, or a unique part of an id); without REF: list
   taskd list [--all] [--limit N] [--json]
   taskd wait REF [--max-wait SEC] [--until-ready] [--json]
@@ -235,6 +237,8 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	fs.StringVar(&r.ReadyOn, "ready-on", "", "")
 	fs.StringVar(&r.Cwd, "cwd", "", "")
 	fs.StringVar(&r.Label, "label", "", "")
+	fs.StringVar(&r.Notify, "notify", "", "")
+	fs.StringVar(&r.Session, "session", "", "")
 	fs.Var(&envs, "env", "")
 	fs.Var(&locks, "lock", "")
 	wait := fs.Bool("wait", false, "")
@@ -273,7 +277,9 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		name, mode, _ := strings.Cut(l, ":")
 		r.Locks = append(r.Locks, model.Lock{Name: name, Mode: model.LockMode(mode)})
 	}
-	r.Session = os.Getenv("CLAUDE_SESSION_ID")
+	if r.Session == "" {
+		r.Session = os.Getenv("CLAUDE_SESSION_ID")
+	}
 	res, err := cl.Call(server.Request{Op: server.OpSubmit, Job: &r})
 	if err != nil {
 		return 4, err
