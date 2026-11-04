@@ -27,16 +27,18 @@ Done:
 - persistence and restart: supervisors outlive the daemon, orphan detection, pruning
 - timestamps, events, queue position, exit codes, log offsets and tails in every response
 
+Also done:
+- completion callbacks (`--notify CMD`, preset `claude`), retried with backoff and persisted
+- `taskd doctor`
+
 Still open in phase 1, in order:
 1. **Run it for real on the Mac** for a few days with the hook on, and tune the hook patterns and defaults.
-2. **Completion callback**: optional `notify` on submit, run by the daemon when the job ends, with
-   `TASKD_ID`/`TASKD_STATE`/`TASKD_EXIT` in the environment. The built-in preset
-   `claude --resume $SESSION -p "taskd job … finished: …"` retries with backoff while the session is rate-limited.
-3. **Windows Job Objects**: assign each command to a job object with KILL_ON_JOB_CLOSE, replacing `taskkill /T`.
+   Check whether `notify: claude` (headless `claude --resume … -p`) behaves well while the interactive session is
+   open. If it doesn't, switch the preset to a desktop notification.
+2. **Windows Job Objects**: assign each command to a job object with KILL_ON_JOB_CLOSE, replacing `taskkill /T`.
    Then test on Windows. The socket already works there (AF_UNIX on Windows 10 1803+).
-4. `taskd doctor`: daemon up, socket, disk use of the home, stale jobs, hook installed, PATH.
-5. Output size cap per job (rotate or truncate `output.log` beyond e.g. 200 MB, keeping head and tail).
-6. Optional launchd/systemd units for people who want the daemon always on (auto-start covers the rest).
+3. Output size cap per job (rotate or truncate `output.log` beyond e.g. 200 MB, keeping head and tail).
+4. Optional launchd/systemd units for people who want the daemon always on (auto-start covers the rest).
 
 ## Phase 2 — plugin protocol and resource pools
 

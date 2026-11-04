@@ -47,6 +47,7 @@ const usage = `taskd — run long commands for agents without blocking them
   taskd logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]
   taskd cancel REF
   taskd prune                        remove finished jobs older than retain_days
+  taskd doctor                       check the install, the daemon and the Claude Code hook
   taskd mcp                          MCP server on stdio (for Claude Code); starts the daemon when needed
   taskd hook pretooluse              Claude Code PreToolUse hook: send long/waiting Bash commands to taskd
   taskd serve                        run the daemon in the foreground (normally started on demand)
@@ -109,6 +110,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 64
 		}
 		code = hook.PreToolUse(os.Stdin, stdout, stderr)
+	case "doctor":
+		code, err = doctor(cl, stdout)
 	case "ping":
 		var res server.Response
 		if res, err = cl.Call(server.Request{Op: server.OpPing}); err == nil {

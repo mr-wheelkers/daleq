@@ -1,0 +1,120 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/client"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/server"
+)
+
+// doctor checks the installation and the daemon, printing one line per check. Exit 0 when nothing failed.
+func doctor(cl client.Client, stdout io.Writer) (int, error) {
+	failed := 0
+	ok := func(format string, args ...any) { fmt.Fprintf(stdout, "ok    "+format+"\n", args...) }
+	warn := func(format string, args ...any) { fmt.Fprintf(stdout, "warn  "+format+"\n", args...) }
+	bad := func(format string, args ...any) { failed++; fmt.Fprintf(stdout, "FAIL  "+format+"\n", args...) }
+
+	ok("taskd %s (schema %d)", server.Version, model.SchemaVersion)
+	if p, err := exec.LookPath("taskd"); err != nil {
+		bad("taskd is not on PATH: the MCP server and the hook call `taskd` (scripts/install.sh, then add ~/.local/bin to PATH)")
+	} else {
+		ok("on PATH: %s", p)
+	}
+	root := cl.Paths.Root
+	if err := cl.Paths.Ensure(); err != nil {
+		bad("home %s: %v", root, err)
+		return 1, nil
+	}
+	ok("home %s", root)
+	if sock := cl.Paths.Socket(); len(sock) > 100 {
+		bad("socket path is %d bytes, over the ~104 unix limit: set TASKD_SOCKET to a shorter path (%s)", len(sock), sock)
+	}
+	var size int64
+	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			if fi, err := d.Info(); err == nil {
+				size += fi.Size()
+			}
+		}
+		return nil
+	})
+	if size > 5<<30 {
+		warn("home uses %.1f GB: `taskd prune`, or lower retain_days in config.json", float64(size)/(1<<30))
+	} else {
+		ok("home uses %.1f MB", float64(size)/(1<<20))
+	}
+
+	res, err := cl.Call(server.Request{Op: server.OpPing})
+	if err != nil {
+		bad("daemon: %v (log: %s)", err, cl.Paths.DaemonLog())
+		return 1, nil
+	}
+	if res.Version != server.Version {
+		warn("daemon runs %s, this binary is %s: stop it (kill $(cat %q)) to restart on the new one", res.Version, server.Version, cl.Paths.PIDFile())
+	} else {
+		ok("daemon %s on %s", res.Version, cl.Paths.Socket())
+	}
+	list, err := cl.Call(server.Request{Op: server.OpList, All: true})
+	if err == nil {
+		counts := map[model.State]int{}
+		quiet := 0
+		for _, v := range list.Jobs {
+			counts[v.State]++
+			if v.State == model.Running && v.LastOutputAt != nil && time.Since(*v.LastOutputAt) > 5*time.Minute {
+				quiet++
+			}
+		}
+		var parts []string
+		for _, s := range []model.State{model.Queued, model.Running, model.Ready, model.Succeeded, model.Failed,
+			model.TimedOut, model.IdleKilled, model.Cancelled, model.Orphaned} {
+			if counts[s] > 0 {
+				parts = append(parts, fmt.Sprintf("%d %s", counts[s], s))
+			}
+		}
+		if len(parts) == 0 {
+			parts = []string{"none"}
+		}
+		ok("jobs: %s", strings.Join(parts, ", "))
+		if quiet > 0 {
+			warn("%d running job(s) without output for over 5 min (the idle watchdog ends them at their idle_timeout)", quiet)
+		}
+		if counts[model.Orphaned] > 0 {
+			warn("%d orphaned job(s): a supervisor died (machine sleep/reboot, or killed); rerun them", counts[model.Orphaned])
+		}
+	}
+
+	if home, err := os.UserHomeDir(); err == nil {
+		found := false
+		for _, f := range []string{".claude/settings.json", ".claude/settings.local.json"} {
+			if data, err := os.ReadFile(filepath.Join(home, f)); err == nil && strings.Contains(string(data), "taskd hook") {
+				found = true
+			}
+		}
+		_ = filepath.WalkDir(filepath.Join(home, ".claude", "plugins"), func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && d.Name() == "hooks.json" {
+				if data, err := os.ReadFile(p); err == nil && strings.Contains(string(data), "taskd hook") {
+					found = true
+					return fs.SkipAll
+				}
+			}
+			return nil
+		})
+		if found {
+			ok("Claude Code hook installed")
+		} else {
+			warn("no Claude Code hook found: install the taskd plugin, or add `taskd hook pretooluse` as a PreToolUse hook for Bash")
+		}
+	}
+	if failed > 0 {
+		return 1, nil
+	}
+	return 0, nil
+}
