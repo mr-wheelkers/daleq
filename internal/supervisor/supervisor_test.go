@@ -5,6 +5,7 @@ package supervisor
 import (
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,19 +109,19 @@ func TestFailOnInLastLineBeforeExit(t *testing.T) {
 }
 
 func TestReadyOnKeepsRunning(t *testing.T) {
-	var sawReady bool
+	var sawReady atomic.Bool
 	st, _, _ := run(t, Spec{Cmd: "echo booting; sleep 0.3; echo 'listening on :3000'; sleep 1.5; echo bye", ReadyOn: "listening on"},
 		func(p store.Paths) {
 			for i := 0; i < 40; i++ {
 				time.Sleep(50 * time.Millisecond)
 				if s, ok, _ := p.ReadStatus("j"); ok && s.State == model.Ready && s.FinishedAt == nil {
-					sawReady = true
+					sawReady.Store(true)
 					return
 				}
 			}
 		})
-	if !sawReady || st.State != model.Succeeded || st.ReadyAt == nil {
-		t.Fatalf("ready seen=%v final=%+v", sawReady, st)
+	if !sawReady.Load() || st.State != model.Succeeded || st.ReadyAt == nil {
+		t.Fatalf("ready seen=%v final=%+v", sawReady.Load(), st)
 	}
 }
 
