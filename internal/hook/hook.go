@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -19,35 +20,134 @@ type input struct {
 	} `json:"tool_input"`
 }
 
+// segments splits a shell command at unquoted ; & && || | and newlines. Rough, but quotes and backslashes are
+// respected, which is what matters for telling `taskd submit -- 'a; b'` apart from `a; b`.
+func segments(cmd string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote rune
+	flush := func() {
+		if s := strings.TrimSpace(cur.String()); s != "" {
+			out = append(out, s)
+		}
+		cur.Reset()
+	}
+	rs := []rune(cmd)
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else if r == '\\' && quote == '"' && i+1 < len(rs) {
+				cur.WriteRune(r)
+				i++
+				r = rs[i]
+			}
+			cur.WriteRune(r)
+		case r == '\'' || r == '"':
+			quote = r
+			cur.WriteRune(r)
+		case r == '\\' && i+1 < len(rs):
+			cur.WriteRune(r)
+			i++
+			cur.WriteRune(rs[i])
+		case r == ';' || r == '&' || r == '|' || r == '\n':
+			flush()
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	flush()
+	return out
+}
+
+var envPrefix = regexp.MustCompile(`^(\w+=\S*\s+)+`)
+
+// command strips leading VAR=value assignments and wrappers that do not change what runs long.
+func command(seg string) string {
+	seg = envPrefix.ReplaceAllString(seg, "")
+	for _, w := range []string{"exec ", "time ", "nohup ", "command "} {
+		seg = strings.TrimPrefix(seg, w)
+	}
+	return strings.TrimSpace(seg)
+}
+
 type rule struct {
 	re  *regexp.Regexp
 	why string
 }
 
-var rules = []rule{
-	{regexp.MustCompile(`\bsleep\s+([6-9]\d|\d{3,})\b`), "sleeps a minute or more"},
-	{regexp.MustCompile(`\b(while|until)\b[^;]*;\s*do\b`), "is a polling loop"},
-	{regexp.MustCompile(`(^|[;&|]\s*)watch\s`), "runs watch (never ends)"},
-	{regexp.MustCompile(`\btail\s+(-[a-zA-Z]*f|--follow)`), "follows a file (never ends)"},
-	{regexp.MustCompile(`\s--watch\b`), "runs in watch mode (never ends)"},
-	{regexp.MustCompile(`\b(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start|serve)\b`), "starts a dev server (never ends)"},
-	{regexp.MustCompile(`\bdocker[\s-]compose\b(\s+\S+)*\s+up\b`), "brings up containers"},
-	{regexp.MustCompile(`\bgh\s+run\s+watch\b`), "watches a CI run"},
-	{regexp.MustCompile(`\b(python3?\s+-m\s+http\.server|rails\s+s(erver)?|flask\s+run|uvicorn|php\s+-S)\b`), "starts a server (never ends)"},
+// Rules on one command segment, anchored at the command word where it matters.
+var segmentRules = []rule{
+	{regexp.MustCompile(`^watch\s`), "runs watch, which never ends"},
+	{regexp.MustCompile(`^tail\b.*\s(-[a-zA-Z0-9]*[fF]\b|--follow)`), "follows a file, which never ends"},
+	{regexp.MustCompile(`\s--watch(All)?(\s|$)`), "runs in watch mode, which never ends"},
+	{regexp.MustCompile(`^(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start|serve|preview)(\s|$)`), "starts a dev server, which never ends"},
+	{regexp.MustCompile(`^(npx\s+)?(serve|http-server|live-server|vite|next\s+dev|nodemon)(\s|$)`), "starts a server, which never ends"},
+	{regexp.MustCompile(`^(python3?\s+-m\s+http\.server|rails\s+s(erver)?|flask\s+run|uvicorn|gunicorn|php\s+-S|hugo\s+server|jekyll\s+serve)(\s|$)`), "starts a server, which never ends"},
+	{regexp.MustCompile(`^docker[\s-]compose\b.*\sup(\s|$)`), "brings up containers in the foreground"},
+	{regexp.MustCompile(`^gh\s+run\s+watch\b`), "watches a CI run"},
+	{regexp.MustCompile(`^(kubectl|oc)\s+.*\s(-w|--watch)(\s|$)`), "watches resources, which never ends"},
+}
+
+var (
+	sleepRe = regexp.MustCompile(`^sleep\s+(\d+(?:\.\d+)?)([smhd]?)(\s|$)`)
+	loopRe  = regexp.MustCompile(`(^|[\s;&|(])(while|until)\s`)
+	readRe  = regexp.MustCompile(`(while|until)\s+(IFS=\S*\s+)?read\b`)
+	sleepIn = regexp.MustCompile(`(^|[\s;&|(])sleep\s`)
+	detach  = regexp.MustCompile(`\s(-d|--detach)(\s|$)`)
+)
+
+func sleepSeconds(seg string) float64 {
+	m := sleepRe.FindStringSubmatch(seg)
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.ParseFloat(m[1], 64)
+	switch m[2] {
+	case "m":
+		n *= 60
+	case "h":
+		n *= 3600
+	case "d":
+		n *= 86400
+	}
+	return n
 }
 
 // Check returns why cmd should go through taskd, or "".
 func Check(cmd string, background bool) string {
-	trimmed := strings.TrimSpace(cmd)
-	if strings.HasPrefix(trimmed, "taskd ") || strings.Contains(cmd, "# taskd:allow") {
+	if strings.Contains(cmd, "# taskd:allow") {
+		return ""
+	}
+	segs := segments(cmd)
+	var rest []string // segments not handed to taskd
+	for _, s := range segs {
+		if c := command(s); c != "taskd" && !strings.HasPrefix(c, "taskd ") {
+			rest = append(rest, c)
+		}
+	}
+	if len(rest) == 0 {
 		return ""
 	}
 	if background {
 		return "would run in the background, where nothing bounds how long you end up waiting on it"
 	}
-	for _, r := range rules {
-		if r.re.MatchString(cmd) {
-			if strings.Contains(r.why, "containers") && regexp.MustCompile(`\s(-d|--detach)\b`).MatchString(cmd) {
+	// A polling loop: while/until that sleeps (a `while read` over input is fine).
+	joined := strings.Join(rest, "; ")
+	if loopRe.MatchString(joined) && sleepIn.MatchString(joined) && !readRe.MatchString(joined) {
+		return "is a polling loop"
+	}
+	for _, c := range rest {
+		if sleepSeconds(c) >= 60 {
+			return "sleeps a minute or more"
+		}
+		for _, r := range segmentRules {
+			if !r.re.MatchString(c) {
+				continue
+			}
+			if strings.HasPrefix(r.why, "brings up containers") && detach.MatchString(c) {
 				continue
 			}
 			return r.why

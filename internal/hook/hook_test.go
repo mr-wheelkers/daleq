@@ -18,6 +18,16 @@ func TestCheck(t *testing.T) {
 		"gh run watch 123",
 		"vitest --watch",
 		"python3 -m http.server 8000",
+		"sleep 5m",
+		"tail -F app.log",
+		"tail -n 100 -f app.log",
+		"jest --watchAll",
+		"npx serve dist",
+		"docker compose up; ls -d",
+		"cd web && npm run dev",
+		"PORT=3000 npm start",
+		"until curl -sf localhost:8080; do sleep 1; done",
+		"for i in 1 2 3; do echo; done; while true; do sleep 5; done",
 	}
 	for _, c := range blocked {
 		if Check(c, false) == "" {
@@ -32,6 +42,15 @@ func TestCheck(t *testing.T) {
 		"npm run dev # taskd:allow",
 		"grep -r 'while' src",
 		"npm run build",
+		"ls | while read f; do wc -l $f; done",
+		"git ls-files | while IFS= read -r f; do echo $f; done",
+		"pip install uvicorn",
+		"grep -rn uvicorn .",
+		"cd /repo && taskd submit -- npm run dev",
+		"taskd submit -- 'while ! curl x; do sleep 2; done'",
+		"vitest run --watch=false",
+		"echo 'npm run dev'",
+		"sleep 30",
 	}
 	for _, c := range allowed {
 		if why := Check(c, false); why != "" {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -108,7 +109,12 @@ func TestMCPFlow(t *testing.T) {
 	if len(tools) != 6 {
 		t.Fatalf("%d tools", len(tools))
 	}
-	dir := t.TempDir()
+	dir := t.TempDir() // a git work tree, so a finished success can be reused
+	for _, args := range [][]string{{"init", "-q"}, {"-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Skipf("git unavailable: %v %s", err, out)
+		}
+	}
 
 	done, _ := s.tool("taskd_submit", map[string]any{"cmd": "echo one; echo two", "cwd": dir, "wait_sec": 10})
 	if done["state"] != "succeeded" || done["tail"] != "one\ntwo" || done["finished_at"] == nil || done["exit_code"].(float64) != 0 {

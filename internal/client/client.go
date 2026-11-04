@@ -29,6 +29,11 @@ var ErrUnavailable = errors.New("taskd daemon unavailable")
 // Call sends one request and returns the response. A response with ok=false becomes an error.
 func (c Client) Call(req server.Request) (server.Response, error) {
 	req.Schema = model.SchemaVersion
+	if req.Job != nil && req.Job.Path == "" {
+		j := *req.Job
+		j.Path = os.Getenv("PATH") // jobs run with the submitter's tools, not the daemon starter's
+		req.Job = &j
+	}
 	res, err := c.send(req)
 	if err != nil && c.AutoStart && isUnreachable(err) {
 		if serr := c.startDaemon(); serr != nil {
@@ -43,9 +48,23 @@ func (c Client) Call(req server.Request) (server.Response, error) {
 		return res, err
 	}
 	if !res.OK {
-		return res, errors.New(res.Error)
+		return res, &Error{Code: res.Code, Msg: res.Error}
 	}
 	return res, nil
+}
+
+// Error is an error the daemon answered with.
+type Error struct {
+	Code string // not_found, bad_request, internal
+	Msg  string
+}
+
+func (e *Error) Error() string { return e.Msg }
+
+// IsUsage reports whether err is the caller's mistake (unknown job, invalid request) rather than taskd's.
+func IsUsage(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && (e.Code == "not_found" || e.Code == "bad_request")
 }
 
 func isUnreachable(err error) bool {

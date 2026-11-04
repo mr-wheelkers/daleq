@@ -3,7 +3,10 @@
 package server
 
 import (
+	"errors"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -106,9 +109,20 @@ func TestWaitIsBounded(t *testing.T) {
 	}
 }
 
+func gitRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, args := range [][]string{{"init", "-q"}, {"-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Skipf("git unavailable: %v %s", err, out)
+		}
+	}
+	return dir
+}
+
 func TestIdempotentResubmitAttachesAndForceReruns(t *testing.T) {
 	d := newDaemon(t, Config{})
-	dir := t.TempDir()
+	dir := gitRepo(t)
 	r := model.Request{Cmd: "sleep 0.5; echo once", Cwd: dir}
 	a, _ := d.Submit(r)
 	b, _ := d.Submit(r)
@@ -328,4 +342,84 @@ func TestNotifyRunsOnceWithJobEnvironmentAndRetries(t *testing.T) {
 		}
 	}
 	t.Fatal("notify never attempted")
+}
+
+func TestReuseNeedsAKnownUnchangedTree(t *testing.T) {
+	d := newDaemon(t, Config{})
+	plain := t.TempDir() // not a git work tree: no fingerprint, so a finished success is never reused
+	r := model.Request{Cmd: "cat input", Cwd: plain}
+	os.WriteFile(filepath.Join(plain, "input"), []byte("v1"), 0o644)
+	a, _ := d.Submit(r)
+	waitDone(t, d, a.ID)
+	if b, _ := d.Submit(r); b.Attached {
+		t.Fatal("reused a success without knowing the tree")
+	}
+
+	repo := gitRepo(t)
+	sub := filepath.Join(repo, "pkg")
+	os.Mkdir(sub, 0o755)
+	os.WriteFile(filepath.Join(sub, "new.go"), []byte("v1"), 0o644)
+	r = model.Request{Cmd: "true", Cwd: sub}
+	c, _ := d.Submit(r)
+	waitDone(t, d, c.ID)
+	if e, _ := d.Submit(r); !e.Attached {
+		t.Fatal("unchanged tree should reuse")
+	}
+	os.WriteFile(filepath.Join(sub, "new.go"), []byte("v2"), 0o644) // an untracked file, edited, from a subdirectory
+	if f, _ := d.Submit(r); f.Attached {
+		t.Fatal("edited untracked file must rerun")
+	}
+}
+
+func TestShrunkBudgetDoesNotWedgeThePool(t *testing.T) {
+	d := newDaemon(t, Config{CPUBudget: 8})
+	d.mu.Lock()
+	d.Config.CPUBudget = 2 // as after a restart with a smaller cpu_budget
+	d.mu.Unlock()
+	heavy, _ := d.Submit(model.Request{Cmd: "true", Cwd: t.TempDir(), Key: "-"})
+	d.mu.Lock()
+	d.jobs[heavy.ID].Request.Weight = 8
+	d.mu.Unlock()
+	if v := waitDone(t, d, heavy.ID); v.State != model.Succeeded {
+		t.Fatal(v.State)
+	}
+}
+
+func TestReadyServerIsNotIdleKilled(t *testing.T) {
+	d := newDaemon(t, Config{})
+	one := 1
+	v, _ := d.Submit(model.Request{Cmd: "echo listening; sleep 3; echo bye", Cwd: t.TempDir(), Key: "-", Kind: model.IO,
+		ReadyOn: "listening", IdleTimeoutSec: &one})
+	if v := waitDone(t, d, v.ID); v.State != model.Succeeded || v.ReadyAt == nil {
+		t.Fatalf("%s %s", v.State, v.KillReason)
+	}
+}
+
+func TestErrorKinds(t *testing.T) {
+	d := newDaemon(t, Config{})
+	if _, err := d.Status("nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	if _, err := d.Submit(model.Request{Cmd: "true", Cwd: "/nonexistent-xyz"}); !errors.Is(err, ErrBadRequest) {
+		t.Fatal(err)
+	}
+	if r := d.Handle(Request{Op: OpStatus, Ref: "nope"}); r.Code != "not_found" {
+		t.Fatal(r.Code)
+	}
+}
+
+func TestOneDaemonPerHome(t *testing.T) {
+	root, _ := os.MkdirTemp("", "tl")
+	defer os.RemoveAll(root)
+	p := store.Paths{Root: root}
+	a, _ := New(p, Config{}, inProcess)
+	b, _ := New(p, Config{}, inProcess)
+	la, err := a.Serve(filepath.Join(root, "a.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer la.Close()
+	if _, err := b.Serve(filepath.Join(root, "b.sock")); err == nil {
+		t.Fatal("a second daemon on the same home must be refused, whatever its socket")
+	}
 }

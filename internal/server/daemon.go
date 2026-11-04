@@ -63,7 +63,8 @@ type Daemon struct {
 	Paths  store.Paths
 	Config Config
 	Launch Launcher
-	// SignalSupervisor nudges a supervisor to cancel (it also polls its cancel file). Default proc.Signal.
+	// SignalSupervisor optionally nudges a supervisor to cancel. Off by default: supervisors poll their cancel
+	// file, and a signal to a recorded pid could hit an unrelated process after pid reuse.
 	SignalSupervisor func(pid int)
 	Now              func() time.Time
 	Logf             func(format string, args ...any)
@@ -75,7 +76,8 @@ type Daemon struct {
 	live    map[string]*liveInfo
 	stop    chan struct{}
 
-	notifying map[string]bool // callbacks in flight
+	notifying   map[string]bool // callbacks in flight
+	releaseLock func()          // the daemon lock, once serving
 }
 
 type liveInfo struct {
@@ -87,7 +89,7 @@ func New(paths store.Paths, cfg Config, launch Launcher) (*Daemon, error) {
 	if err := paths.Ensure(); err != nil {
 		return nil, err
 	}
-	d := &Daemon{Paths: paths, Config: cfg.withDefaults(), Launch: launch, SignalSupervisor: proc.Signal, Now: time.Now,
+	d := &Daemon{Paths: paths, Config: cfg.withDefaults(), Launch: launch, Now: time.Now,
 		Logf: func(string, ...any) {}, jobs: map[string]*model.Job{}, changed: make(chan struct{}),
 		live: map[string]*liveInfo{}, stop: make(chan struct{}), notifying: map[string]bool{}}
 	jobs, problems := paths.LoadAll()
@@ -142,8 +144,11 @@ func (d *Daemon) saveLocked(j *model.Job) {
 	}
 }
 
-// ErrNotFound is returned for an unknown job id or key.
-var ErrNotFound = errors.New("no such job")
+// ErrNotFound is returned for an unknown job id or key; ErrBadRequest for a request that cannot be run.
+var (
+	ErrNotFound   = errors.New("no such job")
+	ErrBadRequest = errors.New("bad request")
+)
 
 // normalize validates a request and fills in defaults.
 func (d *Daemon) normalize(r model.Request) (model.Request, error) {
@@ -240,7 +245,7 @@ func newID(at time.Time) string {
 func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	r, err := d.normalize(r)
 	if err != nil {
-		return model.View{}, err
+		return model.View{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
 	}
 	fp := fingerprint.Of(r.Cwd) // outside the lock: it runs git
 	key := r.Key
@@ -257,11 +262,14 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	if key != "" {
 		var match *model.Job
 		for _, j := range d.jobs {
-			if j.Key != key || j.Fingerprint != fp || j.CancelRequested {
+			if j.Key != key || j.CancelRequested {
 				continue
 			}
+			// An active job is joined by key alone: two copies of one build at once is the worse mistake (and a
+			// running job may change the tree itself). A finished success is reused only for the same, known
+			// source tree.
 			reusable := j.State.Active() ||
-				(!r.Force && j.State == model.Succeeded && j.FinishedAt != nil &&
+				(!r.Force && fp != "" && j.Fingerprint == fp && j.State == model.Succeeded && j.FinishedAt != nil &&
 					now.Sub(*j.FinishedAt) < time.Duration(d.Config.ReuseHours)*time.Hour)
 			if reusable && (match == nil || j.Seq > match.Seq) {
 				match = j
@@ -379,9 +387,28 @@ func (d *Daemon) scheduleLocked() {
 	now := d.Now()
 	cpu, io, held := d.usageLocked()
 	cpuReserved := false
+	reservedLocks := map[string]bool{} // wanted by a job that has waited too long: no new holders
+	starving := func(j *model.Job) bool {
+		return now.Sub(j.SubmittedAt) >= time.Duration(d.Config.StarvationMin)*time.Minute
+	}
 	for _, j := range d.queueLocked(now) {
 		r := j.Request
-		if !locksFree(r.Locks, held) {
+		if r.Weight > d.Config.CPUBudget { // the budget may have shrunk since it was queued
+			r.Weight = d.Config.CPUBudget
+			j.Request.Weight = r.Weight
+		}
+		blockedByReservation := false
+		for _, l := range r.Locks {
+			if reservedLocks[l.Name] {
+				blockedByReservation = true
+			}
+		}
+		if blockedByReservation || !locksFree(r.Locks, held) {
+			if !blockedByReservation && starving(j) {
+				for _, l := range r.Locks {
+					reservedLocks[l.Name] = true
+				}
+			}
 			continue
 		}
 		if r.Kind == model.IO {
@@ -393,7 +420,7 @@ func (d *Daemon) scheduleLocked() {
 				continue
 			}
 			if cpu+r.Weight > d.Config.CPUBudget {
-				if now.Sub(j.SubmittedAt) >= time.Duration(d.Config.StarvationMin)*time.Minute {
+				if starving(j) {
 					cpuReserved = true // let the pool drain for this one
 				}
 				continue
@@ -413,7 +440,7 @@ func (d *Daemon) scheduleLocked() {
 func (d *Daemon) startLocked(j *model.Job, now time.Time) bool {
 	r := j.Request
 	spec := supervisor.Spec{Cmd: r.Cmd, Cwd: r.Cwd, Env: r.Env, TimeoutSec: r.TimeoutSec, IdleTimeoutSec: *r.IdleTimeoutSec,
-		FailOn: r.FailOn, ReadyOn: r.ReadyOn}
+		FailOn: r.FailOn, ReadyOn: r.ReadyOn, Path: r.Path}
 	os.Remove(d.Paths.Status(j.ID))
 	os.Remove(d.Paths.Cancel(j.ID))
 	if err := store.WriteJSON(d.Paths.Spec(j.ID), spec); err != nil {
@@ -422,6 +449,8 @@ func (d *Daemon) startLocked(j *model.Job, now time.Time) bool {
 	}
 	t := now.UTC()
 	j.State, j.StartedAt = model.Running, &t
+	// On disk before the supervisor exists: a crash right after launching must not run the command twice.
+	d.saveLocked(j)
 	pid, err := d.Launch(d.Paths, j.ID)
 	if err != nil {
 		d.finishLocked(j, now, model.Failed, nil, "could not start supervisor: "+err.Error())
@@ -470,7 +499,7 @@ func (d *Daemon) poll() {
 	var ups []update
 	for _, j := range running {
 		st, ok, _ := d.Paths.ReadStatus(j.ID)
-		ups = append(ups, update{j, st, ok, proc.Alive(j.SupervisorPID)})
+		ups = append(ups, update{j, st, ok, proc.LockHeld(d.Paths.SupervisorLock(j.ID))})
 	}
 
 	d.mu.Lock()
@@ -512,8 +541,11 @@ func (d *Daemon) poll() {
 			// One last look: the supervisor may have written its outcome just before exiting.
 			if st, ok, _ := d.Paths.ReadStatus(j.ID); ok && st.State.Terminal() {
 				continue // folded in on the next poll
-			} else if ok && st.ChildPID > 0 && proc.GroupAlive(st.ChildPID) {
-				proc.Kill(st.ChildPID) // nobody is watching it any more
+			} else if ok && st.ChildPID > 0 && st.ChildStartedAt != nil && proc.GroupAlive(st.ChildPID) {
+				// Nobody watches it any more; kill it only if that pid is still the process we started.
+				if started, known := proc.StartTime(st.ChildPID); known && absDur(started.Sub(*st.ChildStartedAt)) < 5*time.Second {
+					proc.Kill(st.ChildPID)
+				}
 			}
 			d.finishLocked(j, now, model.Orphaned, nil, "supervisor gone without an outcome")
 			delete(d.live, j.ID)
@@ -553,7 +585,7 @@ func (d *Daemon) resolveLocked(ref string) (*model.Job, error) {
 		return matches[0], nil
 	}
 	if len(matches) > 1 {
-		return nil, fmt.Errorf("%q matches %d jobs", ref, len(matches))
+		return nil, fmt.Errorf("%w: %q matches %d jobs", ErrBadRequest, ref, len(matches))
 	}
 	return nil, fmt.Errorf("%w: %s", ErrNotFound, ref)
 }
@@ -645,7 +677,9 @@ func (d *Daemon) Cancel(ref string) (model.View, error) {
 			j.CancelRequested = true
 			j.AddEvent(now, "cancel requested")
 			_ = os.WriteFile(d.Paths.Cancel(j.ID), nil, 0o644)
-			d.SignalSupervisor(j.SupervisorPID)
+			if d.SignalSupervisor != nil {
+				d.SignalSupervisor(j.SupervisorPID)
+			}
 			d.saveLocked(j)
 			d.notifyLocked()
 		}
@@ -738,4 +772,11 @@ func (d *Daemon) Prune() []string {
 	}
 	sort.Strings(removed)
 	return removed
+}
+
+func absDur(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
 }

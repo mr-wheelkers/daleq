@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
+	"github.com/mr-wheelkers/claude-the-dispatcher/internal/proc"
 )
 
 // Version of taskd, reported by ping.
@@ -49,6 +50,7 @@ type Response struct {
 	Schema  int          `json:"schema"`
 	OK      bool         `json:"ok"`
 	Error   string       `json:"error,omitempty"`
+	Code    string       `json:"code,omitempty"` // with Error: not_found, bad_request or internal
 	Job     *model.View  `json:"job,omitempty"`
 	Jobs    []model.View `json:"jobs,omitempty"`
 	Logs    *LogChunk    `json:"logs,omitempty"`
@@ -59,9 +61,18 @@ type Response struct {
 // Handle answers one request.
 func (d *Daemon) Handle(req Request) Response {
 	res := Response{Schema: model.SchemaVersion, OK: true}
-	fail := func(err error) Response { return Response{Schema: model.SchemaVersion, Error: err.Error()} }
+	fail := func(err error) Response {
+		code := "internal"
+		switch {
+		case errors.Is(err, ErrNotFound):
+			code = "not_found"
+		case errors.Is(err, ErrBadRequest):
+			code = "bad_request"
+		}
+		return Response{Schema: model.SchemaVersion, Error: err.Error(), Code: code}
+	}
 	if req.Schema > model.SchemaVersion {
-		return fail(fmt.Errorf("request schema %d is newer than this daemon's %d; restart the daemon after updating", req.Schema, model.SchemaVersion))
+		return fail(fmt.Errorf("%w: request schema %d is newer than this daemon's %d; restart the daemon after updating", ErrBadRequest, req.Schema, model.SchemaVersion))
 	}
 	view := func(v model.View, err error) Response {
 		if err != nil {
@@ -76,7 +87,7 @@ func (d *Daemon) Handle(req Request) Response {
 		return res
 	case OpSubmit:
 		if req.Job == nil {
-			return fail(errors.New("submit needs a job"))
+			return fail(fmt.Errorf("%w: submit needs a job", ErrBadRequest))
 		}
 		return view(d.Submit(*req.Job))
 	case OpStatus:
@@ -103,12 +114,23 @@ func (d *Daemon) Handle(req Request) Response {
 		res.Pruned = d.Prune()
 		return res
 	}
-	return fail(fmt.Errorf("unknown op %q", req.Op))
+	return fail(fmt.Errorf("%w: unknown op %q", ErrBadRequest, req.Op))
 }
 
-// Serve listens on the unix socket at path until the listener fails. A stale socket file (nobody answering) is
-// replaced; a live one means another daemon runs, which is an error.
+// Serve listens on the unix socket at path until the listener fails. The daemon lock in taskd's home makes it
+// the only daemon there for as long as it lives (several agents may start one at the same moment); a stale
+// socket file is then safe to replace.
 func (d *Daemon) Serve(path string) (net.Listener, error) {
+	if d.releaseLock == nil {
+		release, err := proc.HoldLock(d.Paths.DaemonLock())
+		if errors.Is(err, proc.ErrLocked) {
+			return nil, fmt.Errorf("another taskd daemon is running for %s", d.Paths.Root)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("daemon lock: %w", err)
+		}
+		d.releaseLock = release
+	}
 	if _, err := os.Stat(path); err == nil {
 		if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
 			c.Close()
