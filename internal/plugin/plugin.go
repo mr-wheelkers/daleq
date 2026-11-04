@@ -1,0 +1,221 @@
+// Package plugin defines how domain plugins (iOS simulators, Android emulators, QEMU VMs, …) plug into taskd.
+//
+// A plugin is Go code compiled into the taskd binary. It provides job types and, optionally, resource pools.
+// A plugin job still runs under a per-job supervisor process: the supervisor calls the plugin's Run with an Env
+// whose Exec runs each step as a watched command (wall clock, idle output, process-group kill) in the job's
+// output.log, and whose Phase/Artifact calls are recorded as events. The supervisor writes the plugin's Result
+// to result.json; the daemon folds it into the job.
+//
+// Resource pools are slots the daemon leases to jobs alongside the CPU/IO budget and locks: a job declares
+// {"sim": 1} and gets e.g. slot "sim/2". A job that ends timed out, idle-killed or with an infrastructure
+// error leaves its slot dirty; the daemon runs the plugin's Heal on it before anyone else gets it, and marks it
+// broken after repeated failures.
+package plugin
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+)
+
+// Plugin is implemented by every plugin.
+type Plugin interface {
+	// Name is the plugin's id, used in requests ("plugin": "ios").
+	Name() string
+	// Pools lists the resource pools the plugin provides; may be empty.
+	Pools(cfg json.RawMessage) ([]PoolSpec, error)
+	// Prepare validates a job's arguments at submit time and says what the job needs. It runs in the daemon,
+	// so it must be quick (no builds); it may read the filesystem (config files, fingerprints).
+	Prepare(ctx context.Context, req PrepareRequest) (Prepared, error)
+	// Run executes a job inside its supervisor. It must use env.Exec for anything that can hang.
+	Run(ctx context.Context, env Env, job Job) Result
+	// Heal brings a dirty slot back to ready; it runs inside a supervisor like a job, with the same Env.
+	Heal(ctx context.Context, env Env, slot Slot) error
+}
+
+// PoolSpec describes a resource pool.
+type PoolSpec struct {
+	Name string `json:"name"` // e.g. "sim"
+	Size int    `json:"size"` // number of slots, named "<name>/1" … "<name>/<size>"
+}
+
+// Slot is one leased resource.
+type Slot struct {
+	Pool  string `json:"pool"`
+	Index int    `json:"index"`
+}
+
+// ID is the slot's display name, "sim/2".
+func (s Slot) ID() string { return fmt.Sprintf("%s/%d", s.Pool, s.Index) }
+
+// SlotState is the health of a slot.
+type SlotState string
+
+const (
+	SlotReady  SlotState = "ready"
+	SlotBusy   SlotState = "busy"
+	SlotDirty  SlotState = "dirty" // needs Heal before reuse
+	SlotHeal   SlotState = "healing"
+	SlotBroken SlotState = "broken" // Heal failed repeatedly; needs a human (taskd doctor)
+)
+
+// PrepareRequest is what Prepare sees.
+type PrepareRequest struct {
+	Cwd  string          `json:"cwd"`
+	Args json.RawMessage `json:"args"`
+}
+
+// Prepared is Prepare's answer: the normalised arguments and the job's needs.
+type Prepared struct {
+	Args       json.RawMessage `json:"args"`                // stored with the job, handed to Run
+	Resources  map[string]int  `json:"resources,omitempty"` // pool → slots, e.g. {"sim": 1}
+	Locks      []Lock          `json:"locks,omitempty"`     // added to the request's locks
+	Weight     int             `json:"weight,omitempty"`    // CPU weight, if the plugin knows better
+	Key        string          `json:"key,omitempty"`       // idempotency key, if the plugin knows better
+	TimeoutSec int             `json:"timeout_sec,omitempty"`
+}
+
+// Lock mirrors model.Lock without importing it (plugins stay independent of the daemon's model).
+type Lock struct {
+	Name string `json:"name"`
+	Mode string `json:"mode,omitempty"`
+}
+
+// Job is what Run sees.
+type Job struct {
+	ID    string          `json:"id"`
+	Cwd   string          `json:"cwd"`
+	Args  json.RawMessage `json:"args"`
+	Slots []Slot          `json:"slots,omitempty"`
+	Dir   string          `json:"dir"` // the job's directory: write artifacts here
+}
+
+// ExecOptions are the watchdogs and settings of one step.
+type ExecOptions struct {
+	Dir         string
+	Env         map[string]string
+	Timeout     time.Duration // 0 = no limit beyond the job's own
+	IdleTimeout time.Duration // 0 = the job's default
+	FailOn      string
+	Capture     bool // also return the output (it always goes to output.log)
+}
+
+// ExecResult is the outcome of one step.
+type ExecResult struct {
+	ExitCode   int
+	TimedOut   bool
+	IdleKilled bool
+	Cancelled  bool
+	FailHit    string
+	Duration   time.Duration
+	Output     string // with Capture
+}
+
+// OK reports a clean zero exit.
+func (r ExecResult) OK() bool {
+	return r.ExitCode == 0 && !r.TimedOut && !r.IdleKilled && !r.Cancelled && r.FailHit == ""
+}
+
+// Env is the plugin's handle on its supervisor.
+type Env interface {
+	// Exec runs a command (argv, no shell) as one watched step. Output goes to the job's output.log.
+	Exec(ctx context.Context, argv []string, opt ExecOptions) ExecResult
+	// Phase records what the job is doing now ("building", "testing"); it shows in status and counts as
+	// activity for the idle watchdog.
+	Phase(name string)
+	// Logf writes a line to output.log.
+	Logf(format string, args ...any)
+	// Cancelled reports whether the job is being cancelled.
+	Cancelled() bool
+}
+
+// Status is the normalised outcome of a plugin job.
+type Status string
+
+const (
+	Passed    Status = "passed"
+	Failed    Status = "failed" // the work ran and found problems (tests failed)
+	BuildFail Status = "build_failed"
+	Timeout   Status = "timeout"
+	Cancelled Status = "cancelled"
+	Infra     Status = "error" // infrastructure: device, tool crash — the slot is healed before reuse
+)
+
+// Failure is one problem the job found.
+type Failure struct {
+	ID          string   `json:"id"`
+	Message     string   `json:"message"`
+	Attachments []string `json:"attachments,omitempty"`
+}
+
+// Result is what Run returns; the supervisor stores it as result.json.
+type Result struct {
+	Status    Status             `json:"status"`
+	Summary   string             `json:"summary"`
+	Counts    map[string]int     `json:"counts,omitempty"` // e.g. passed/failed/skipped
+	Failures  []Failure          `json:"failures,omitempty"`
+	Errors    []string           `json:"errors,omitempty"` // e.g. build errors
+	Artifacts map[string]string  `json:"artifacts,omitempty"`
+	Timings   map[string]float64 `json:"timings,omitempty"` // seconds per phase
+	// Children asks the daemon to queue these jobs (e.g. test shards); the parent finishes when they all have.
+	Children []json.RawMessage `json:"children,omitempty"`
+}
+
+// DirtiesSlot reports whether a result leaves the job's slots needing Heal.
+func (r Result) DirtiesSlot() bool { return r.Status == Timeout || r.Status == Infra }
+
+// ExitCode maps a status to the CLI exit codes (as simq: 0 passed, 1 failed, 2 build failed, 3 timeout, 4
+// infrastructure, 5 cancelled).
+func (s Status) ExitCode() int {
+	switch s {
+	case Passed:
+		return 0
+	case Failed:
+		return 1
+	case BuildFail:
+		return 2
+	case Timeout:
+		return 3
+	case Cancelled:
+		return 5
+	}
+	return 4
+}
+
+var (
+	regMu    sync.Mutex
+	registry = map[string]Plugin{}
+)
+
+// Register adds a plugin; plugins call it from init.
+func Register(p Plugin) {
+	regMu.Lock()
+	defer regMu.Unlock()
+	if _, dup := registry[p.Name()]; dup {
+		panic("plugin registered twice: " + p.Name())
+	}
+	registry[p.Name()] = p
+}
+
+// Get returns a registered plugin.
+func Get(name string) (Plugin, bool) {
+	regMu.Lock()
+	defer regMu.Unlock()
+	p, ok := registry[name]
+	return p, ok
+}
+
+// Names lists registered plugins.
+func Names() []string {
+	regMu.Lock()
+	defer regMu.Unlock()
+	var out []string
+	for n := range registry {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
