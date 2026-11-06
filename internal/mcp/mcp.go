@@ -41,10 +41,50 @@ Use it instead of running long or waiting commands (builds, test suites, install
 anything over ~1 minute) in Bash. daleq_submit returns a job id at once; daleq_wait blocks at most 120s and returns
 the current state, so call it again while the state is queued/running. Results survive your cooldowns: after a
 break, daleq_status/daleq_wait with the same id (or resubmit the same command: it attaches) instead of rerunning.
-Use kind=io for downloads, servers and polling; ready_on for servers ("listening on"); fail_on for fatal errors.`
+Use kind=io for downloads, servers and polling; ready_on for servers ("listening on"); fail_on for fatal errors.
+For hands-on device work (screenshots, driving a simulator's UI), daleq_lease takes a slot of a pool (e.g. sim)
+for you and gives its device id; every daleq call renews it, a quiet lease is handed to queued jobs and then ends,
+and daleq_release gives it back to be reset.`
 
-// Serve answers MCP requests from in until it is closed.
+// held is the agent leases taken through this server. Every call to the daemon carries them, so whatever the
+// agent does through daleq renews them; when the session ends (stdin closes) they are released.
+type held struct {
+	mu  sync.Mutex
+	ids []string
+}
+
+func (h *held) list() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.ids...)
+}
+
+func (h *held) add(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.ids = append(h.ids, id)
+}
+
+func (h *held) drop(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i, x := range h.ids {
+		if x == id {
+			h.ids = append(h.ids[:i], h.ids[i+1:]...)
+			return
+		}
+	}
+}
+
+// Serve answers MCP requests from in until it is closed, then releases the leases the agent still holds.
 func Serve(cl client.Client, in io.Reader, out io.Writer) error {
+	leases := &held{}
+	cl.Leases = leases.list
+	defer func() {
+		for _, id := range leases.list() {
+			_, _ = cl.Call(server.Request{Op: server.OpRelease, Ref: id})
+		}
+	}()
 	var wmu sync.Mutex
 	write := func(r rpcResponse) {
 		data, _ := json.Marshal(r)
@@ -71,7 +111,7 @@ func Serve(cl client.Client, in io.Reader, out io.Writer) error {
 		wg.Add(1)
 		go func(req rpcRequest) { // waits may take a while; keep answering other calls
 			defer wg.Done()
-			res, rerr := handle(cl, req)
+			res, rerr := handle(cl, leases, req)
 			write(rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: res, Error: rerr})
 		}(req)
 	}
@@ -79,7 +119,7 @@ func Serve(cl client.Client, in io.Reader, out io.Writer) error {
 	return sc.Err()
 }
 
-func handle(cl client.Client, req rpcRequest) (any, *rpcError) {
+func handle(cl client.Client, leases *held, req rpcRequest) (any, *rpcError) {
 	switch req.Method {
 	case "initialize":
 		var p struct {
@@ -107,7 +147,7 @@ func handle(cl client.Client, req rpcRequest) (any, *rpcError) {
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return nil, &rpcError{-32602, "bad params"}
 		}
-		text, err := call(cl, p.Name, p.Arguments)
+		text, err := call(cl, leases, p.Name, p.Arguments)
 		if err != nil {
 			return map[string]any{"content": []any{map[string]any{"type": "text", "text": "error: " + err.Error()}}, "isError": true}, nil
 		}
@@ -188,6 +228,27 @@ func tools() []any {
 			"inputSchema": obj(map[string]any{"ref": refProp}, "ref"),
 		},
 		map[string]any{
+			"name": "daleq_lease",
+			"description": "Take a slot of a resource pool (e.g. sim) for yourself, for hands-on device work such as screenshots " +
+				"or driving a UI. Returns the lease id and the device id (slot_id; jobs see it as env_var). Every daleq call " +
+				"you make renews the lease; pass renew to renew it without doing anything else. Quiet past ttl_sec, queued " +
+				"jobs may reclaim it; quiet past lapse_sec or held past max_sec, it ends. daleq_release when done.",
+			"inputSchema": obj(map[string]any{
+				"pool":      str("Pool to lease from, e.g. sim (`daleq pools` lists them)"),
+				"renew":     str("Instead of leasing: renew this lease id"),
+				"note":      str("What you are doing with it, shown to others"),
+				"ttl_sec":   num("Quiet this long and queued jobs may take it (default and cap: lease_ttl_sec, 120)"),
+				"lapse_sec": num("Quiet this long and it ends (default and cap: lease_lapse_sec, 900)"),
+				"max_sec":   num("It ends after this long in any case (default and cap: lease_max_sec, 7200)"),
+				"wait_sec":  num("Wait up to this long (max 120) for a free slot"),
+			}),
+		},
+		map[string]any{
+			"name":        "daleq_release",
+			"description": "End a lease from daleq_lease. The slot is reset (healed) before anyone uses it again.",
+			"inputSchema": obj(map[string]any{"lease": str("Lease id")}, "lease"),
+		},
+		map[string]any{
 			"name":        "daleq_list",
 			"description": "Active jobs and recently finished ones.",
 			"inputSchema": obj(map[string]any{"all": boolean("Include every finished job"), "limit": num("Finished jobs to include (default 10)")}),
@@ -246,7 +307,7 @@ func asText(v any) (string, error) {
 	return string(data), err
 }
 
-func call(cl client.Client, name string, raw json.RawMessage) (string, error) {
+func call(cl client.Client, leases *held, name string, raw json.RawMessage) (string, error) {
 	var a struct {
 		model.Request
 		Ref        string `json:"ref"`
@@ -258,6 +319,9 @@ func call(cl client.Client, name string, raw json.RawMessage) (string, error) {
 		TailLines  int    `json:"tail_lines"`
 		All        bool   `json:"all"`
 		Limit      int    `json:"limit"`
+		server.LeaseRequest
+		Renew    string `json:"renew"`
+		LeaseRef string `json:"lease"`
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &a); err != nil {
@@ -324,6 +388,38 @@ func call(cl client.Client, name string, raw json.RawMessage) (string, error) {
 			return "", err
 		}
 		return asText(res.Logs)
+	case "daleq_lease":
+		if a.Renew != "" {
+			res, err := cl.Call(server.Request{Op: server.OpRenew, Leases: []string{a.Renew}})
+			if err != nil {
+				leases.drop(a.Renew)
+				return "", err
+			}
+			return asText(res.Leases[0])
+		}
+		r := a.LeaseRequest
+		if r.Pool == "" {
+			return "", fmt.Errorf("pool is required (or renew)")
+		}
+		if r.Holder == "" {
+			r.Holder = os.Getenv("CLAUDE_SESSION_ID")
+		}
+		res, err := cl.Call(server.Request{Op: server.OpLease, LeaseReq: &r, MaxWaitSec: float64(min(max(a.WaitSec, 0), 120))})
+		if err != nil {
+			return "", err
+		}
+		leases.add(res.Lease.ID)
+		return asText(struct {
+			server.Lease
+			Next string `json:"next"`
+		}{*res.Lease, fmt.Sprintf("drive device %s directly; daleq_release {\"lease\":%q} when done", res.Lease.SlotID, res.Lease.ID)})
+	case "daleq_release":
+		res, err := cl.Call(server.Request{Op: server.OpRelease, Ref: a.LeaseRef})
+		leases.drop(a.LeaseRef)
+		if err != nil {
+			return "", err
+		}
+		return asText(res.Lease)
 	case "daleq_list":
 		res, err := cl.Call(server.Request{Op: server.OpList, All: a.All, Limit: a.Limit})
 		if err != nil {

@@ -14,12 +14,18 @@ import (
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/client"
+	_ "github.com/mr-wheelkers/daleq/internal/plugins/shell"
 	"github.com/mr-wheelkers/daleq/internal/server"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
 )
 
 func startDaemon(t *testing.T) client.Client {
+	t.Helper()
+	return startDaemonWith(t, server.Config{PollMillis: 30})
+}
+
+func startDaemonWith(t *testing.T, cfg server.Config) client.Client {
 	t.Helper()
 	root, err := os.MkdirTemp("", "tm")
 	if err != nil {
@@ -28,7 +34,7 @@ func startDaemon(t *testing.T) client.Client {
 	t.Cleanup(func() { os.RemoveAll(root) })
 	t.Setenv("DALEQ_SOCKET", filepath.Join(root, "s.sock"))
 	p := store.Paths{Root: root}
-	d, err := server.New(p, server.Config{PollMillis: 30}, func(p store.Paths, id string) (int, error) {
+	d, err := server.New(p, cfg, func(p store.Paths, id string) (int, error) {
 		go supervisor.Run(p, id, supervisor.Options{Tick: 20 * time.Millisecond, KillGrace: 200 * time.Millisecond, StatusEvery: 50 * time.Millisecond, DrainTimeout: time.Second})
 		return os.Getpid(), nil
 	})
@@ -106,7 +112,7 @@ func TestMCPFlow(t *testing.T) {
 		t.Fatalf("%v", init)
 	}
 	tools := s.call("tools/list", nil)["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 6 {
+	if len(tools) != 8 {
 		t.Fatalf("%d tools", len(tools))
 	}
 	dir := t.TempDir() // a git work tree, so a finished success can be reused
@@ -149,5 +155,55 @@ func TestMCPFlow(t *testing.T) {
 	}
 	if s.call("bogus/method", nil)["error"] == nil {
 		t.Fatal("unknown method should be a JSON-RPC error")
+	}
+}
+
+func TestMCPLeaseIsRenewedByCallsAndReleasedWhenTheSessionEnds(t *testing.T) {
+	healed := filepath.Join(t.TempDir(), "healed")
+	pools, _ := json.Marshal(map[string]any{"phones": map[string]any{"slots": []string{"p-a"}, "heal": "echo $DALEQ_SLOT >> " + healed}})
+	cl := startDaemonWith(t, server.Config{PollMillis: 30, Plugins: map[string]json.RawMessage{"shell": pools}})
+	t.Setenv("CLAUDE_SESSION_ID", "sess-42")
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	served := make(chan struct{})
+	go func() { Serve(cl, inR, outW); outW.Close(); close(served) }()
+	s := &session{t: t, in: inW, out: bufio.NewScanner(outR)}
+
+	l, isErr := s.tool("daleq_lease", map[string]any{"pool": "phones", "note": "screenshots"})
+	if isErr || l["slot_id"] != "p-a" || l["env_var"] != "DALEQ_SLOT_PHONES" || l["holder"] != "sess-42" || !strings.Contains(l["next"].(string), "daleq_release") {
+		t.Fatalf("%v", l)
+	}
+	id := l["id"].(string)
+	if busy, isErr := s.tool("daleq_lease", map[string]any{"pool": "phones"}); !isErr || !strings.Contains(busy["error"].(string), "no free slot") {
+		t.Fatalf("%v", busy)
+	}
+	s.call("tools/call", map[string]any{"name": "daleq_list", "arguments": map[string]any{}}) // any call renews the leases this server holds
+	res, err := cl.Call(server.Request{Op: server.OpLeases})
+	if err != nil || len(res.Leases) != 1 || res.Leases[0].Renewals < 2 {
+		t.Fatalf("%v %+v", err, res.Leases)
+	}
+	if r, isErr := s.tool("daleq_lease", map[string]any{"renew": id}); isErr || r["id"] != id {
+		t.Fatalf("%v", r)
+	}
+
+	inW.Close() // the session ends: its leases go back and the slot is healed
+	<-served
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		res, _ := cl.Call(server.Request{Op: server.OpPools})
+		if sl := res.Pools["phones"].Slots[0]; sl.State == "ready" && sl.Lease == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%+v", res.Pools["phones"].Slots[0])
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if data, _ := os.ReadFile(healed); strings.TrimSpace(string(data)) != "p-a" {
+		t.Fatalf("heal log %q", data)
+	}
+	res, _ = cl.Call(server.Request{Op: server.OpLeases})
+	if len(res.Leases) != 1 || res.Leases[0].End != "released" {
+		t.Fatalf("%+v", res.Leases)
 	}
 }

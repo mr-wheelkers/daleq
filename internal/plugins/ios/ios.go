@@ -99,7 +99,12 @@ func (Plugin) Pools(raw json.RawMessage) ([]plugin.PoolSpec, error) {
 	if runtime.GOOS != "darwin" && !c.FakeSimulators {
 		return nil, nil // no simulators off macOS
 	}
-	return []plugin.PoolSpec{{Name: "sim", Size: c.Workers}}, nil
+	// Slots are named after their simulators (simq-N), so jobs and agent leases get a device simctl knows.
+	ids := make([]string, c.Workers)
+	for i := range ids {
+		ids[i] = WorkerName(i + 1)
+	}
+	return []plugin.PoolSpec{{Name: "sim", Size: c.Workers, IDs: ids}}, nil
 }
 
 func (Plugin) Prepare(_ context.Context, r plugin.PrepareRequest) (plugin.Prepared, error) {
