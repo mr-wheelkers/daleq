@@ -165,8 +165,11 @@ func (Plugin) Prepare(_ context.Context, r plugin.PrepareRequest) (plugin.Prepar
 	out, _ := json.Marshal(a)
 	// The job's wall clock: a build, two test attempts and a simulator heal.
 	total := a.BuildTimeout + 2*a.TimeoutSec + 900
-	return plugin.Prepared{Args: out, Resources: map[string]int{"sim": 1}, Weight: 2, TimeoutSec: total,
-		OS: "darwin", Needs: []string{"ios-sim"}}, nil
+	prep := plugin.Prepared{Args: out, Resources: map[string]int{"sim": 1}, Weight: 2, TimeoutSec: total}
+	if !readConfig(r.Config).FakeSimulators { // stand-in tools (tests, CI) run anywhere; real ones only on a Mac
+		prep.OS, prep.Needs = "darwin", []string{"ios-sim"}
+	}
+	return prep, nil
 }
 
 // fileLock is an advisory flock taken by polling, so waiting for it stays cancellable and bounded.

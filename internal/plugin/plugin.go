@@ -65,8 +65,9 @@ const (
 
 // PrepareRequest is what Prepare sees.
 type PrepareRequest struct {
-	Cwd  string          `json:"cwd"`
-	Args json.RawMessage `json:"args"`
+	Cwd    string          `json:"cwd"`
+	Args   json.RawMessage `json:"args"`
+	Config json.RawMessage `json:"config,omitempty"` // the plugin's settings on the submitting machine
 }
 
 // Prepared is Prepare's answer: the normalised arguments and the job's needs.
