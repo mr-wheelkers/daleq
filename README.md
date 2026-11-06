@@ -102,6 +102,7 @@ daleq list [--all] [--limit N]
 daleq wait REF [--max-wait SEC] [--until-ready]
 daleq logs REF [--tail N | --offset N] [--follow]
 daleq cancel REF
+daleq top [--once] [--every SEC] [--recent N]   # live panel: nodes, running/queued jobs, pools, recent outcomes
 daleq prune
 daleq service install|uninstall|status   # optional: keep the daemon always on (launchd agent / systemd user unit)
 ```
@@ -115,6 +116,12 @@ Home is `$DALEQ_HOME`, else `~/Library/Application Support/daleq` (macOS), `$XDG
 `~/.local/state/daleq` (Linux), or `%LOCALAPPDATA%\daleq` (Windows). The socket is `daleq.sock` there, or
 `$DALEQ_SOCKET`; when the home path is too long for a unix socket (~104 bytes), daleq uses
 `/tmp/daleq-<uid>/<hash>.sock` in a directory only you can open.
+
+**Watching.** `daleq top` redraws a panel in place every second: each node's CPU and IO use, running jobs with
+their phase, slots and how long they have been quiet, the queue in order, pool health (free, busy, healing,
+broken) and the last finished jobs. Ctrl-C quits. With `--once`, or when stdout is not a terminal, it prints one
+frame, for scripts and agents. It never starts a daemon; if none is running it says so and keeps retrying.
+`NO_COLOR` turns colour off.
 
 **Always on (optional).** `daleq service install` registers the daemon as a launchd agent (macOS) or a systemd user
 unit (Linux) that runs `daleq serve --standby`: if a daemon started on demand is already running, the service waits

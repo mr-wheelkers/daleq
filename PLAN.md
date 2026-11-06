@@ -97,8 +97,14 @@ Still open:
 
 ## Phase 4 — multi-machine queue
 
-One queue across the Mac, a Linux box and a Windows PC, connected over Tailscale/WireGuard. A job runs where
-its requirements fit: iOS on the Mac, Android/QEMU on Linux, Windows builds on the PC.
+One queue across machines connected over Tailscale/WireGuard: from one laptop plus a Linux box up to a team's
+fleet. A job runs where its requirements fit: iOS on a Mac, Android/QEMU on Linux, Windows builds on a PC.
+
+**Focus.** daleq is published for setups we will never see, so the protocol and data model are designed for all
+of the ideas in [IDEAS.md](IDEAS.md), while the first release ships only the simple policies below. Where daleq
+competes is agent-first work (MCP, surviving agent cooldowns, attach on resubmit), device pools agents can
+lease, and jobs that survive network blips. It does not try to out-schedule Nomad, Buildkite or self-hosted
+GitHub runners.
 
 **Roles**
 - **Coordinator** (one per cluster): owns the queue, scheduling, cluster-wide locks, job records, logs and
@@ -134,19 +140,64 @@ daleq cluster move-coordinator <node>   # hand the coordinator role to another m
 - `cluster init` creates a small CA. Joining exchanges the one-time token for a node certificate (mTLS).
 - The local unix socket stays for clients on the same machine.
 
-**Nodes and placement**
-- A node registers: os/arch, CPU budget, IO slots, its plugins' pools (`sim/1..N`), tags, tool versions (Xcode
-  build, Android SDK) and the repos it can check out.
-- Jobs may declare `os`, `arch`, `tags`, `node` and `resources`. Plugins add their own requirements: iOS needs
-  darwin + `sim`.
-- The scheduler matches requirements; among the nodes that fit, it prefers the submitting node, then the least
-  loaded. CPU budgets, IO slots and pools are per node.
+**Capabilities**
+- daleq ships a **capability catalog** (plugins add entries). Each entry has a detect command (present +
+  version), platform and hardware constraints, and `requires` on other capabilities. The catalog is where the
+  gotchas live, written by hand and never decided at scheduling time: `xcode` is darwin only, `ios-sim` needs
+  `xcode`, `directx` is windows only, `cuda` needs an NVIDIA GPU, an x86 Android emulator on ARM is slow.
+- A node runs every detect command at start and periodically (toolchains drift: Xcode updates itself) and
+  reports its capabilities with versions, plus os/arch, CPU budget, memory, IO slots, its plugins' pools
+  (`sim/1..N`), tags and the repos it can check out.
+- daleq never installs anything. A missing capability is something the user installs; the catalog only makes
+  the error precise.
+
+**Placement**
+- Jobs may declare `os`, `arch`, `tags`, `node`, capabilities with versions (`go>=1.23`) and `resources` (CPU,
+  memory, IO, pools). Plugins add their own requirements: iOS needs darwin + `ios-sim` + the `sim` pool. Memory
+  is admission accounting on every OS (no overbooking); only Linux could enforce it.
+- Among the nodes that fit, the scheduler picks the least loaded. There is no preference for the submitting
+  node: it overloads the machine the agent happens to run on. CPU budgets, IO slots, memory and pools are per
+  node; a job never spans nodes.
+- Placement is a scoring function over the nodes that fit, so later signals (data locality, warm caches, ETAs:
+  see IDEAS.md) add terms without touching the protocol.
+- A job no node fits is told why, and which of these it is:
+  - **impossible in this cluster**: no node can ever have it (`xcode` and no darwin node). It fails at once.
+  - **needs an install**: a node could have it (`go` missing on a Linux node). It fails at once and names the
+    nodes and the capability, so the user installs it and resubmits.
+  - **busy**: a node has it and is full. It waits.
 - Locks get a scope: `node` (default; `node_modules` on that machine) or `cluster` (e.g. a deploy, a shared
   account).
 
+**Pipelines: inputs, outputs and `after`**
+- A job may declare **outputs** (paths in its workspace) and **inputs** (another job's outputs, by job id and
+  name). Outputs are stored as content-addressed blobs (sha256) on the coordinator once the job succeeds.
+- `after: <job>` holds a job in the queue until that job succeeds; if it fails or is cancelled, the waiting job
+  is cancelled with the reason. Its inputs are fetched into its workspace before it starts, on whatever node it
+  is placed on.
+- So an agent submits a whole chain at once (download → design → iOS build) and it keeps moving while the agent
+  sleeps. An agent that wants to look between stages simply submits the next one later.
+- The repo snapshot (below) is the first kind of blob input; artifacts are outputs.
+
+**Agent-held pool leases**
+- An agent can lease a pool slot for itself (`daleq lease sim`), not only through a job: interactive work such
+  as screenshots and poking at the UI is session-length, not one command.
+- The lease is renewed by the agent's calls (short TTL), has a maximum hold time, and lapses when the agent goes
+  quiet: a compacted, cooled-down or crashed session must not keep a scarce device. Queued jobs can reclaim a
+  lease that has been idle past its TTL.
+- Metered per lease: time held, time active, holder session; shown by `daleq pools` and doctor.
+- Release (or lapse) marks the slot dirty, so the existing heal runs before reuse.
+- Same machine only: the agent drives the device directly. Remote proxying is in IDEAS.md.
+- Independent of the cluster work; useful on one Mac today.
+
+**Job history**
+- Every finished job keeps: node, queue wait, duration, and which caches it found warm. A few fields, recorded
+  from the start, so the estimates in IDEAS.md have data the day they are built.
+
 **Leases (as simq)**
 - A node pulls work and holds a lease for each running job, renewed by heartbeat.
-- Heartbeats carry state, phase, last output time and log offset.
+- Heartbeats carry state, phase, last output time, log offset and progress counts when the job reports them
+  (plugins: tests done/total, targets compiled/total). Real counts, not guessed percentages; they are shown by
+  `status` and `wait`.
 - When a lease lapses (node gone), the job becomes orphaned on that node. It is re-queued elsewhere only if it
   is marked idempotent (plugin jobs: if the plugin says so, e.g. tests). Shell jobs are re-queued only with
   `retry: true`.
@@ -168,7 +219,8 @@ daleq cluster move-coordinator <node>   # hand the coordinator role to another m
   acknowledges it.
 - `daleq logs`, `wait` and `status` work from any machine.
 - Artifacts (xcresult, screenshots, APKs) stay on the node by default and are listed in the result with a
-  `daleq fetch <job> <artifact>` path. With `upload: true`, the coordinator stores them.
+  `daleq fetch <job> <artifact>` path. With `upload: true`, or when they are declared outputs, the coordinator
+  stores them as blobs.
 
 **Windows**
 - Before Windows can be a node: Job Objects for tree-kill, `cmd`/PowerShell shells, and tests on Windows.
@@ -182,10 +234,20 @@ daleq cluster move-coordinator <node>   # hand the coordinator role to another m
    `daleq nodes` lists nodes. Placement is trivial (the local node, else the first live one); budgets and pools
    are still the coordinator's config. Tested in-process, over the socket, and as two processes (kill the node:
    its job is orphaned when the lease lapses; restart it: it rejoins).
-2. A second node over the tailnet: placement, log streaming, cluster locks.
+2. A second node over the tailnet: capability catalog and detection, placement (least loaded, the three
+   unfit reasons), log streaming, cluster locks, job history fields.
 3. Snapshot checkouts.
-4. `move-coordinator`, then `--force` recovery.
-5. Windows node.
+4. Pipelines: blob outputs on the coordinator, inputs, `after`.
+5. `move-coordinator`, then `--force` recovery.
+6. Windows node.
+
+Independent of the order above: agent-held pool leases, and progress counts in heartbeats.
+
+**Status panel (`daleq top`)** ✅ first cut: a zero-dependency live panel over the existing `list`, `pools` and
+`nodes` ops (nodes with CPU/IO use, running jobs with phase, slots and quiet time, the queue, pool health, recent
+outcomes; `--once` for one frame). It grows with the plan: progress counts, the unfit reason of queued jobs
+(busy / needs install / after), agent leases and pipeline links become columns as they land. Later, keys to
+filter and to follow a job's log.
 
 ## Phase 5 — Android plugin
 
