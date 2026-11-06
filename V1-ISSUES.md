@@ -9,3 +9,6 @@ Status: `fixed in <commit>` · `recorded in IDEAS.md / PLAN.md` · `won't fix (w
 |---|------|--------|--------|
 | 1 | `version`/`ping` can't tell builds apart (an old daemon looks like current main): add the VCS revision + dirty flag to `version`, `ping`, the daemon start log and `doctor`; doctor warns on a CLI/daemon build mismatch | Phase 4 session | fixed in aeea4a2 |
 | 2 | `startLocked` (internal/server/daemon.go) leases pool slots before `pickNodeLocked`; when no node is available it returns false without releasing them, so the slots stay busy | Phase 4 session | fixed in phase 4 (scheduler rewrite on `phase4-step2`; not touched on v1 to avoid conflicts) |
+| 3 | MCP tool results and `--json` HTML-escape `&&`, `<`, `>` (agents see `\u0026\u0026`) | inbox review | fixed in f90aed6 |
+| 4 | `daleq_wait` on a running job shows no output, so agents call `daleq_logs` just to see progress: include the last 5 lines as `tail` | inbox review | fixed in f90aed6 |
+| 5 | `daleq_submit` attaching to an earlier successful run only says `attached: true`; easy to mistake for a fresh result. `next` now says it is an earlier run, how old, and `force=true` | inbox review | fixed in f90aed6 |
