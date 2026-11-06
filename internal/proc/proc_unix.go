@@ -23,6 +23,10 @@ func NewGroup(c *exec.Cmd) {
 	c.SysProcAttr.Setpgid = true
 }
 
+// Started must be called right after c.Start for a command prepared with NewGroup. On Windows it puts the
+// (suspended) process in its Job Object and resumes it; here the process group already exists, so it does nothing.
+func Started(c *exec.Cmd) error { return nil }
+
 // Detach starts c in a new session: it outlives the daemon that started it and gets no terminal signals.
 func Detach(c *exec.Cmd) {
 	if c.SysProcAttr == nil {

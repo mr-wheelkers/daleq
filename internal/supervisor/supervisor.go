@@ -219,6 +219,12 @@ func (s *session) exec(cmd *exec.Cmd, w watch) stepResult {
 		return stepResult{Code: 127, StartErr: err}
 	}
 	pw.Close()
+	if err := proc.Started(cmd); err != nil {
+		_ = cmd.Wait()
+		pr.Close()
+		s.note("could not start: %v", err)
+		return stepResult{Code: 127, StartErr: err}
+	}
 	pid := cmd.Process.Pid
 	s.st.ChildPID, s.st.ChildStartedAt = pid, ptrTime(time.Now().UTC())
 	s.touch()

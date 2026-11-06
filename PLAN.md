@@ -40,8 +40,23 @@ Still open in phase 1, in order:
 1. **Run it for real on the Mac** for a few days with the hook on, and tune the hook patterns and defaults.
    Check whether `notify: claude` (headless `claude --resume … -p`) behaves well while the interactive session is
    open. If it doesn't, switch the preset to a desktop notification.
-2. **Windows Job Objects**: assign each command to a job object with KILL_ON_JOB_CLOSE, replacing `taskkill /T`.
-   Then test on Windows. The socket already works there (AF_UNIX on Windows 10 1803+).
+2. ✅ **Windows Job Objects** (branch `windows-job-objects`). `taskkill /T` is gone. Every command a supervisor
+   (or a notify hook) starts runs in its own Job Object with KILL_ON_JOB_CLOSE. To avoid a race, the process is
+   created suspended, assigned to the job and then resumed (`proc.Started`, called right after `cmd.Start`).
+   - Terminate sends CTRL_BREAK. A detached supervisor has no console, so it borrows the command's console for
+     this, which reaches the whole tree whatever its process groups. The supervisor's grace period then ends with
+     TerminateJobObject. GroupAlive counts the job's active processes.
+   - Detach keeps the daemon and supervisors out of these jobs, and breaks away from an outer job when that job
+     allows it.
+   - Tested on a Windows 11 PC: `internal/proc` (Kill takes grandchildren, CTRL_BREAK, Terminate → Kill,
+     a grandchild holding the pipe, with and without a console) and the Windows supervisor tests (timeout, idle,
+     fail_on, cancel, grandchild holding output). The end-to-end checks also passed: `daleq submit --wait
+     --timeout 3` with a `start /b` grandchild gives `timed_out` and leaves no processes, cancel works,
+     supervisors survive a killed daemon, and a killed supervisor takes its tree.
+   - Still open on Windows: the daemon/socket/MCP tests are `!windows` and have not run there.
+     `StartTime` is not implemented, so the daemon never kills an orphaned command by pid. That is mostly moot,
+     because the job dies with its supervisor. When the supervisor itself has a console (only when it is run by
+     hand), CTRL_BREAK reaches only the command's own process group, and the rest waits for the kill.
 
 ## Phase 2 — plugin protocol and resource pools ✅ (branch `phase2-plugins`)
 
@@ -167,7 +182,10 @@ daleq cluster move-coordinator <node>   # hand the coordinator role to another m
   `daleq fetch <job> <artifact>` path. With `upload: true`, the coordinator stores them.
 
 **Windows**
-- Before Windows can be a node: Job Objects for tree-kill, `cmd`/PowerShell shells, and tests on Windows.
+- Done: Job Objects for tree-kill (phase 1, item 2), with process and supervisor tests that run on a real
+  Windows PC.
+- Still needed before Windows can be a node: a PowerShell shell option next to `cmd`, the daemon/socket tests
+  ported to Windows, and a CI runner (today they are run by hand over WSL interop).
 
 **Build order**
 1. Node registration + leases on one machine (coordinator and node in one process, over the same protocol).

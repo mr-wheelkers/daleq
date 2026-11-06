@@ -84,6 +84,11 @@ func (d *Daemon) runNotify(id, cmdline, dir string, env []string) {
 	}
 	var err error
 	if err = c.Start(); err == nil {
+		if err = proc.Started(c); err != nil {
+			_ = c.Wait()
+		}
+	}
+	if err == nil {
 		done := make(chan error, 1)
 		go func() { done <- c.Wait() }()
 		select {
