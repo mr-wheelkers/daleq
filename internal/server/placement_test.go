@@ -148,3 +148,16 @@ func TestLockScopes(t *testing.T) {
 		t.Fatal("a cluster-scope lock was held on two nodes at once")
 	}
 }
+
+// A request prepared on another machine is not checked against the coordinator's disk.
+func TestPreparedElsewhereSkipsLocalChecks(t *testing.T) {
+	d, _ := coordinatorOnly(t, Config{})
+	_, err := d.Submit(model.Request{Cmd: "true", Cwd: "/no/such/dir/on/the/coordinator", Key: "-", Prepared: true,
+		Origin: "far-away", OriginHost: "far-away"})
+	if err != nil {
+		t.Fatalf("refused: %v", err)
+	}
+	if _, err := d.Submit(model.Request{Cmd: "true", Cwd: "/no/such/dir/on/the/coordinator", Key: "-"}); err == nil {
+		t.Fatal("an unprepared request with a missing cwd was accepted")
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/cluster"
+	"github.com/mr-wheelkers/daleq/internal/fingerprint"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/server"
@@ -97,6 +98,14 @@ func (c Client) Call(req server.Request) (server.Response, error) {
 	}
 	if c.Remote != nil && c.AutoStart && req.Op != server.OpSync {
 		c.ensureLocal() // this machine's node runs in the local daemon
+	}
+	if c.Remote != nil && req.Op == server.OpSubmit && req.Job != nil && !req.Job.Prepared {
+		// The coordinator is another machine: what needs this machine's files happens here.
+		j, err := prepareHere(*req.Job)
+		if err != nil {
+			return server.Response{}, &Error{Code: "bad_request", Msg: err.Error()}
+		}
+		req.Job = &j
 	}
 	res, err := c.send(req)
 	if err != nil && c.AutoStart && isUnreachable(err) && c.Remote == nil {
@@ -274,4 +283,24 @@ func (c Coordinator) Sync(r server.SyncRequest) (server.SyncResponse, error) {
 		return server.SyncResponse{}, errors.New("node_sync: empty answer")
 	}
 	return *res.Sync, nil
+}
+
+// prepareHere checks the cwd, runs a plugin job's Prepare and takes the source fingerprint on the submitting
+// machine.
+func prepareHere(j model.Request) (model.Request, error) {
+	if j.Cwd == "" {
+		return j, errors.New("cwd is required")
+	}
+	if fi, err := os.Stat(j.Cwd); err != nil || !fi.IsDir() {
+		return j, fmt.Errorf("cwd is not a directory: %s", j.Cwd)
+	}
+	if j.Plugin != "" {
+		var err error
+		if j, err = server.PreparePlugin(j); err != nil {
+			return j, err
+		}
+	}
+	j.SourceFingerprint = fingerprint.Of(j.Cwd)
+	j.Prepared = true
+	return j, nil
 }

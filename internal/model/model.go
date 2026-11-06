@@ -100,6 +100,10 @@ type Request struct {
 	Session  string            `json:"session,omitempty"` // the submitting agent's session, for display and callbacks
 	Path     string            `json:"path,omitempty"`    // the client's PATH, so jobs find the same tools (not part of the key)
 	Origin   string            `json:"origin,omitempty"`  // the node the job was submitted from (set by the coordinator, not the client)
+	// Prepared says the submitting machine already checked the cwd, ran the plugin's Prepare and took the source
+	// fingerprint (SourceFingerprint): the coordinator may be another machine where none of that is visible.
+	Prepared          bool   `json:"prepared,omitempty"`
+	SourceFingerprint string `json:"source_fingerprint,omitempty"`
 	// OriginHost is the submitting machine's hostname: without a snapshot, a job runs only where its files are.
 	OriginHost string `json:"origin_host,omitempty"`
 

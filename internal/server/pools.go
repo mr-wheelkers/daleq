@@ -187,7 +187,11 @@ func (d *Daemon) slot(ref model.SlotRef) *Slot {
 }
 
 // prepare runs a plugin job's Prepare and folds its answer into the request.
-func (d *Daemon) prepare(r model.Request) (model.Request, error) {
+func (d *Daemon) prepare(r model.Request) (model.Request, error) { return PreparePlugin(r) }
+
+// PreparePlugin runs a plugin job's Prepare and folds its answer into the request. It needs no daemon: the
+// submitting machine runs it when the coordinator is elsewhere.
+func PreparePlugin(r model.Request) (model.Request, error) {
 	p, ok := plugin.Get(r.Plugin)
 	if !ok {
 		return r, fmt.Errorf("unknown plugin %q (available: %v)", r.Plugin, plugin.Names())

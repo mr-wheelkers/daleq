@@ -221,7 +221,7 @@ func (d *Daemon) normalize(r model.Request) (model.Request, error) {
 	if !filepath.IsAbs(r.Cwd) {
 		return r, fmt.Errorf("cwd must be absolute: %s", r.Cwd)
 	}
-	if fi, err := os.Stat(r.Cwd); err != nil || !fi.IsDir() {
+	if fi, err := os.Stat(r.Cwd); !r.Prepared && (err != nil || !fi.IsDir()) {
 		return r, fmt.Errorf("cwd is not a directory: %s", r.Cwd)
 	}
 	switch r.Kind {
@@ -309,7 +309,7 @@ func newID(at time.Time) string {
 // active or finished successfully (unless Force).
 func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	r, err := d.normalize(r)
-	if err == nil && r.Plugin != "" {
+	if err == nil && r.Plugin != "" && !r.Prepared {
 		if r, err = d.prepare(r); err == nil { // outside the lock: it may read the project
 			r, err = d.normalize(r)
 		}
@@ -317,7 +317,10 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	if err != nil {
 		return model.View{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
 	}
-	fp := fingerprint.Of(r.Cwd) // outside the lock: it runs git
+	fp := r.SourceFingerprint
+	if !r.Prepared {
+		fp = fingerprint.Of(r.Cwd) // outside the lock: it runs git
+	}
 	key := r.Key
 	switch key {
 	case "-":

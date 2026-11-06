@@ -95,8 +95,8 @@ func TestClusterOverHTTPS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Job.Request.Origin != "worker" {
-		t.Fatalf("origin %q", res.Job.Request.Origin)
+	if res.Job.Request.Origin != "worker" || !res.Job.Request.Prepared {
+		t.Fatalf("origin %q, prepared on the submitting machine: %v", res.Job.Request.Origin, res.Job.Request.Prepared)
 	}
 	res, err = cl.Call(server.Request{Op: server.OpWait, Ref: res.Job.ID, MaxWaitSec: 20})
 	if err != nil {
