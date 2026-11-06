@@ -32,6 +32,7 @@ const (
 	OpReset  Op = "pool_reset" // Ref = POOL/N or POOL/ID: heal the slot again (after fixing a broken one)
 	OpSync   Op = "node_sync"  // a node reports on its jobs and gets its orders (Sync)
 	OpNodes  Op = "nodes"      // the nodes that have synced
+	OpMove   Op = "move_coordinator"
 
 	// Agent-held pool leases. Any request may also carry lease ids in Leases, which renews them.
 	OpLease   Op = "lease"         // LeaseRequest: lease a free slot (waiting up to MaxWaitSec)
@@ -57,6 +58,7 @@ type Request struct {
 	Sync       *SyncRequest   `json:"sync,omitempty"`
 	LeaseReq   *LeaseRequest  `json:"lease_request,omitempty"`
 	Leases     []string       `json:"leases,omitempty"` // lease ids the caller holds: renewed by this call
+	Move       *MoveRequest   `json:"move,omitempty"`
 }
 
 // Response is the JSON line the daemon answers with.
@@ -160,6 +162,18 @@ func (d *Daemon) Handle(req Request) Response {
 		return res
 	case OpNodes:
 		res.Nodes = d.Nodes()
+		return res
+	case OpMove:
+		if req.Move == nil || req.Move.Node == "" {
+			return fail(fmt.Errorf("%w: move_coordinator needs a node", ErrBadRequest))
+		}
+		if d.ClusterPort == "" {
+			return fail(fmt.Errorf("%w: this daemon does not coordinate a cluster", ErrBadRequest))
+		}
+		if err := d.StartMove(*req.Move, d.ClusterPort); err != nil {
+			return fail(err)
+		}
+		res.Version = Version
 		return res
 	case OpLease:
 		if req.LeaseReq == nil || req.LeaseReq.Pool == "" {

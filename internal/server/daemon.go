@@ -50,6 +50,8 @@ type Config struct {
 
 	Plugins map[string]json.RawMessage `json:"plugins,omitempty"` // per-plugin configuration, by plugin name
 	Tags    []string                   `json:"tags,omitempty"`    // this machine's node tags, for jobs that ask for them
+	// StateEverySec is how often a cluster's coordinator refreshes the state snapshot nodes keep (default 300).
+	StateEverySec int `json:"state_every_sec,omitempty"`
 }
 
 func (c Config) withDefaults() Config {
@@ -68,6 +70,7 @@ func (c Config) withDefaults() Config {
 	def(&c.PollMillis, 500)
 	def(&c.OrphanGraceSec, 10)
 	def(&c.LeaseSec, 30)
+	def(&c.StateEverySec, 300)
 	def(&c.LeaseTTLSec, 120)
 	def(&c.LeaseLapseSec, 900)
 	def(&c.LeaseMaxSec, 7200)
@@ -102,15 +105,22 @@ type Daemon struct {
 	releaseLock func()          // the daemon lock, once serving
 
 	// NodeID names this machine's node (its hostname by default).
-	NodeID     string
-	nodes      map[string]*nodeState
-	starts     map[string]StartOrder // assigned to a node, not yet handed to it
-	cancelSent map[string]bool
-	pools      map[string]*Pool
-	savedPools map[string]*Pool            // pools.json as loaded: other nodes' pools come back from it
-	waiting    map[string]string           // queued job → why it has not started (from the last scheduling pass)
-	homeID     string                      // this home's id; nodes with another id have their own files
-	mirrors    map[string]*store.LogWriter // open log mirrors of jobs running on own-home nodes
+	NodeID string
+	// ClusterPort is the port this coordinator serves the cluster on ("" = not in a cluster).
+	ClusterPort string
+	nodes       map[string]*nodeState
+	starts      map[string]StartOrder // assigned to a node, not yet handed to it
+	cancelSent  map[string]bool
+	pools       map[string]*Pool
+	savedPools  map[string]*Pool  // pools.json as loaded: other nodes' pools come back from it
+	waiting     map[string]string // queued job → why it has not started (from the last scheduling pass)
+	move        *moveState        // handing the coordinator role to another node
+	stateBlob   string            // the latest state snapshot (for nodes to keep)
+	stateAt     time.Time
+	peerAddrs   map[string]string           // node → the address its calls come from
+	demote      chan struct{}               // closed when this daemon should become a node of the new coordinator
+	homeID      string                      // this home's id; nodes with another id have their own files
+	mirrors     map[string]*store.LogWriter // open log mirrors of jobs running on own-home nodes
 }
 
 type liveInfo struct {
@@ -128,7 +138,8 @@ func New(paths store.Paths, cfg Config, launch Launcher) (*Daemon, error) {
 		Logf: func(string, ...any) {}, jobs: map[string]*model.Job{}, changed: make(chan struct{}),
 		live: map[string]*liveInfo{}, stop: make(chan struct{}), notifying: map[string]bool{},
 		NodeID: LocalNodeID(), nodes: map[string]*nodeState{}, starts: map[string]StartOrder{}, cancelSent: map[string]bool{},
-		homeID: paths.HomeID(), mirrors: map[string]*store.LogWriter{}, waiting: map[string]string{}}
+		homeID: paths.HomeID(), mirrors: map[string]*store.LogWriter{}, waiting: map[string]string{},
+		peerAddrs: map[string]string{}, demote: make(chan struct{})}
 	jobs, problems := paths.LoadAll()
 	for _, p := range problems {
 		d.Logf("unreadable job record moved aside: %s", p)
@@ -341,6 +352,9 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if t := d.movingLocked(); t != "" {
+		return model.View{}, fmt.Errorf("%w: the coordinator is moving to %s; submit again in a moment", ErrBusy, t)
+	}
 	if r.Origin == "" {
 		r.Origin = d.NodeID
 	}
@@ -506,6 +520,7 @@ func (d *Daemon) poll() {
 	d.lapseAgentLeasesLocked(now)
 	d.scheduleLocked()
 	d.notifyDueLocked(now)
+	go d.refreshState()
 }
 
 // Resolve finds a job by id, by key (latest), or by a unique id prefix/suffix.

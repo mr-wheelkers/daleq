@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -24,7 +25,10 @@ const clusterUsage = `usage:
   daleq cluster status [--json]                        role, coordinator, nodes
   daleq cluster remove NODE                            stop accepting a node's certificate (coordinator)
   daleq cluster leave                                  forget this machine's membership (node)
-  daleq cluster backup-ca DIR                          copy the CA key out, for move-coordinator --force`
+  daleq cluster backup-ca DIR                          copy the CA key out, for move-coordinator --force
+  daleq cluster move-coordinator NODE [--advertise HOST:PORT]   hand the coordinator role to a node (on the coordinator)
+  daleq cluster move-coordinator NODE --force --ca-key FILE     take the role over here from the last state,
+                                                       when the coordinator is gone for good (on NODE)`
 
 func clusterCmd(paths store.Paths, args []string, stdout, stderr io.Writer) (int, error) {
 	if len(args) == 0 {
@@ -121,6 +125,31 @@ func clusterCmd(paths store.Paths, args []string, stdout, stderr io.Writer) (int
 		fmt.Fprintln(stdout, "left the cluster; this machine is a single-machine daleq again (ask the coordinator to `daleq cluster remove` it)")
 		restartDaemon(paths, stderr)
 		return 0, nil
+	case "move-coordinator":
+		fs := flag.NewFlagSet("cluster move-coordinator", flag.ContinueOnError)
+		advertise := fs.String("advertise", "", "host:port the new coordinator is reached at")
+		force := fs.Bool("force", false, "the coordinator is gone: take the role over on this node from its last state")
+		caKey := fs.String("ca-key", "", "with --force: the CA key from daleq cluster backup-ca")
+		pos, err := parse(fs, args[1:])
+		if err != nil || len(pos) != 1 {
+			return 64, usageError{"usage: daleq cluster move-coordinator NODE [--advertise HOST:PORT] | NODE --force --ca-key FILE"}
+		}
+		cfg, err := cluster.Load(paths)
+		if err != nil {
+			return 4, err
+		}
+		if *force {
+			return forceTakeOver(paths, cfg, pos[0], *advertise, *caKey, stdout, stderr)
+		}
+		if cfg.Role != cluster.Coordinator {
+			return 64, usageError{"run move-coordinator on the coordinator (or --force on the node taking over)"}
+		}
+		cl := client.Client{Paths: paths, AutoStart: true}
+		if _, err := cl.Call(server.Request{Op: server.OpMove, Move: &server.MoveRequest{Node: pos[0], Advertise: *advertise}}); err != nil {
+			return 4, err
+		}
+		fmt.Fprintf(stdout, "handing the coordinator role to %s: it takes the state with its next sync; nodes follow it, and this machine becomes one of its nodes. Running jobs keep running.\n", pos[0])
+		return 0, nil
 	case "backup-ca":
 		if len(args) != 2 {
 			return 64, usageError{"usage: daleq cluster backup-ca DIR"}
@@ -163,4 +192,46 @@ func restartDaemon(paths store.Paths, stderr io.Writer) {
 	if err := p.Signal(syscall.SIGTERM); err == nil {
 		fmt.Fprintln(stderr, "daleq: the daemon was restarted in its new role (running jobs keep going)")
 	}
+}
+
+// forceTakeOver makes this node the coordinator from the last state snapshot it kept, with the CA key from a
+// backup: for a coordinator that is gone for good. The other nodes find it among their peers once theirs has
+// been quiet for a while.
+func forceTakeOver(paths store.Paths, cfg cluster.Config, node, advertise, caKey string, stdout, stderr io.Writer) (int, error) {
+	if cfg.Role != cluster.Node || cfg.NodeID != node {
+		return 64, usageError{fmt.Sprintf("run --force on the node that takes over (this machine is %s, %s)", cfg.NodeID, cfg.Role)}
+	}
+	if caKey == "" {
+		return 64, usageError{"--force needs --ca-key FILE (from daleq cluster backup-ca on the old coordinator)"}
+	}
+	state, err := os.Open(cluster.StateFile(paths))
+	if err != nil {
+		return 4, fmt.Errorf("no state snapshot on this node (%v): it gets one from the coordinator every few minutes", err)
+	}
+	defer state.Close()
+	if err := server.TakeOver(paths, state); err != nil {
+		return 4, err
+	}
+	if err := cluster.InstallCAKey(paths, caKey); err != nil {
+		return 4, err
+	}
+	if advertise == "" {
+		_, port, _ := net.SplitHostPort(cfg.Coordinator)
+		if port == "" {
+			port = strconv.Itoa(cluster.DefaultPort)
+		}
+		host, _ := os.Hostname()
+		advertise = net.JoinHostPort(host, port)
+	}
+	if err := cluster.IssueServer(paths, cfg.NodeID); err != nil {
+		return 4, err
+	}
+	_, port, _ := net.SplitHostPort(advertise)
+	if err := cluster.Save(paths, cluster.Config{Role: cluster.Coordinator, NodeID: cfg.NodeID, Coordinator: advertise,
+		Listen: ":" + port, CAFingerprint: cfg.CAFingerprint}); err != nil {
+		return 4, err
+	}
+	restartDaemon(paths, stderr)
+	fmt.Fprintf(stdout, "%s coordinates now, from the state of its last snapshot, at %s. Nodes find it once their coordinator has been quiet past twice lease_sec; jobs they run are adopted when they report.\n", node, advertise)
+	return 0, nil
 }

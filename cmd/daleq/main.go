@@ -254,38 +254,62 @@ func serve(paths store.Paths, args []string, stderr io.Writer) (int, error) {
 	logf := func(format string, args ...any) {
 		fmt.Fprintf(stderr, "%s %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
 	}
-	ccfg, cerr := cluster.Load(paths)
-	if cerr != nil && !errors.Is(cerr, cluster.ErrNoCluster) {
-		return 4, fmt.Errorf("cluster config: %w", cerr)
+	defer release()
+	// One process, whatever the role: a coordinator that hands its role on becomes a node, and a node that takes
+	// it over becomes the coordinator, without dropping the daemon lock or the jobs it watches.
+	for {
+		ccfg, cerr := cluster.Load(paths)
+		if cerr != nil && !errors.Is(cerr, cluster.ErrNoCluster) {
+			return 4, fmt.Errorf("cluster config: %w", cerr)
+		}
+		var again bool
+		var code int
+		var err error
+		if cerr == nil && ccfg.Role == cluster.Node {
+			again, code, err = serveNode(paths, cfg, ccfg, sigs, logf)
+		} else {
+			again, code, err = serveCoordinator(paths, cfg, ccfg, cerr == nil, release, sigs, logf)
+		}
+		if !again {
+			return code, err
+		}
+		logf("restarting in the new role")
 	}
-	if cerr == nil && ccfg.Role == cluster.Node {
-		defer release()
-		return serveNode(paths, cfg, ccfg, sigs, logf)
-	}
+}
+
+// serveCoordinator runs the queue: the unix socket, and the cluster's HTTPS listener when this home coordinates
+// one. It returns again = true when the role moved to another node and this daemon becomes a node of it.
+func serveCoordinator(paths store.Paths, cfg server.Config, ccfg cluster.Config, inCluster bool, release func(),
+	sigs <-chan os.Signal, logf func(string, ...any)) (bool, int, error) {
 	d, err := server.New(paths, cfg, launchSupervisor)
 	if err != nil {
-		return 4, err
+		return false, 4, err
 	}
 	d.Logf = logf
-	if cerr == nil {
+	if inCluster {
 		d.NodeID = ccfg.NodeID
+		if _, port, err := net.SplitHostPort(ccfg.Listen); err == nil {
+			d.ClusterPort = port
+		}
 	}
 	d.AdoptLock(release)
 	if err := paths.PrepareSocket(); err != nil {
-		return 4, err
+		return false, 4, err
 	}
 	l, err := d.Serve(paths.Socket())
 	if err != nil {
-		return 4, err
+		return false, 4, err
 	}
 	var hl net.Listener
-	if cerr == nil && ccfg.Role == cluster.Coordinator {
+	if inCluster {
 		tlsCfg, err := cluster.ServerTLS(paths)
 		if err != nil {
-			return 4, fmt.Errorf("cluster certificate: %w", err)
+			l.Close()
+			return false, 4, fmt.Errorf("cluster certificate: %w", err)
 		}
 		if hl, err = d.ServeHTTPS(ccfg.Listen, tlsCfg); err != nil {
-			return 4, fmt.Errorf("cluster listener %s: %w", ccfg.Listen, err)
+			l.Close()
+			return false, 4, fmt.Errorf("cluster listener %s: %w", ccfg.Listen, err)
 		}
 		d.Logf("coordinating cluster on %s (advertised as %s)", ccfg.Listen, ccfg.Coordinator)
 	}
@@ -293,8 +317,19 @@ func serve(paths store.Paths, args []string, stderr io.Writer) (int, error) {
 	d.Start()
 	d.Logf("daleq %s serving on %s (cpu budget %d, io slots %d)", server.VersionLine(server.Version, model.SchemaVersion, server.Build()),
 		paths.Socket(), d.Config.CPUBudget, d.Config.IOSlots)
-	<-sigs
-	d.Logf("stopping (running jobs keep going under their supervisors)")
+	again := false
+	select {
+	case <-sigs:
+		d.Logf("stopping (running jobs keep going under their supervisors)")
+	case <-d.Demoted():
+		again = true
+		to := d.MovedTo()
+		d.Logf("the coordinator role is at %s now; this daemon becomes its node %s", to, ccfg.NodeID)
+		if err := becomeNode(paths, ccfg, to); err != nil {
+			d.Logf("could not become a node: %v", err)
+			again = false
+		}
+	}
 	l.Close()
 	if hl != nil {
 		hl.Close()
@@ -302,7 +337,20 @@ func serve(paths store.Paths, args []string, stderr io.Writer) (int, error) {
 	d.Stop()
 	os.Remove(paths.Socket())
 	os.Remove(paths.PIDFile())
-	return 0, nil
+	return again, 0, nil
+}
+
+// becomeNode turns a coordinator that handed its role on into a node of the new one: a node certificate signed
+// with the CA key it still holds, then the key and its serving certificate go (only the coordinator keeps them).
+func becomeNode(paths store.Paths, ccfg cluster.Config, coordinator string) error {
+	if err := cluster.IssueNode(paths, ccfg.NodeID); err != nil {
+		return err
+	}
+	for _, f := range []string{"ca.key", "server.pem", "server.key", "tokens.json"} {
+		os.Remove(filepath.Join(cluster.Dir(paths), f))
+	}
+	return cluster.Save(paths, cluster.Config{Role: cluster.Node, NodeID: ccfg.NodeID, Coordinator: coordinator,
+		CAFingerprint: ccfg.CAFingerprint})
 }
 
 // --- client commands ---
@@ -778,38 +826,130 @@ func printView(w io.Writer, v model.View, withTail bool) {
 }
 
 // serveNode runs a machine that joined a cluster: its node syncs with the coordinator over HTTPS and runs the jobs
-// it is given; the local socket only answers pings (clients here talk to the coordinator directly).
-func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <-chan os.Signal, logf func(string, ...any)) (int, error) {
+// it is given; the local socket only answers pings (clients here talk to the coordinator directly). It follows the
+// coordinator when it moves, looks for it among the peers when it goes quiet, and returns again = true when this
+// node takes the coordinator role over.
+func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <-chan os.Signal, logf func(string, ...any)) (bool, int, error) {
 	cfg = cfg.WithDefaults()
 	tlsCfg, err := cluster.ClientTLS(paths)
 	if err != nil {
-		return 4, fmt.Errorf("cluster certificate: %w", err)
+		return false, 4, fmt.Errorf("cluster certificate: %w", err)
 	}
 	if err := paths.PrepareSocket(); err != nil {
-		return 4, err
+		return false, 4, err
 	}
 	l, err := server.ServeNodeSocket(paths.Socket(), ccfg.Coordinator)
 	if err != nil {
-		return 4, err
+		return false, 4, err
 	}
+	remote := client.NewRemote(ccfg.Coordinator, tlsCfg)
+	coord := client.Coordinator{Client: client.Client{Paths: paths, Remote: remote}}
 	host, _ := os.Hostname()
 	agent := &server.NodeAgent{Paths: paths, Launch: launchSupervisor, Logf: logf,
 		Info: server.NodeInfo{ID: ccfg.NodeID, Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH,
 			CPUBudget: cfg.CPUBudget, IOSlots: cfg.IOSlots, Version: server.Version, Home: paths.HomeID(), Tags: cfg.Tags},
 		Detect: true, PluginConfig: cfg.Plugins, ReportPools: true,
-		Coord: client.Coordinator{Client: client.Client{Paths: paths, Remote: client.NewRemote(ccfg.Coordinator, tlsCfg)}},
-		Every: time.Duration(cfg.PollMillis) * time.Millisecond}
+		Coord: coord, Every: time.Duration(cfg.PollMillis) * time.Millisecond, Promoted: make(chan struct{})}
+	follow := func(addr string) {
+		remote.SetAddr(addr)
+		ccfg.Coordinator = addr
+		if err := cluster.Save(paths, ccfg); err != nil {
+			logf("save cluster.json: %v", err)
+		}
+	}
+	agent.OnRedirect = follow
+	agent.OnPeers = func(addrs []string) { _ = cluster.SavePeers(paths, addrs) }
+	agent.OnState = func(sha string) {
+		rc, err := coord.Blob(sha)
+		if err != nil {
+			return
+		}
+		defer rc.Close()
+		data, err := io.ReadAll(rc)
+		if err == nil {
+			_ = store.WriteFileAtomic(cluster.StateFile(paths), data)
+		}
+	}
+	var lastSearch time.Time
+	agent.OnSyncFailing = func(since time.Duration) {
+		if since < 2*time.Duration(cfg.LeaseSec)*time.Second || time.Since(lastSearch) < 30*time.Second {
+			return
+		}
+		lastSearch = time.Now()
+		for _, peer := range cluster.LoadPeers(paths) {
+			if peer == remote.Addr() {
+				continue
+			}
+			probe := client.Client{Paths: paths, Remote: client.NewRemote(peer, tlsCfg)}
+			if _, err := probe.Call(server.Request{Op: server.OpPing}); err == nil {
+				logf("node %s: the coordinator answers at %s now", ccfg.NodeID, peer)
+				follow(peer)
+				agent.Retarget()
+				return
+			}
+		}
+	}
+	agent.OnPromote = func(p server.Promote) error {
+		rc, err := coord.Blob(p.Blob)
+		if err != nil {
+			return err
+		}
+		tmp, err := os.CreateTemp(paths.Root, ".state-*")
+		if err != nil {
+			rc.Close()
+			return err
+		}
+		defer os.Remove(tmp.Name())
+		_, err = io.Copy(tmp, rc)
+		rc.Close()
+		if err != nil {
+			tmp.Close()
+			return err
+		}
+		if _, err := tmp.Seek(0, 0); err != nil {
+			tmp.Close()
+			return err
+		}
+		err = server.TakeOver(paths, tmp)
+		tmp.Close()
+		if err != nil {
+			return err
+		}
+		return becomeCoordinator(paths, ccfg, p.Advertise)
+	}
 	_ = store.WriteFileAtomic(paths.PIDFile(), []byte(strconv.Itoa(os.Getpid())+"\n"))
 	stop := make(chan struct{})
-	go agent.Run(stop)
+	done := make(chan struct{})
+	go func() { agent.Run(stop); close(done) }()
 	logf("daleq %s: node %s of the cluster at %s (cpu budget %d, io slots %d)", server.Version, ccfg.NodeID, ccfg.Coordinator, cfg.CPUBudget, cfg.IOSlots)
-	<-sigs
-	logf("stopping (running jobs keep going under their supervisors)")
+	again := false
+	select {
+	case <-sigs:
+		logf("stopping (running jobs keep going under their supervisors)")
+	case <-agent.Promoted:
+		again = true
+		logf("node %s is the coordinator now", ccfg.NodeID)
+	}
 	close(stop)
+	<-done
 	l.Close()
 	os.Remove(paths.Socket())
 	os.Remove(paths.PIDFile())
-	return 0, nil
+	return again, 0, nil
+}
+
+// becomeCoordinator makes this home the coordinator after it took the state over: a serving certificate from the
+// CA key that came with the state, and cluster.json in the new role.
+func becomeCoordinator(paths store.Paths, ccfg cluster.Config, advertise string) error {
+	if err := cluster.IssueServer(paths, ccfg.NodeID); err != nil {
+		return err
+	}
+	_, port, err := net.SplitHostPort(advertise)
+	if err != nil {
+		port = strconv.Itoa(cluster.DefaultPort)
+	}
+	return cluster.Save(paths, cluster.Config{Role: cluster.Coordinator, NodeID: ccfg.NodeID, Coordinator: advertise,
+		Listen: ":" + port, CAFingerprint: ccfg.CAFingerprint})
 }
 
 func fetchCmd(cl client.Client, args []string, stdout io.Writer) (int, error) {

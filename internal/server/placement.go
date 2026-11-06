@@ -278,6 +278,13 @@ func (d *Daemon) scheduleLocked() {
 		return now.Sub(j.SubmittedAt) >= time.Duration(d.Config.StarvationMin)*time.Minute
 	}
 	waiting := map[string]string{}
+	if t := d.movingLocked(); t != "" { // handing the role on: nothing new starts here
+		for _, j := range d.queueLocked(now) {
+			waiting[j.ID] = "the coordinator is moving to " + t
+		}
+		d.waiting = waiting
+		return
+	}
 	for _, j := range d.queueLocked(now) {
 		r := j.Request
 		if r.NotBefore != nil && now.Before(*r.NotBefore) {
