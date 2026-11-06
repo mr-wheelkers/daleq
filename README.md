@@ -69,7 +69,7 @@ scripts/install.sh            # builds daleq into ~/.local/bin (PREFIX=… to ch
 ```
 
 As a Claude Code plugin: this repository is a plugin and a one-plugin marketplace. Run `/plugin marketplace add
-mr-wheelkers/claude-the-dispatcher`, then `/plugin install daleq@claude-the-dispatcher`, then `/daleq-setup`.
+mr-wheelkers/daleq`, then `/plugin install daleq@daleq`, then `/daleq-setup`.
 The plugin brings:
 - the MCP server (`daleq mcp`)
 - the PreToolUse hook (`daleq hook pretooluse`; `DALEQ_HOOK=off` disables it, `# daleq:allow` in a command

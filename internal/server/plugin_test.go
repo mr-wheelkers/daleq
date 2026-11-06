@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/plugin"
+	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/plugin"
 )
 
 // fakePlugin has a pool "dev" of two slots. A job's args say what to do; heals are logged in the job's cwd.

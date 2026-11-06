@@ -10,12 +10,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/plugin"
-	_ "github.com/mr-wheelkers/claude-the-dispatcher/internal/plugins/ios"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/server"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/store"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/supervisor"
+	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/plugin"
+	_ "github.com/mr-wheelkers/daleq/internal/plugins/ios"
+	"github.com/mr-wheelkers/daleq/internal/server"
+	"github.com/mr-wheelkers/daleq/internal/store"
+	"github.com/mr-wheelkers/daleq/internal/supervisor"
 )
 
 // harness: a daemon with the iOS plugin on the fake xcodebuild/xcrun shims and no simulators.

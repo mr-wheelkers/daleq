@@ -1,5 +1,5 @@
 {
-  "name": "claude-the-dispatcher",
+  "name": "daleq",
   "description": "daleq: a local task runner for Claude Code sessions.",
   "owner": {
     "name": "Sviatoslav Kolesnyk"

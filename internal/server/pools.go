@@ -9,9 +9,9 @@ import (
 	"sort"
 	"time"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/plugin"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/store"
+	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/plugin"
+	"github.com/mr-wheelkers/daleq/internal/store"
 )
 
 // Slot is one resource of a pool, as the daemon tracks it.

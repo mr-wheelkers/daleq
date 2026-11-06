@@ -15,10 +15,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/plugin"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/proc"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/store"
+	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/plugin"
+	"github.com/mr-wheelkers/daleq/internal/proc"
+	"github.com/mr-wheelkers/daleq/internal/store"
 )
 
 // Spec is the fully resolved command the daemon hands to a supervisor.

@@ -18,12 +18,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/fingerprint"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/plugin"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/proc"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/store"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/supervisor"
+	"github.com/mr-wheelkers/daleq/internal/fingerprint"
+	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/plugin"
+	"github.com/mr-wheelkers/daleq/internal/proc"
+	"github.com/mr-wheelkers/daleq/internal/store"
+	"github.com/mr-wheelkers/daleq/internal/supervisor"
 )
 
 // Config of the daemon, from config.json in daleq's home; zero values take the defaults.

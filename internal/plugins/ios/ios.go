@@ -14,8 +14,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/plugin"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/store"
+	"github.com/mr-wheelkers/daleq/internal/plugin"
+	"github.com/mr-wheelkers/daleq/internal/store"
 )
 
 // Config is the plugin's section of daleq's config.json: "plugins": {"ios": {...}}.

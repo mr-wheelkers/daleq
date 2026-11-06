@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/plugin"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/proc"
+	"github.com/mr-wheelkers/daleq/internal/plugin"
+	"github.com/mr-wheelkers/daleq/internal/proc"
 )
 
 // OwnedPrefix: the plugin only ever boots, erases, clones or deletes simulators with this name prefix.
