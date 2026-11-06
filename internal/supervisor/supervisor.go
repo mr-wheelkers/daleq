@@ -39,6 +39,8 @@ type Spec struct {
 	Heal   *plugin.Slot    `json:"heal,omitempty"`
 	// PluginConfig is the plugin's section of the daemon's config.
 	PluginConfig json.RawMessage `json:"plugin_config,omitempty"`
+	// LogCapBytes caps output.log (0 = no cap); see store.LogWriter.
+	LogCapBytes int64 `json:"log_cap_bytes,omitempty"`
 }
 
 // Options tune a run; tests shorten the intervals.
@@ -117,7 +119,7 @@ type session struct {
 	paths store.Paths
 	id    string
 	opt   Options
-	log   *os.File
+	log   *store.LogWriter
 	sigs  chan os.Signal
 
 	mu         sync.Mutex // guards the log, endsNL, lastOutput
@@ -371,7 +373,7 @@ func Run(paths store.Paths, id string, opt Options) error {
 	}
 	w.Timeout = time.Duration(spec.TimeoutSec) * time.Second
 	w.Idle = time.Duration(spec.IdleTimeoutSec) * time.Second
-	if s.log, err = os.OpenFile(paths.Log(id), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err != nil {
+	if s.log, err = store.OpenLog(paths, id, spec.LogCapBytes); err != nil {
 		return fail(fmt.Errorf("open log: %w", err))
 	}
 	defer s.log.Close()

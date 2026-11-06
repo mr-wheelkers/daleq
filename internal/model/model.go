@@ -106,8 +106,9 @@ type Request struct {
 	Locks          []Lock `json:"locks,omitempty"`
 
 	// Notify is a shell command the daemon runs when the job ends, with DALEQ_ID, DALEQ_STATE, DALEQ_EXIT,
-	// DALEQ_KILL_REASON, DALEQ_LABEL, DALEQ_CMD, DALEQ_LOG and DALEQ_SESSION set. A failing notify is retried
-	// with backoff (rate-limited agents). "claude" is a preset: resume the submitting session headlessly.
+	// DALEQ_KILL_REASON, DALEQ_LABEL, DALEQ_CMD, DALEQ_LOG and DALEQ_SESSION set (DALEQ_LOG is output.log, which
+	// holds only the head once the output hit the log cap). A failing notify is retried with backoff
+	// (rate-limited agents). "claude" is a preset: resume the submitting session headlessly.
 	Notify string `json:"notify,omitempty"`
 
 	// Plugin jobs: run a plugin's job type with these arguments instead of Cmd. Resources are slots of the
@@ -188,6 +189,7 @@ type View struct {
 	Job
 	Position     *int       `json:"position,omitempty"` // in the queue, 0 = next
 	LogSize      int64      `json:"log_size"`
+	LogDropped   int64      `json:"log_dropped,omitempty"` // bytes cut out of the middle by the log cap
 	LastOutputAt *time.Time `json:"last_output_at,omitempty"`
 	Phase        string     `json:"phase,omitempty"`
 	DurationSec  *float64   `json:"duration_sec,omitempty"`

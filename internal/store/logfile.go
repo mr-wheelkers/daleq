@@ -1,0 +1,257 @@
+package store
+
+// A job's output is one logical stream of bytes, and every offset clients see is an offset into that stream.
+// Without a cap the whole stream is output.log. With a cap, output.log keeps the first half of the cap (the head)
+// and then stops growing; the rest of the stream goes to tail segments, output.<start>.seg, where <start> is the
+// segment's logical offset. Each segment holds a quarter of the cap, and only the newest two are kept, so the
+// stream keeps its head and its last quarter to half of the cap. The bytes between the head and the oldest
+// segment are dropped: a reader whose offset falls there gets a one-line marker and moves on to the oldest
+// segment. Nothing is ever rewritten, so readers in other processes never see offsets shift.
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const segSuffix = ".seg"
+
+// segment is one tail file.
+type segment struct {
+	start int64
+	path  string
+}
+
+func (p Paths) segPath(id string, start int64) string {
+	return filepath.Join(p.JobDir(id), fmt.Sprintf("output.%020d%s", start, segSuffix))
+}
+
+// segments lists a job's tail segments, oldest first.
+func (p Paths) segments(id string) []segment {
+	matches, _ := filepath.Glob(filepath.Join(p.JobDir(id), "output.*"+segSuffix))
+	var segs []segment
+	for _, m := range matches {
+		name := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(m), "output."), segSuffix)
+		if start, err := strconv.ParseInt(name, 10, 64); err == nil {
+			segs = append(segs, segment{start, m})
+		}
+	}
+	sort.Slice(segs, func(a, b int) bool { return segs[a].start < segs[b].start })
+	return segs
+}
+
+func fileSize(path string) int64 {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return fi.Size()
+}
+
+// LogWriter appends a job's output under a size cap. It is not safe for concurrent use.
+type LogWriter struct {
+	paths   Paths
+	id      string
+	head    *os.File
+	headCap int64 // 0 = no cap: everything goes to output.log
+	segCap  int64
+	seg     *os.File
+	segLeft int64
+	written int64 // logical size of the stream
+}
+
+// OpenLog opens a job's output for appending. capBytes <= 0 means no cap.
+func OpenLog(p Paths, id string, capBytes int64) (*LogWriter, error) {
+	f, err := os.OpenFile(p.Log(id), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	w := &LogWriter{paths: p, id: id, head: f, written: fileSize(p.Log(id))}
+	if capBytes > 0 {
+		w.headCap = max(capBytes/2, 1)
+		w.segCap = max(capBytes/4, 1)
+	}
+	return w, nil
+}
+
+// Write appends to the stream; it always consumes all of b unless a file operation fails.
+func (w *LogWriter) Write(b []byte) (int, error) {
+	total := len(b)
+	for len(b) > 0 {
+		if w.headCap == 0 || w.written < w.headCap {
+			n := len(b)
+			if w.headCap > 0 && int64(n) > w.headCap-w.written {
+				n = int(w.headCap - w.written)
+			}
+			m, err := w.head.Write(b[:n])
+			w.written += int64(m)
+			if err != nil {
+				return total - len(b) + m, err
+			}
+			b = b[n:]
+			continue
+		}
+		if w.seg == nil || w.segLeft == 0 {
+			if err := w.rotate(); err != nil {
+				return total - len(b), err
+			}
+		}
+		n := min(int64(len(b)), w.segLeft)
+		m, err := w.seg.Write(b[:n])
+		w.written += int64(m)
+		w.segLeft -= int64(m)
+		if err != nil {
+			return total - len(b) + m, err
+		}
+		b = b[n:]
+	}
+	return total, nil
+}
+
+// rotate starts a new segment at the current logical offset and drops all but the newest two.
+func (w *LogWriter) rotate() error {
+	if w.seg != nil {
+		w.seg.Close()
+		w.seg = nil
+	}
+	f, err := os.OpenFile(w.paths.segPath(w.id, w.written), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	w.seg, w.segLeft = f, w.segCap
+	segs := w.paths.segments(w.id)
+	for i := 0; i < len(segs)-2; i++ {
+		os.Remove(segs[i].path) // may fail on Windows while a reader has it open; the next rotation retries
+	}
+	return nil
+}
+
+// Close closes the open files.
+func (w *LogWriter) Close() error {
+	if w.seg != nil {
+		w.seg.Close()
+	}
+	return w.head.Close()
+}
+
+// LogSize is the logical size of a job's output so far.
+func (p Paths) LogSize(id string) int64 {
+	segs := p.segments(id)
+	if len(segs) == 0 {
+		return fileSize(p.Log(id))
+	}
+	last := segs[len(segs)-1]
+	return last.start + fileSize(last.path)
+}
+
+// LogDropped is how many bytes of a job's output were dropped by the cap.
+func (p Paths) LogDropped(id string) int64 {
+	segs := p.segments(id)
+	if len(segs) == 0 {
+		return 0
+	}
+	return max(segs[0].start-fileSize(p.Log(id)), 0)
+}
+
+// ReadLog returns up to max bytes (0 = all) of output starting at the logical offset, and the logical offset after
+// them. A read never crosses from one file to the next, so callers loop until the offset they want. When offset
+// falls in the dropped part, the result is a marker line and the offset of the oldest kept byte.
+func (p Paths) ReadLog(id string, offset, max int64) ([]byte, int64, error) {
+	for attempt := 0; ; attempt++ {
+		data, next, err := p.readLogOnce(id, offset, max)
+		if errors.Is(err, fs.ErrNotExist) && attempt < 3 {
+			continue // a segment was rotated away between listing and opening it
+		}
+		return data, next, err
+	}
+}
+
+func (p Paths) readLogOnce(id string, offset, max int64) ([]byte, int64, error) {
+	if offset < 0 {
+		offset = 0
+	}
+	headSize := fileSize(p.Log(id))
+	segs := p.segments(id)
+	if offset < headSize || len(segs) == 0 {
+		data, next, err := readFileAt(p.Log(id), offset, max)
+		if errors.Is(err, fs.ErrNotExist) && len(segs) == 0 {
+			return nil, 0, nil // no output yet
+		}
+		return data, next, err
+	}
+	if offset < segs[0].start {
+		marker := fmt.Sprintf("\n[daleq] %d bytes of output dropped here (log cap; max_log_mb)\n", segs[0].start-headSize)
+		return []byte(marker), segs[0].start, nil
+	}
+	for i := len(segs) - 1; i >= 0; i-- {
+		if offset >= segs[i].start {
+			data, next, err := readFileAt(segs[i].path, offset-segs[i].start, max)
+			return data, segs[i].start + next, err
+		}
+	}
+	return nil, offset, nil // unreachable
+}
+
+// readFileAt reads up to max bytes (0 = all) of path from offset, clamped to the file's size.
+func readFileAt(path string, offset, max int64) ([]byte, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, offset, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, offset, err
+	}
+	if offset > fi.Size() {
+		offset = fi.Size()
+	}
+	n := fi.Size() - offset
+	if max > 0 && n > max {
+		n = max
+	}
+	buf := make([]byte, n)
+	read, err := f.ReadAt(buf, offset)
+	if err != nil && read < int(n) && !errors.Is(err, io.EOF) {
+		return nil, offset, err
+	}
+	return buf[:read], offset + int64(read), nil
+}
+
+// readRange reads the logical range [from, to), crossing files as needed.
+func (p Paths) readRange(id string, from, to int64) []byte {
+	var out []byte
+	for from < to {
+		data, next, err := p.ReadLog(id, from, to-from)
+		if err != nil || next <= from {
+			break
+		}
+		out = append(out, data...)
+		from = next
+	}
+	return out
+}
+
+// TailLines returns the last n lines of a job's output (reading at most the last 256 KiB).
+func (p Paths) TailLines(id string, n int) string {
+	size := p.LogSize(id)
+	start := max(size-256*1024, 0)
+	text := strings.TrimRight(string(p.readRange(id, start, size)), "\n")
+	if text == "" {
+		return ""
+	}
+	lines := strings.Split(text, "\n")
+	if start > 0 && len(lines) > 1 {
+		lines = lines[1:] // the first one is probably cut
+	}
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
+}

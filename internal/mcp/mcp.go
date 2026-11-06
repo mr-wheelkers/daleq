@@ -154,6 +154,8 @@ func tools() []any {
 				"locks": map[string]any{"type": "array", "description": "Named locks held while running",
 					"items": obj(map[string]any{"name": str("Lock name, e.g. repo/node_modules"),
 						"mode": map[string]any{"type": "string", "enum": []string{"exclusive", "shared"}}}, "name")},
+				"resources": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "integer", "minimum": 1},
+					"description": "Slots of plugin resource pools to lease while running, e.g. {\"sim\": 1} (daleq pools lists them); plugin jobs usually fill this in themselves"},
 				"env":      map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Extra environment variables"},
 				"label":    str("Short label shown in listings"),
 				"wait_sec": num("Wait up to this long (max 120) for the job to finish before returning"),
@@ -209,6 +211,7 @@ type summary struct {
 	DurationSec  *float64        `json:"duration_sec,omitempty"`
 	LastOutputAt *time.Time      `json:"last_output_at,omitempty"`
 	LogSize      int64           `json:"log_bytes"`
+	LogDropped   int64           `json:"log_dropped_bytes,omitempty"`
 	Cmd          string          `json:"cmd"`
 	Tail         string          `json:"tail,omitempty"`
 	Phase        string          `json:"phase,omitempty"`
@@ -220,7 +223,7 @@ type summary struct {
 func summarize(v model.View) summary {
 	s := summary{ID: v.ID, Key: v.Key, State: v.State, Attached: v.Attached, Position: v.Position, ExitCode: v.ExitCode,
 		KillReason: v.KillReason, SubmittedAt: v.SubmittedAt, StartedAt: v.StartedAt, ReadyAt: v.ReadyAt,
-		FinishedAt: v.FinishedAt, LastOutputAt: v.LastOutputAt, LogSize: v.LogSize, Cmd: v.Request.Cmd, Tail: v.Tail,
+		FinishedAt: v.FinishedAt, LastOutputAt: v.LastOutputAt, LogSize: v.LogSize, LogDropped: v.LogDropped, Cmd: v.Request.Cmd, Tail: v.Tail,
 		Phase: v.Phase, Slots: v.Slots, Result: v.Result}
 	if v.DurationSec != nil {
 		d := float64(int(*v.DurationSec*10)) / 10

@@ -12,7 +12,10 @@ import (
 
 	"github.com/mr-wheelkers/daleq/internal/client"
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/plugin"
 	"github.com/mr-wheelkers/daleq/internal/server"
+	"github.com/mr-wheelkers/daleq/internal/service"
+	"github.com/mr-wheelkers/daleq/internal/store"
 )
 
 // doctor checks the installation and the daemon, printing one line per check. Exit 0 when nothing failed.
@@ -34,8 +37,10 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 		return 1, nil
 	}
 	ok("home %s", root)
-	if sock := cl.Paths.Socket(); len(sock) > 100 {
-		bad("socket path is %d bytes, over the ~104 unix limit: set DALEQ_SOCKET to a shorter path (%s)", len(sock), sock)
+	if sock := cl.Paths.Socket(); len(sock) > store.MaxSocketPath {
+		bad("DALEQ_SOCKET is %d bytes, over the ~104 unix limit: set a shorter path (%s)", len(sock), sock)
+	} else if cl.Paths.SocketIsFallback() {
+		ok("socket %s (the home path is too long for one)", sock)
 	}
 	var size int64
 	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
@@ -61,6 +66,18 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 		warn("daemon runs %s, this binary is %s: stop it (kill $(cat %q)) to restart on the new one", res.Version, server.Version, cl.Paths.PIDFile())
 	} else {
 		ok("daemon %s on %s", res.Version, cl.Paths.Socket())
+	}
+	if pr, err := cl.Call(server.Request{Op: server.OpPools}); err == nil {
+		for name, p := range pr.Pools {
+			for i, sl := range p.Slots {
+				if sl.State == plugin.SlotBroken {
+					bad("pool slot %s/%d is broken after %d failed heals: %s", name, i+1, sl.Failures, sl.Note)
+				}
+			}
+		}
+	}
+	if installed, line, err := service.Default().Status(); err == nil && installed {
+		ok("service: %s", line)
 	}
 	list, err := cl.Call(server.Request{Op: server.OpList, All: true})
 	if err == nil {

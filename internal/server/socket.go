@@ -122,6 +122,10 @@ func (d *Daemon) Handle(req Request) Response {
 	return fail(fmt.Errorf("%w: unknown op %q", ErrBadRequest, req.Op))
 }
 
+// AdoptLock hands the daemon the daemon lock its caller already holds (taken before New, so that a standby
+// instance loads the jobs only once it is the daemon).
+func (d *Daemon) AdoptLock(release func()) { d.releaseLock = release }
+
 // Serve listens on the unix socket at path until the listener fails. The daemon lock in daleq's home makes it
 // the only daemon there for as long as it lives (several agents may start one at the same moment); a stale
 // socket file is then safe to replace.

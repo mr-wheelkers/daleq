@@ -38,6 +38,7 @@ const usage = `daleq — run long commands for agents without blocking them
       --fail-on RE        output regex that ends the job as failed
       --ready-on RE       output regex that marks the job ready (keeps running)
       --lock NAME[:shared]  named lock, repeatable               --env K=V   repeatable
+      --resource POOL[:N] lease N slots of a plugin's pool (daleq pools lists them)
       --notify CMD        run when the job ends (env DALEQ_ID, DALEQ_STATE, DALEQ_EXIT, …), retried with backoff;
                           "claude" = resume --session headlessly with a one-line report
       --plugin NAME --args JSON   run a plugin's job type instead of CMD (e.g. --plugin ios --args '{"kind":"unit"}')
@@ -52,7 +53,11 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq doctor                       check the install, the daemon and the Claude Code hook
   daleq mcp                          MCP server on stdio (for Claude Code); starts the daemon when needed
   daleq hook pretooluse              Claude Code PreToolUse hook: send long/waiting Bash commands to daleq
-  daleq serve                        run the daemon in the foreground (normally started on demand)
+  daleq serve [--standby]            run the daemon in the foreground (normally started on demand); --standby
+                                     waits for a running daemon to exit instead of failing
+  daleq service install|uninstall|status
+                                     keep the daemon always on as a launchd agent (macOS) or systemd user unit
+                                     (Linux); optional, since any call starts the daemon anyway
   daleq version
 
 Exit codes of submit --wait / wait: 0 succeeded, 1 failed, 3 timed out or idle-killed, 4 orphaned / daemon
@@ -82,7 +87,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	var err error
 	switch args[0] {
 	case "serve":
-		code, err = serve(paths, stderr)
+		code, err = serve(paths, args[1:], stderr)
+	case "service":
+		code, err = serviceCmd(paths, args[1:], stdout)
 	case "supervise":
 		if len(args) != 2 {
 			return 64
@@ -175,7 +182,32 @@ func launchSupervisor(paths store.Paths, id string) (int, error) {
 	return cmd.Process.Pid, nil
 }
 
-func serve(paths store.Paths, stderr io.Writer) (int, error) {
+func serve(paths store.Paths, args []string, stderr io.Writer) (int, error) {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	standby := fs.Bool("standby", false, "if another daemon runs for this home, wait and take over when it exits")
+	if _, err := parse(fs, args); err != nil {
+		return 64, err
+	}
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGTERM, os.Interrupt)
+	if err := paths.Ensure(); err != nil {
+		return 4, err
+	}
+	release, err := proc.HoldLock(paths.DaemonLock())
+	for *standby && errors.Is(err, proc.ErrLocked) {
+		select {
+		case <-sigs:
+			return 0, nil
+		case <-time.After(time.Second):
+		}
+		release, err = proc.HoldLock(paths.DaemonLock())
+	}
+	if errors.Is(err, proc.ErrLocked) {
+		return 4, fmt.Errorf("another daleq daemon is running for %s", paths.Root)
+	}
+	if err != nil {
+		return 4, fmt.Errorf("daemon lock: %w", err)
+	}
 	var cfg server.Config
 	if err := store.ReadJSON(paths.Config(), &cfg); err != nil && !errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintf(stderr, "daleq: %s: %v (using defaults)\n", paths.Config(), err)
@@ -187,6 +219,10 @@ func serve(paths store.Paths, stderr io.Writer) (int, error) {
 	d.Logf = func(format string, args ...any) {
 		fmt.Fprintf(stderr, "%s %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
 	}
+	d.AdoptLock(release)
+	if err := paths.PrepareSocket(); err != nil {
+		return 4, err
+	}
 	l, err := d.Serve(paths.Socket())
 	if err != nil {
 		return 4, err
@@ -194,8 +230,6 @@ func serve(paths store.Paths, stderr io.Writer) (int, error) {
 	_ = store.WriteFileAtomic(paths.PIDFile(), []byte(strconv.Itoa(os.Getpid())+"\n"))
 	d.Start()
 	d.Logf("daleq %s serving on %s (cpu budget %d, io slots %d)", server.Version, paths.Socket(), d.Config.CPUBudget, d.Config.IOSlots)
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGTERM, os.Interrupt)
 	<-sigs
 	d.Logf("stopping (running jobs keep going under their supervisors)")
 	l.Close()
@@ -242,7 +276,7 @@ func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, error) {
 	fs := flag.NewFlagSet("submit", flag.ContinueOnError)
 	var r model.Request
-	var envs, locks multi
+	var envs, locks, resources multi
 	kind := fs.String("kind", "cpu", "")
 	fs.IntVar(&r.Weight, "weight", 1, "")
 	fs.IntVar(&r.Priority, "priority", 0, "")
@@ -260,6 +294,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	fs.StringVar(&r.Session, "session", "", "")
 	fs.Var(&envs, "env", "")
 	fs.Var(&locks, "lock", "")
+	fs.Var(&resources, "resource", "")
 	wait := fs.Bool("wait", false, "")
 	untilReady := fs.Bool("until-ready", false, "")
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
@@ -301,6 +336,19 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	for _, l := range locks {
 		name, mode, _ := strings.Cut(l, ":")
 		r.Locks = append(r.Locks, model.Lock{Name: name, Mode: model.LockMode(mode)})
+	}
+	for _, rs := range resources {
+		name, count, _ := strings.Cut(rs, ":")
+		n := 1
+		if count != "" {
+			if n, err = strconv.Atoi(count); err != nil || n < 1 {
+				return 64, usageError{"--resource wants POOL or POOL:N, got " + rs}
+			}
+		}
+		if r.Resources == nil {
+			r.Resources = map[string]int{}
+		}
+		r.Resources[name] += n
 	}
 	if r.Session == "" {
 		r.Session = os.Getenv("CLAUDE_SESSION_ID")
@@ -580,7 +628,11 @@ func printView(w io.Writer, v model.View, withTail bool) {
 			}
 		}
 	}
-	fmt.Fprintf(w, "  output: %d bytes (daleq logs %s)\n", v.LogSize, v.ID)
+	if v.LogDropped > 0 {
+		fmt.Fprintf(w, "  output: %d bytes, %d dropped from the middle by the log cap (daleq logs %s)\n", v.LogSize, v.LogDropped, v.ID)
+	} else {
+		fmt.Fprintf(w, "  output: %d bytes (daleq logs %s)\n", v.LogSize, v.ID)
+	}
 	if withTail && v.Tail != "" {
 		fmt.Fprintln(w, "  --- last lines ---")
 		for _, l := range strings.Split(v.Tail, "\n") {

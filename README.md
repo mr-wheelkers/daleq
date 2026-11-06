@@ -30,6 +30,11 @@ agent to daleq.
   job. Everything about the job lives in `jobs/<id>/`: `job.json` (the daemon's record and event history),
   `status.json` (the supervisor's), `output.log`. A restarted daemon reads them and carries on. A job whose
   supervisor vanished without an outcome becomes `orphaned`, and its leftover processes are killed.
+- **Output cap.** A job's output is capped at `max_log_mb` (default 200). `output.log` keeps the first half and
+  then stops growing; the rest goes to rolling `output.<offset>.seg` files, of which the newest quarter to half of
+  the cap is kept. The middle is dropped. Log offsets always count the full output, so `daleq logs --offset` and
+  `--follow` keep working, and they print a `[daleq] N bytes of output dropped` line where the gap is. Status
+  shows the dropped byte count.
 - **Scheduling.** There are two pools, as in .NET's CPU-bound vs. async-I/O split:
   - `cpu` jobs share a weight budget (default: core count). A full build might be `weight 4`, lint `1`.
   - `io` jobs (downloads, servers, polling) take one of 32 slots.
@@ -85,21 +90,30 @@ Without the plugin: `claude mcp add daleq -- daleq mcp`.
 daleq submit [flags] -- CMD...      # prints the id; --wait / --until-ready to block (bounded)
     --kind cpu|io  --weight N  --priority N  --key K  --force
     --timeout SEC  --idle-timeout SEC  --fail-on RE  --ready-on RE
-    --lock NAME[:shared]  --env K=V  --cwd DIR  --label TEXT  --max-wait SEC  --json
+    --lock NAME[:shared]  --resource POOL[:N]  --env K=V  --cwd DIR  --label TEXT  --max-wait SEC  --json
 daleq status [REF] [--json]          # REF = id, key, or a unique part of an id
 daleq list [--all] [--limit N]
 daleq wait REF [--max-wait SEC] [--until-ready]
 daleq logs REF [--tail N | --offset N] [--follow]
 daleq cancel REF
 daleq prune
+daleq service install|uninstall|status   # optional: keep the daemon always on (launchd agent / systemd user unit)
 ```
 
 Configuration lives in `config.json` in daleq's home. Every key is optional: `cpu_budget`, `io_slots`,
 `aging_minutes`, `starvation_minutes`, `max_timeout_sec`, `reuse_hours`, `retain_days` (7; finished jobs and their
-logs are pruned after this), `poll_millis`, `orphan_grace_sec`.
+logs are pruned after this), `poll_millis`, `orphan_grace_sec`, `max_log_mb` (200 per job, keeping head and tail; `-1` = no
+cap), `plugins` (per-plugin settings, below).
 
 Home is `$DALEQ_HOME`, else `~/Library/Application Support/daleq` (macOS), `$XDG_STATE_HOME/daleq` or
-`~/.local/state/daleq` (Linux), or `%LOCALAPPDATA%\daleq` (Windows).
+`~/.local/state/daleq` (Linux), or `%LOCALAPPDATA%\daleq` (Windows). The socket is `daleq.sock` there, or
+`$DALEQ_SOCKET`; when the home path is too long for a unix socket (~104 bytes), daleq uses
+`/tmp/daleq-<uid>/<hash>.sock` in a directory only you can open.
+
+**Always on (optional).** `daleq service install` registers the daemon as a launchd agent (macOS) or a systemd user
+unit (Linux) that runs `daleq serve --standby`: if a daemon started on demand is already running, the service waits
+and takes over when it exits. It keeps the `PATH` and `DALEQ_HOME` of the shell you install from, so re-run it after
+changing those. `daleq service uninstall` stops and removes it; running jobs are never affected.
 
 ## Develop
 

@@ -1,0 +1,281 @@
+// Package service installs daleq's daemon as a per-user service: a launchd agent on macOS, a systemd user unit on
+// Linux. It is optional: any daleq call starts the daemon on demand. The service runs `daleq serve --standby`, so
+// when a daemon started on demand already runs, the service waits and takes over once it exits instead of
+// failing in a restart loop. Stopping the service stops only the daemon; jobs keep running under their
+// supervisors, as with any daemon restart.
+package service
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+)
+
+// Label is the launchd label; Unit the systemd unit name.
+const (
+	Label = "io.github.mr-wheelkers.daleq"
+	Unit  = "daleq.service"
+)
+
+// Spec is what the service runs.
+type Spec struct {
+	Exe     string // absolute path of the daleq binary
+	Home    string // DALEQ_HOME, or "" for the default
+	Path    string // PATH for the daemon: notify commands (e.g. the "claude" preset) run with it
+	LogFile string // daemon.log
+}
+
+// Runner runs a command and returns its combined output; tests replace it.
+type Runner func(name string, args ...string) (string, error)
+
+func execRunner(name string, args ...string) (string, error) {
+	out, err := exec.Command(name, args...).CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+// Manager installs and inspects the service for one OS.
+type Manager struct {
+	GOOS    string
+	HomeDir string // the user's home directory
+	UID     int
+	Run     Runner
+}
+
+// Default is the manager for this machine.
+func Default() Manager {
+	home, _ := os.UserHomeDir()
+	return Manager{GOOS: runtime.GOOS, HomeDir: home, UID: os.Getuid(), Run: execRunner}
+}
+
+// ErrUnsupported is returned on systems without a supported service manager.
+var ErrUnsupported = errors.New("daleq service supports macOS (launchd) and Linux (systemd --user); elsewhere the daemon starts on demand")
+
+// File is where the service definition goes.
+func (m Manager) File() (string, error) {
+	switch m.GOOS {
+	case "darwin":
+		return filepath.Join(m.HomeDir, "Library", "LaunchAgents", Label+".plist"), nil
+	case "linux":
+		cfg := os.Getenv("XDG_CONFIG_HOME")
+		if cfg == "" {
+			cfg = filepath.Join(m.HomeDir, ".config")
+		}
+		return filepath.Join(cfg, "systemd", "user", Unit), nil
+	}
+	return "", ErrUnsupported
+}
+
+// Render returns the service definition.
+func (m Manager) Render(s Spec) (string, error) {
+	switch m.GOOS {
+	case "darwin":
+		return renderPlist(s), nil
+	case "linux":
+		return renderUnit(s), nil
+	}
+	return "", ErrUnsupported
+}
+
+// ResolveExe is the absolute, symlink-free path of the running binary; a `go run` binary is refused, since it
+// is deleted when go run exits.
+func ResolveExe() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if r, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = r
+	}
+	if strings.Contains(exe, string(filepath.Separator)+"go-build") {
+		return "", fmt.Errorf("%s is a temporary go run binary: install daleq first (scripts/install.sh)", exe)
+	}
+	return exe, nil
+}
+
+// Install writes the service definition and (re)starts the service.
+func (m Manager) Install(s Spec) (string, error) {
+	file, err := m.File()
+	if err != nil {
+		return "", err
+	}
+	text, err := m.Render(s)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
+		return "", err
+	}
+	switch m.GOOS {
+	case "darwin":
+		_, _ = m.Run("launchctl", "bootout", m.target()) // not loaded yet is fine
+		if out, err := m.Run("launchctl", "bootstrap", m.domain(), file); err != nil {
+			return file, fmt.Errorf("launchctl bootstrap: %v: %s", err, out)
+		}
+	case "linux":
+		for _, args := range [][]string{{"daemon-reload"}, {"enable", Unit}, {"restart", Unit}} {
+			if out, err := m.Run("systemctl", append([]string{"--user"}, args...)...); err != nil {
+				return file, fmt.Errorf("systemctl --user %s: %v: %s", strings.Join(args, " "), err, out)
+			}
+		}
+	}
+	return file, nil
+}
+
+// Uninstall stops the service and removes its definition. The daemon stops with it; jobs keep running, and the
+// next daleq call starts a daemon on demand again.
+func (m Manager) Uninstall() (string, error) {
+	file, err := m.File()
+	if err != nil {
+		return "", err
+	}
+	switch m.GOOS {
+	case "darwin":
+		_, _ = m.Run("launchctl", "bootout", m.target())
+	case "linux":
+		_, _ = m.Run("systemctl", "--user", "disable", "--now", Unit)
+	}
+	if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return file, err
+	}
+	if m.GOOS == "linux" {
+		_, _ = m.Run("systemctl", "--user", "daemon-reload")
+	}
+	return file, nil
+}
+
+// Status describes the service in one line; installed is false when there is no service definition.
+func (m Manager) Status() (installed bool, line string, err error) {
+	file, err := m.File()
+	if err != nil {
+		return false, "", err
+	}
+	if _, err := os.Stat(file); err != nil {
+		return false, "not installed (the daemon starts on demand)", nil
+	}
+	switch m.GOOS {
+	case "darwin":
+		out, err := m.Run("launchctl", "print", m.target())
+		if err != nil {
+			return true, "installed at " + file + " but not loaded (daleq service install loads it)", nil
+		}
+		state, pid := field(out, "state"), field(out, "pid")
+		line = "launchd agent " + Label + ": " + orDash(state)
+		if pid != "" {
+			line += ", pid " + pid
+		}
+		return true, line, nil
+	default:
+		out, _ := m.Run("systemctl", "--user", "is-active", Unit)
+		return true, "systemd user unit " + Unit + ": " + orDash(out), nil
+	}
+}
+
+func (m Manager) domain() string { return "gui/" + strconv.Itoa(m.UID) }
+func (m Manager) target() string { return m.domain() + "/" + Label }
+
+// field finds "key = value" in launchctl print output (top-level keys are indented by one tab).
+func field(out, key string) string {
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, "\t"+key+" = ") {
+			return strings.TrimSpace(strings.TrimPrefix(l, "\t"+key+" = "))
+		}
+	}
+	return ""
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	return s
+}
+
+func env(s Spec) [][2]string {
+	var e [][2]string
+	if s.Home != "" {
+		e = append(e, [2]string{"DALEQ_HOME", s.Home})
+	}
+	if s.Path != "" {
+		e = append(e, [2]string{"PATH", s.Path})
+	}
+	return e
+}
+
+func xmlEscape(s string) string {
+	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&apos;").Replace(s)
+}
+
+func renderPlist(s Spec) string {
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>` + Label + `</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>` + xmlEscape(s.Exe) + `</string>
+		<string>serve</string>
+		<string>--standby</string>
+	</array>
+	<key>RunAtLoad</key><true/>
+	<key>KeepAlive</key><true/>
+	<key>ThrottleInterval</key><integer>5</integer>
+	<!-- supervisors are detached, but never let launchd reap jobs when the daemon stops -->
+	<key>AbandonProcessGroup</key><true/>
+	<key>ProcessType</key><string>Background</string>
+`)
+	if e := env(s); len(e) > 0 {
+		b.WriteString("\t<key>EnvironmentVariables</key>\n\t<dict>\n")
+		for _, kv := range e {
+			b.WriteString("\t\t<key>" + kv[0] + "</key><string>" + xmlEscape(kv[1]) + "</string>\n")
+		}
+		b.WriteString("\t</dict>\n")
+	}
+	if s.LogFile != "" {
+		b.WriteString("\t<key>StandardOutPath</key><string>" + xmlEscape(s.LogFile) + "</string>\n")
+		b.WriteString("\t<key>StandardErrorPath</key><string>" + xmlEscape(s.LogFile) + "</string>\n")
+	}
+	b.WriteString("</dict>\n</plist>\n")
+	return b.String()
+}
+
+// systemdQuote quotes a value for ExecStart / Environment: double quotes, backslash escapes, and %% for %.
+func systemdQuote(s string) string {
+	s = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "%", "%%").Replace(s)
+	return `"` + s + `"`
+}
+
+func renderUnit(s Spec) string {
+	var b strings.Builder
+	b.WriteString(`[Unit]
+Description=daleq daemon (local task runner for coding agents)
+
+[Service]
+ExecStart=` + systemdQuote(s.Exe) + ` serve --standby
+Restart=always
+RestartSec=2
+# Stop only the daemon: the job supervisors it started live in this cgroup too and must keep running.
+KillMode=process
+`)
+	for _, kv := range env(s) {
+		b.WriteString("Environment=" + systemdQuote(kv[0]+"="+kv[1]) + "\n")
+	}
+	if s.LogFile != "" {
+		b.WriteString("StandardOutput=append:" + strings.ReplaceAll(s.LogFile, "%", "%%") + "\n")
+		b.WriteString("StandardError=append:" + strings.ReplaceAll(s.LogFile, "%", "%%") + "\n")
+	}
+	b.WriteString(`
+[Install]
+WantedBy=default.target
+`)
+	return b.String()
+}

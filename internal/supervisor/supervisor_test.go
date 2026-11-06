@@ -183,3 +183,32 @@ func TestOneSupervisorPerJob(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLogCapKeepsHeadAndTail(t *testing.T) {
+	p := store.Paths{Root: t.TempDir()}
+	if err := p.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	spec := Spec{Cmd: `i=0; while [ $i -lt 20000 ]; do echo "line $i"; i=$((i+1)); done; echo done-marker`,
+		Cwd: t.TempDir(), TimeoutSec: 30, LogCapBytes: 16 * 1024}
+	if err := store.WriteJSON(p.Spec("j"), spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(p, "j", fast()); err != nil {
+		t.Fatal(err)
+	}
+	st, _, _ := p.ReadStatus("j")
+	if st.State != model.Succeeded {
+		t.Fatalf("%+v", st)
+	}
+	head, _ := os.ReadFile(p.Log("j"))
+	if len(head) != 8*1024 || !strings.HasPrefix(string(head), "line 0\nline 1\n") {
+		t.Fatalf("head is %d bytes", len(head))
+	}
+	if p.LogDropped("j") <= 0 || p.LogSize("j") < 100*1024 {
+		t.Fatalf("dropped %d size %d", p.LogDropped("j"), p.LogSize("j"))
+	}
+	if tail := p.TailLines("j", 2); tail != "line 19999\ndone-marker" {
+		t.Fatalf("tail %q", tail)
+	}
+}
