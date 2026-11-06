@@ -294,7 +294,15 @@ daleq cluster move-coordinator <node>   # hand the coordinator role to another m
    processes: two Mac homes and the Linux node on the WSL box, the role moved while 25 s jobs ran on the old
    coordinator's node and on Linux (both finished under the new one); and the coordinator killed for good while a
    40 s Linux job ran, mac2 taking over with --force (the job finished under it).
-6. Windows node.
+6. ✅ Windows node (branch `phase4-step6`): process start times, Task Scheduler service, Kill fallback for
+   restarts, GUI-free detection (DirectX by DLL, Visual Studio via vswhere, Windows PowerShell), `--shell`, portable
+   test packages run on real Windows. Found and fixed with a three-OS cluster (Mac coordinator, WSL Linux node,
+   Windows node on the same box): interactive git credential prompts on nodes (now never; small repos carry their
+   history), a Windows-only unpack escape, placement missing from the idempotency key, Windows cwds refused by a
+   macOS coordinator, WSL and Windows taken for one machine.
+7. ✅ Access tracking: locally detected `ssh-key`, `gh-auth`, `codesign`, `ios-profiles` capabilities; per-remote git
+   access learned from checkouts steers big-repo snapshots; credentials stripped from remote URLs. Network probes
+   (cloud logins, deploy targets) are in IDEAS.md.
 
 Independent of the order above: agent-held pool leases, and progress counts in heartbeats (✅).
 

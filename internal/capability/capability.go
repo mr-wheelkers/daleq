@@ -10,8 +10,10 @@ package capability
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -58,6 +60,16 @@ var Catalog = []Entry{
 	{Name: "bash", Detect: []string{"bash", "--version"}, Version: `version (\d+(?:\.\d+)+)`},
 	{Name: "pwsh", Detect: []string{"pwsh", "-NoLogo", "-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"},
 		Version: `(\d+(?:\.\d+)+)`},
+	// Access: what this machine can reach or sign with. Only presence is detected, locally (no network), and no
+	// secret ever leaves the machine; jobs ask for them with --needs (e.g. a deploy step needs ssh-key).
+	{Name: "ssh-key", Files: []string{"~/.ssh/id_ed25519", "~/.ssh/id_ecdsa", "~/.ssh/id_rsa"}},
+	{Name: "gh-auth", Detect: []string{"gh", "auth", "token"}, Note: "GitHub CLI logged in (gh auth login)"},
+	{Name: "codesign", Detect: []string{"security", "find-identity", "-v", "-p", "codesigning"},
+		Version: `([1-9]\d*) valid identit`, NeedVersion: true, OS: []string{"darwin"},
+		Note: "macOS code-signing identities in the keychain (the version is how many)"},
+	{Name: "ios-profiles", OS: []string{"darwin"},
+		Files: []string{"~/Library/MobileDevice/Provisioning Profiles", "~/Library/Developer/Xcode/UserData/Provisioning Profiles"},
+		Note:  "iOS provisioning profiles installed"},
 	{Name: "visual-studio", Detect: []string{`%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe`, "-latest", "-property", "catalog_productDisplayVersion"},
 		Version: `(\d+(?:\.\d+)+)`, NeedVersion: true, OS: []string{"windows"}},
 }
@@ -152,9 +164,26 @@ func detect(e Entry) (string, bool) {
 
 var winVar = regexp.MustCompile(`%([A-Za-z0-9_()]+)%`)
 
-// expandWin expands %VAR% (Windows style) from the environment.
+// expandWin expands %VAR% (Windows style) from the environment, and a leading ~/ to the home directory.
 func expandWin(s string) string {
+	if strings.HasPrefix(s, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			s = filepath.Join(home, filepath.FromSlash(s[2:]))
+		}
+	}
 	return winVar.ReplaceAllStringFunc(s, func(m string) string { return os.Getenv(m[1 : len(m)-1]) })
+}
+
+// GitAccessKey names access to a git remote, without any credentials that may be in its URL.
+func GitAccessKey(remote string) string {
+	if u, err := url.Parse(remote); err == nil && u.Host != "" {
+		u.User = nil
+		return "git:" + u.Host + u.Path
+	}
+	if at := strings.LastIndex(remote, "@"); at >= 0 { // scp-like: git@github.com:owner/repo.git
+		remote = remote[at+1:]
+	}
+	return "git:" + remote
 }
 
 // Need is one parsed requirement, e.g. "go>=1.23".

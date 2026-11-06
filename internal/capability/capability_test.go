@@ -43,3 +43,16 @@ func TestCompare(t *testing.T) {
 		t.Fatal("numeric comparison")
 	}
 }
+
+func TestGitAccessKeyDropsCredentials(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://user:ghp_secret@github.com/o/r.git": "git:github.com/o/r.git",
+		"https://github.com/o/r.git":                 "git:github.com/o/r.git",
+		"git@github.com:o/r.git":                     "git:github.com:o/r.git",
+		"/srv/git/r.git":                             "git:/srv/git/r.git",
+	} {
+		if got := GitAccessKey(in); got != want {
+			t.Errorf("%s -> %s, want %s", in, got, want)
+		}
+	}
+}

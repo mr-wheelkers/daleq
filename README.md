@@ -282,6 +282,17 @@ daleq cluster backup-ca DIR                     # keep the CA key safe (needed t
   work from any machine. A node that goes quiet past `lease_sec` loses its running jobs (`orphaned`), exactly as
   on one machine.
 
+**Windows nodes.** A Windows machine joins like any other (`daleq.exe cluster join …`). Jobs run under `cmd.exe` by
+default; `--shell powershell|pwsh|bash|sh|cmd` picks another and sends the job to a node that has it. Each command
+tree is a Job Object, so a kill takes all of it. `daleq service install` registers a scheduled task at logon. Git
+never prompts on a node: snapshot checkouts run with Git Credential Manager set to never interactive.
+
+**Access.** Nodes also detect, locally and without reading any secret, what they can reach or sign with: `ssh-key`,
+`gh-auth` (GitHub CLI logged in), `codesign` (macOS signing identities) and `ios-profiles` (provisioning profiles).
+A deploy or signing step asks for them like any tool: `--needs ssh-key`, `--needs codesign`. Nodes also remember
+whether fetching a snapshot's remote worked, so a big repository's jobs (whose snapshot does not carry all of its
+history) avoid nodes without access to it. Remote URLs lose any credentials in them before they leave the machine.
+
 **Moving the coordinator.** `daleq cluster move-coordinator NODE` (on the coordinator) hands the role to another
 machine while jobs keep running: the new coordinator takes the whole state, every node follows it, and the old
 coordinator becomes one of its nodes. If the coordinator is gone for good, run `daleq cluster move-coordinator NODE

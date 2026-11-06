@@ -168,6 +168,11 @@ func (d *Daemon) staticFit(n *nodeLoad, r model.Request) (fitKind, string) {
 			return install, fmt.Sprintf("install %s on %s%s", nd, n.id, have)
 		}
 	}
+	if sn := r.Snapshot; sn != nil && !sn.Full && sn.Remote != "" && !r.Here && !sameMachine(info, r.OriginHost, r.OriginOS) {
+		if ok, known := info.Access[capability.GitAccessKey(sn.Remote)]; known && !ok {
+			return install, fmt.Sprintf("%s could not fetch %s last time (give it access to the remote)", n.id, sn.Remote)
+		}
+	}
 	for _, t := range r.Tags {
 		if !contains(info.Tags, t) {
 			return install, fmt.Sprintf("tag %s on %s (\"tags\" in its config.json)", t, n.id)

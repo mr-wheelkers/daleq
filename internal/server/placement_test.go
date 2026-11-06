@@ -250,3 +250,40 @@ func TestAutoKeyIncludesPlacementAndWindowsCwd(t *testing.T) {
 		}
 	}
 }
+
+// A snapshot that needs its remote avoids a node known to be unable to fetch it, and says why when only such
+// nodes are left.
+func TestGitAccessLearnedSteersSnapshots(t *testing.T) {
+	a, b := linuxNode("a", 4, nil), linuxNode("b", 4, nil)
+	a.Hostname, b.Hostname = "host-a", "host-b"
+	a.Access = map[string]bool{"git:github.com/o/r.git": false}
+	d, _, _ := twoNodes(t, a, b)
+	r := req(t, "true")
+	r.OriginHost, r.OriginOS = "elsewhere", "darwin"
+	r.Snapshot = &model.Snapshot{Remote: "https://github.com/o/r.git", Head: strings.Repeat("1", 40), Rel: "."}
+	d.mu.Lock()
+	var fits []string
+	for _, n := range d.nodesLocked() {
+		if k, _ := d.staticFit(n, r); k == fits_ {
+			fits = append(fits, n.id)
+		}
+	}
+	d.mu.Unlock()
+	if len(fits) != 1 || fits[0] != "b" {
+		t.Fatalf("fits on %v, want only b", fits)
+	}
+	r.Node = "a"
+	if _, err := d.Submit(r); err == nil || !strings.Contains(err.Error(), "could not fetch https://github.com/o/r.git last time") {
+		t.Fatalf("%v", err)
+	}
+	r.Snapshot.Full = true // with all of its history, no node needs the remote
+	r.Node = "a"
+	d.mu.Lock()
+	k, why := d.staticFit(d.nodesLocked()[0], r)
+	d.mu.Unlock()
+	if k != fits_ {
+		t.Fatalf("full snapshot on a: %v %s", k, why)
+	}
+}
+
+const fits_ = fits

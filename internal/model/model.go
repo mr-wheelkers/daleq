@@ -273,6 +273,7 @@ type Snapshot struct {
 	Patch  string `json:"patch,omitempty"`  // blob: binary diff of the work tree against Head
 	Rel    string `json:"rel"`              // the cwd relative to the repository's top, with forward slashes
 	Size   int64  `json:"size,omitempty"`   // bytes of bundle + patch
+	Full   bool   `json:"full,omitempty"`   // the bundle has all of the history: no node needs the remote
 }
 
 // Blobs lists the blobs a snapshot needs.

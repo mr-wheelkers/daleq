@@ -92,3 +92,14 @@ as it streams (it already sees every line for progress), store them in `status.j
 view, so every client (CLI, `daleq top`, notify) gets them at no cost and a 200 MB log is never rescanned.
 - *Revisit when:* the job view is settled after the Phase 4 scheduler rewrite, or rescans of big failed logs show
   up in the daemon's CPU time.
+
+## Access
+
+### Probing access that needs the network
+Today access capabilities are local and cheap (key files, `gh auth token`, keychain identities, provisioning
+profiles) plus git remotes learned from real fetches. Some access can only be known by asking a service:
+`aws sts get-caller-identity`, `gcloud auth list`, `kubectl auth can-i`, `docker login` state, `fastlane` or App
+Store Connect API keys, a deploy target's reachability. Probing those on every node every 30 minutes costs time and
+can rate-limit or alert; a better shape is user-declared access (`"access": ["deploy-prod"]` in a node's config) plus
+on-demand probes run only when a queued job asks for them, cached with a TTL.
+- *Revisit when:* jobs commonly fail on a node for lack of a login another node has.

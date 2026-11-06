@@ -20,7 +20,11 @@ func TestMoveCoordinatorKeepsRunningJobs(t *testing.T) {
 	far := ownHomeNode(t, d, "far")
 	far.Info.Hostname = "far-host"
 	done := map[string]model.View{}
-	onFar := func(cmd string) model.Request { r := req(t, cmd); r.OriginHost, r.OriginOS = "far-host", "test"; return r }
+	onFar := func(cmd string) model.Request {
+		r := req(t, cmd)
+		r.OriginHost, r.OriginOS = "far-host", "test"
+		return r
+	}
 	finished, err := d.Submit(onFar("echo finished-before"))
 	if err != nil {
 		t.Fatal(err)

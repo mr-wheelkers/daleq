@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -108,7 +109,7 @@ func Take(dir string, store blob.Store) (*model.Snapshot, error) {
 		snap.Rel = "."
 	}
 	if remote, err := git(ctx, root, env, "config", "--get", "remote.origin.url"); err == nil {
-		snap.Remote = strings.TrimSpace(string(remote))
+		snap.Remote = withoutCredentials(strings.TrimSpace(string(remote))) // nodes use their own
 	}
 
 	tmp, err := os.MkdirTemp("", "daleq-snap-")
@@ -130,6 +131,8 @@ func Take(dir string, store blob.Store) (*model.Snapshot, error) {
 		args := []string{"bundle", "create", "-q", bundle, "HEAD"}
 		if snap.Remote != "" && !small { // a big repository: only what the remote lacks
 			args = append(args, "--not", "--remotes")
+		} else {
+			snap.Full = true
 		}
 		if _, err := git(ctx, root, env, args...); err == nil {
 			sha, n, err := store.PutFile(bundle)
@@ -165,6 +168,15 @@ func Take(dir string, store blob.Store) (*model.Snapshot, error) {
 	return snap, nil
 }
 
+// withoutCredentials drops a user and password (a token) from a URL.
+func withoutCredentials(remote string) string {
+	if u, err := url.Parse(remote); err == nil && u.Host != "" && u.User != nil {
+		u.User = nil
+		return u.String()
+	}
+	return remote
+}
+
 // Fingerprint is a snapshot's source fingerprint: the commit plus the patch.
 func Fingerprint(s *model.Snapshot) string {
 	h := sha256.New()
@@ -177,7 +189,9 @@ type Fetch func(sha string) (io.ReadCloser, error)
 
 // Checkout materialises a snapshot for a job on this node and returns the job's working directory. home is the
 // node's daleq home; logf notes what it does in the job's output.
-func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store blob.Store, fetch Fetch, logf func(string, ...any)) (string, error) {
+// access, when set, is told whether this node could fetch the snapshot's remote, each time it tries.
+func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store blob.Store, fetch Fetch, logf func(string, ...any),
+	access func(remote string, ok bool)) (string, error) {
 	key := s.Remote
 	if key == "" {
 		key = "bundle:" + s.Head // no remote: a repository per root commit would be nicer; this is safe
@@ -204,7 +218,11 @@ func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store 
 		fctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 		defer cancel()
 		logf("fetching %s", s.Remote)
-		if _, err := git(fctx, repo, env, "fetch", "-q", s.Remote, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+		_, err := git(fctx, repo, env, "fetch", "-q", s.Remote, "+refs/heads/*:refs/remotes/origin/*")
+		if access != nil {
+			access(s.Remote, err == nil)
+		}
+		if err != nil {
 			return fmt.Errorf("could not fetch %s on this node (no access? give it credentials, or submit with --here): %w", s.Remote, err)
 		}
 		return nil

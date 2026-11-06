@@ -52,6 +52,8 @@ type NodeInfo struct {
 	MemoryMB  int               `json:"memory_mb,omitempty"`
 	Tags      []string          `json:"tags,omitempty"`
 	Pools     []NodePool        `json:"pools,omitempty"` // the node's plugin pools, with its own plugin config
+	// Access learned from real use: "git:host/path" → whether the last fetch from that remote worked here.
+	Access map[string]bool `json:"access,omitempty"`
 }
 
 // NodePool is a pool a node's plugins provide.
@@ -455,6 +457,7 @@ type NodeAgent struct {
 
 	detected   chan nodeCaps
 	lastDetect time.Time
+	learned    chan learned    // access found out by checkouts
 	packing    map[string]bool // packing declared outputs of a job that succeeded
 	packedCh   chan packDone
 	packed     map[string]packDone
@@ -513,6 +516,7 @@ func (a *NodeAgent) SyncOnce() bool {
 	a.refreshInfo()
 	a.collectPrepared()
 	a.collectPacked()
+	a.collectLearned()
 	reports := append(a.pending, a.observe()...)
 	a.pending = nil
 	req := SyncRequest{Node: a.Info, Reports: reports}
@@ -721,6 +725,9 @@ func (a *NodeAgent) prepareAsync(o StartOrder) {
 	if a.preparing == nil {
 		a.preparing, a.prepared, a.worktrees = map[string]bool{}, make(chan NodeReport, 64), map[string]*model.Snapshot{}
 	}
+	if a.learned == nil {
+		a.learned = make(chan learned, 64)
+	}
 	a.preparing[o.ID] = true
 	if a.needsCheckout(o) {
 		a.worktrees[o.ID] = o.Snapshot
@@ -731,7 +738,8 @@ func (a *NodeAgent) prepareAsync(o StartOrder) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
 		if a.needsCheckout(o) {
-			cwd, err := snapshot.Checkout(ctx, a.Paths.Root, o.ID, o.Snapshot, blob.In(a.Paths.Root), a.Coord.Blob, logf)
+			cwd, err := snapshot.Checkout(ctx, a.Paths.Root, o.ID, o.Snapshot, blob.In(a.Paths.Root), a.Coord.Blob, logf,
+				func(remote string, ok bool) { a.learned <- learned{capability.GitAccessKey(remote), ok} })
 			if err != nil {
 				logf("checkout failed: %v", err)
 				a.prepared <- NodeReport{ID: o.ID, Launch: &Launch{Err: "checkout: " + err.Error()}}
@@ -803,6 +811,26 @@ func (a *NodeAgent) noteJob(id, format string, args ...any) {
 	}
 	defer f.Close()
 	fmt.Fprintf(f, "[daleq %s] %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
+}
+
+type learned struct {
+	key string
+	ok  bool
+}
+
+// collectLearned folds what checkouts found out about access into the node's info.
+func (a *NodeAgent) collectLearned() {
+	for a.learned != nil {
+		select {
+		case l := <-a.learned:
+			if a.Info.Access == nil {
+				a.Info.Access = map[string]bool{}
+			}
+			a.Info.Access[l.key] = l.ok
+		default:
+			return
+		}
+	}
 }
 
 func keepIDs(held []Held) map[string]bool {
