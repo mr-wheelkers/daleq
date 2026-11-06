@@ -282,6 +282,13 @@ daleq cluster backup-ca DIR                     # keep the CA key safe (needed t
   work from any machine. A node that goes quiet past `lease_sec` loses its running jobs (`orphaned`), exactly as
   on one machine.
 
+**Moving the coordinator.** `daleq cluster move-coordinator NODE` (on the coordinator) hands the role to another
+machine while jobs keep running: the new coordinator takes the whole state, every node follows it, and the old
+coordinator becomes one of its nodes. If the coordinator is gone for good, run `daleq cluster move-coordinator NODE
+--force --ca-key FILE` on the node taking over: it rebuilds the state from the snapshot every node keeps (refreshed
+every `state_every_sec`, 300) and the CA key from `daleq cluster backup-ca`; the other nodes find it among their
+peers once their coordinator has been quiet for twice `lease_sec`, and the jobs they run are adopted.
+
 ## Roadmap
 
 daleq grows into a general runner with plugins (iOS simulators from

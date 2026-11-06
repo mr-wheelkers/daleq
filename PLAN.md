@@ -287,7 +287,13 @@ daleq cluster move-coordinator <node>   # hand the coordinator role to another m
    launch (`internal/pack`, escape-safe), `daleq fetch` / MCP `daleq_fetch`. Tested in process (a three-stage
    chain through an own-home node; failure and missing-output cancellation) and across machines (stage A on the
    Mac, stage B on the Linux node with A's output, B's output fetched back on the Mac).
-5. `move-coordinator`, then `--force` recovery.
+5. ✅ `move-coordinator`, then `--force` recovery (branch `phase4-step5`). Full state snapshot handed over in the
+   sync answer (Promote), redirects, the old coordinator becomes a node with a CA-signed certificate, `serve` as an
+   in-process role loop, node inventory and adoption, re-reported outcomes, rekeyed pools; periodic state snapshot
+   and peers on every node, `--force --ca-key`, failover search among peers. Tested in process and with real
+   processes: two Mac homes and the Linux node on the WSL box, the role moved while 25 s jobs ran on the old
+   coordinator's node and on Linux (both finished under the new one); and the coordinator killed for good while a
+   40 s Linux job ran, mac2 taking over with --force (the job finished under it).
 6. Windows node.
 
 Independent of the order above: agent-held pool leases, and progress counts in heartbeats (✅).
