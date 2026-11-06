@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -180,7 +182,10 @@ func tools() []any {
 				"(or after wait_sec, at most 120). Resubmitting the same command in the same unchanged tree attaches to the " +
 				"running or successfully finished job instead of rerunning it.",
 			"inputSchema": obj(map[string]any{
-				"cmd":              str("Shell command (sh -c; cmd /C on Windows). Runs with stdin closed and CI=true."),
+				"cmd": str("Shell command (sh -o pipefail -c; cmd /C on Windows). Runs with stdin closed and CI=true. " +
+					"A pipeline fails when any command in it fails, so `go test ./... 2>&1 | tail -30` reports go test's failure. " +
+					"No need to pipe through tail/head: the result has the last lines and daleq_logs reads the rest."),
+				"pipefail":         boolean("Default true. false: a pipeline's status is its last command's (plain sh)"),
 				"cwd":              str("Absolute working directory; default: the project directory"),
 				"kind":             map[string]any{"type": "string", "enum": []string{"cpu", "io"}, "description": "cpu: builds/tests (weighted pool); io: downloads, servers, polling"},
 				"weight":           num("CPU budget units, e.g. 4 for a full build, 1 for lint (default 1)"),
@@ -224,10 +229,12 @@ func tools() []any {
 			"inputSchema": obj(map[string]any{"ref": refProp}, "ref"),
 		},
 		map[string]any{
-			"name":        "daleq_logs",
-			"description": "Read a job's output: tail_lines for the end, or offset (+max_bytes) to read incrementally; pass next_offset back to continue.",
-			"inputSchema": obj(map[string]any{"ref": refProp, "offset": num("Byte offset to read from"),
-				"max_bytes": num("Default 16384, max 1048576"), "tail_lines": num("Return only the last N lines")}, "ref"),
+			"name": "daleq_logs",
+			"description": "Read a job's output: tail_lines for the end, offset (+max_bytes) to read incrementally (pass next_offset back to continue), " +
+				"or grep to get only the matching lines, each prefixed with its byte offset (read around one with offset).",
+			"inputSchema": obj(map[string]any{"ref": refProp, "offset": num("Byte offset to read (or grep) from"),
+				"max_bytes": num("Default 16384, max 1048576"), "tail_lines": num("Return only the last N lines"),
+				"grep": str("Regexp (RE2; (?i) for any case), e.g. \"FAIL|panic|error:\": return only matching lines")}, "ref"),
 		},
 		map[string]any{
 			"name":        "daleq_cancel",
@@ -274,7 +281,7 @@ type summary struct {
 	Node         string          `json:"node,omitempty"`
 	ExitCode     *int            `json:"exit_code,omitempty"`
 	KillReason   string          `json:"kill_reason,omitempty"`
-	SubmittedAt  time.Time       `json:"submitted_at"`
+	SubmittedAt  *time.Time      `json:"submitted_at,omitempty"` // only until it starts
 	StartedAt    *time.Time      `json:"started_at,omitempty"`
 	ReadyAt      *time.Time      `json:"ready_at,omitempty"`
 	FinishedAt   *time.Time      `json:"finished_at,omitempty"`
@@ -288,14 +295,32 @@ type summary struct {
 	Progress     *model.Progress `json:"progress,omitempty"` // real counts (tests done/total); total 0 = unknown
 	Slots        []model.SlotRef `json:"slots,omitempty"`
 	Result       json.RawMessage `json:"result,omitempty"`
+	Highlights   []string        `json:"highlights,omitempty"` // failed: the first failure lines above the tail, "OFFSET: line"
+	Warning      string          `json:"warning,omitempty"`    // succeeded, yet the tail reads like a failure
 	Next         string          `json:"next,omitempty"`
+}
+
+// failureLine matches the lines test runners and compilers print when something failed. A succeeded job whose tail
+// has one probably hid a failure (`cmd; echo done`, `|| true`, a pipe with pipefail off).
+var failureLine = regexp.MustCompile(`(?m)^(FAIL\b|--- FAIL|panic: |npm ERR!|error(\[E\d+\])?: |fatal: |Traceback \(most recent call last\))`)
+
+// sec rounds a time to whole seconds: agents don't need the microseconds, and they cost tokens.
+func sec(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	r := t.UTC().Round(time.Second)
+	return &r
 }
 
 func summarize(v model.View) summary {
 	s := summary{ID: v.ID, Key: v.Key, State: v.State, Attached: v.Attached, Position: v.Position, ExitCode: v.ExitCode,
-		KillReason: v.KillReason, SubmittedAt: v.SubmittedAt, StartedAt: v.StartedAt, ReadyAt: v.ReadyAt,
-		FinishedAt: v.FinishedAt, LastOutputAt: v.LastOutputAt, LogSize: v.LogSize, LogDropped: v.LogDropped, Cmd: v.Request.Cmd, Tail: v.Tail,
+		KillReason: v.KillReason, StartedAt: sec(v.StartedAt), ReadyAt: sec(v.ReadyAt),
+		FinishedAt: sec(v.FinishedAt), LastOutputAt: sec(v.LastOutputAt), LogSize: v.LogSize, LogDropped: v.LogDropped, Cmd: v.Request.Cmd, Tail: v.Tail,
 		Phase: v.Phase, Progress: v.Progress, Slots: v.Slots, Result: v.Result, Waiting: v.Waiting, Node: v.Node}
+	if v.StartedAt == nil {
+		s.SubmittedAt = sec(&v.SubmittedAt)
+	}
 	if v.DurationSec != nil {
 		d := float64(int(*v.DurationSec*10)) / 10
 		s.DurationSec = &d
@@ -306,15 +331,92 @@ func summarize(v model.View) summary {
 	case model.Ready:
 		s.Next = "ready and still running; daleq_cancel when done with it"
 	case model.Succeeded:
+		if l := failureLine.FindString(v.Tail); l != "" {
+			s.Warning = fmt.Sprintf("exit 0, but the output has a %q line: a failure may be hidden (cmd; other, || true, or pipefail off)", strings.TrimSpace(l))
+		}
+	case model.Failed:
+		s.Next = "see highlights (first failure lines, \"OFFSET: line\") and tail; daleq_logs {\"offset\": OFFSET} reads around one, grep finds more"
+		if v.LogSize == 0 {
+			s.Next = "failed with no output at all: check that the command exists and cwd is right"
+		}
+		if v.ExitCode != nil && *v.ExitCode == 141 && strings.Contains(v.Request.Cmd, "|") {
+			s.Next = "exit 141 is SIGPIPE: a command in the pipeline was cut off by a reader that quit early (| head, | grep -q), " +
+				"which fails the job under pipefail. Drop the pipe (the result has the tail), or pipefail=false"
+		}
 	default:
-		s.Next = "see tail / kill_reason; daleq_logs for the full output"
+		s.Next = "see tail / kill_reason; daleq_logs with grep (e.g. \"FAIL|panic|error\") finds errors further up"
+	}
+	if v.Attached {
+		// The command did not run now: say so, so a stale result is never mistaken for a fresh one.
+		if v.FinishedAt != nil {
+			s.Next = strings.TrimPrefix(s.Next+"; ", "; ") + fmt.Sprintf("this is an earlier run of the same command in the same tree, finished %s ago; force=true runs it again",
+				time.Since(*v.FinishedAt).Round(time.Second))
+		} else {
+			s.Next = "the same command was already " + string(v.State) + "; attached to it. " + s.Next
+		}
 	}
 	return s
 }
 
+// asText renders a tool result. No HTML escaping: commands and output are full of &&, <, > and ->, which
+// would otherwise reach the agent as \u0026\u0026 and \u003c.
 func asText(v any) (string, error) {
-	data, err := json.MarshalIndent(v, "", " ")
-	return string(data), err
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", " ")
+	err := enc.Encode(v)
+	return strings.TrimSuffix(b.String(), "\n"), err
+}
+
+// runningTail is how many output lines wait and status show for a job that is still running.
+const runningTail = 5
+
+// jobText renders one job for wait/status/submit/cancel. A running job gets its last few output lines as tail,
+// so an agent can see how far it got without a daleq_logs call.
+func jobText(cl client.Client, v model.View) (string, error) {
+	s := summarize(v)
+	if v.State.Active() && v.State != model.Queued && s.Tail == "" && v.LogSize > 0 {
+		if res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: v.ID, TailLines: runningTail}); err == nil && res.Logs != nil {
+			s.Tail = strings.TrimRight(res.Logs.Text, "\n")
+		}
+	}
+	if v.State.Terminal() && v.State != model.Succeeded && v.State != model.Cancelled {
+		s.Highlights = highlights(cl, v)
+	}
+	return asText(s)
+}
+
+// highlightLines are the lines test runners, compilers and package managers print where something went wrong.
+const highlightLines = `--- FAIL|^FAIL\b|panic: |fatal error: |WARNING: DATA RACE|^\s*(error|Error|ERROR)(\[\w+\])?: |npm ERR!|` +
+	`_test\.go:\d+: |^\S+\.\w+:\d+:\d+: |^Traceback \(most recent call last\)|^\s*\w*(Error|Exception): |\): error TS\d+: `
+
+// maxHighlights caps the failure lines a failed job's result shows.
+const maxHighlights = 10
+
+// highlights finds the first failure lines of a finished job that lie above its tail, so an agent sees the first
+// error (a --- FAIL or DATA RACE far above the end of a stack trace) without paging through daleq_logs. The daemon
+// scans the whole output, the kept head and tail of a capped log included.
+func highlights(cl client.Client, v model.View) []string {
+	tailStart := v.LogSize - int64(len(v.Tail)) - 1 // lines from here on are in the tail already
+	if v.LogSize == 0 || tailStart <= 0 {
+		return nil
+	}
+	res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: v.ID, Grep: highlightLines, MaxBytes: 4096})
+	if err != nil || res.Grep == nil {
+		return nil // an older daemon has no grep: the tail still says what it can
+	}
+	var out []string
+	for _, l := range strings.Split(strings.TrimSuffix(res.Grep.Text, "\n"), "\n") {
+		off, _, ok := strings.Cut(l, ": ")
+		if n, err := strconv.ParseInt(off, 10, 64); !ok || err != nil || n >= tailStart {
+			continue
+		}
+		if out = append(out, l); len(out) == maxHighlights {
+			break
+		}
+	}
+	return out
 }
 
 func call(cl client.Client, leases *held, name string, raw json.RawMessage) (string, error) {
@@ -327,6 +429,8 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		Offset     int64  `json:"offset"`
 		MaxBytes   int64  `json:"max_bytes"`
 		TailLines  int    `json:"tail_lines"`
+		Grep       string `json:"grep"`
+		Pipefail   *bool  `json:"pipefail"`
 		All        bool   `json:"all"`
 		Limit      int    `json:"limit"`
 		server.LeaseRequest
@@ -353,6 +457,13 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		if r.Cwd == "" {
 			r.Cwd, _ = os.Getwd()
 		}
+		if a.Pipefail != nil && !*a.Pipefail {
+			env := map[string]string{"DALEQ_PIPEFAIL": "0"}
+			for k, v := range r.Env {
+				env[k] = v
+			}
+			r.Env = env
+		}
 		if r.Session == "" {
 			r.Session = os.Getenv("CLAUDE_SESSION_ID")
 		}
@@ -370,32 +481,38 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 			v = *w.Job
 			v.Attached = attached
 		}
-		return asText(summarize(v))
+		return jobText(cl, v)
 	case "daleq_wait":
 		res, err := cl.Call(server.Request{Op: server.OpWait, Ref: a.Ref, MaxWaitSec: bounded(a.MaxSeconds, 60), UntilReady: a.UntilReady})
 		if err != nil {
 			return "", err
 		}
-		return asText(summarize(*res.Job))
+		return jobText(cl, *res.Job)
 	case "daleq_status":
 		res, err := cl.Call(server.Request{Op: server.OpStatus, Ref: a.Ref})
 		if err != nil {
 			return "", err
 		}
-		return asText(summarize(*res.Job))
+		return jobText(cl, *res.Job)
 	case "daleq_cancel":
 		res, err := cl.Call(server.Request{Op: server.OpCancel, Ref: a.Ref})
 		if err != nil {
 			return "", err
 		}
-		return asText(summarize(*res.Job))
+		return jobText(cl, *res.Job)
 	case "daleq_logs":
 		if a.MaxBytes <= 0 {
 			a.MaxBytes = 16 * 1024
 		}
-		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: a.Ref, Offset: a.Offset, MaxBytes: a.MaxBytes, TailLines: a.TailLines})
+		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: a.Ref, Offset: a.Offset, MaxBytes: a.MaxBytes, TailLines: a.TailLines, Grep: a.Grep})
 		if err != nil {
 			return "", err
+		}
+		if a.Grep != "" {
+			if res.Grep == nil {
+				return "", fmt.Errorf("the daemon is older than grep: restart it (daleq doctor says how)")
+			}
+			return asText(res.Grep)
 		}
 		return asText(res.Logs)
 	case "daleq_lease":

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -154,5 +155,50 @@ func TestReadLogBeforeAnyOutput(t *testing.T) {
 	}
 	if p.LogSize("j") != 0 || p.TailLines("j", 5) != "" {
 		t.Fatal("empty job reports output")
+	}
+}
+
+func TestGrepLog(t *testing.T) {
+	p := newJob(t)
+	w, err := OpenLog(p, "j", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := stream(5000)
+	writeChunks(t, w, data)
+	w.Close()
+	re := regexp.MustCompile(`line 0(0007|1234|4999)$`)
+	r := p.GrepLog("j", re, 0, 1<<20)
+	if r.Matches != 3 || r.More || r.Next != int64(len(data)) ||
+		r.Text != "77: line 00007\n13574: line 01234\n54989: line 04999\n" {
+		t.Fatalf("%+v", r)
+	}
+	// A small max_bytes stops after the first match; next_offset resumes at the next one.
+	r = p.GrepLog("j", re, 0, 10)
+	if r.Matches != 1 || !r.More || r.Next != 13574 {
+		t.Fatalf("%+v", r)
+	}
+	if r = p.GrepLog("j", re, r.Next, 1<<20); r.Matches != 2 || r.More {
+		t.Fatalf("%+v", r)
+	}
+	if r = p.GrepLog("j", regexp.MustCompile("nope"), 0, 1<<20); r.Matches != 0 || r.Text != "" {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestGrepLogAcrossTheDroppedMiddle(t *testing.T) {
+	p := newJob(t)
+	w, err := OpenLog(p, "j", 4000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := stream(2000)
+	writeChunks(t, w, data)
+	w.Close()
+	r := p.GrepLog("j", regexp.MustCompile(`^line 00000$|dropped|line 01999`), 0, 1<<20)
+	lines := strings.Split(strings.TrimSuffix(r.Text, "\n"), "\n")
+	if r.Matches != 3 || len(lines) != 3 || lines[0] != "0: line 00000" || !strings.Contains(lines[1], "bytes of output dropped") ||
+		lines[2] != fmt.Sprintf("%d: line 01999", len(data)-11) {
+		t.Fatalf("%+v", r)
 	}
 }

@@ -40,6 +40,7 @@ const usage = `daleq — run long commands for agents without blocking them
       --force             rerun even if the key matches a finished success
       --timeout SEC       wall clock (default 1800)             --idle-timeout SEC  no output → killed (default 600, 0 = off)
       --fail-on RE        output regex that ends the job as failed
+      --no-pipefail       a pipeline's status is its last command's (default: any failing command fails it)
       --ready-on RE       output regex that marks the job ready (keeps running)
       --lock NAME[:shared][:cluster]  named lock, repeatable (cluster: one holder across all machines)
       --env K=V           repeatable
@@ -167,10 +168,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "ping":
 		var res server.Response
 		if res, err = cl.Call(server.Request{Op: server.OpPing}); err == nil {
-			fmt.Fprintf(stdout, voice.Say("daleq daemon %s at %s\n", "DAEMON %s IS ACTIVE AT %s.\n"), res.Version, paths.Socket())
+			fmt.Fprintf(stdout, voice.Say("daleq daemon %s at %s\n", "DAEMON %s IS ACTIVE AT %s.\n"),
+				server.VersionLine(res.Version, res.Schema, res.Build), paths.Socket())
 		}
 	case "version", "--version":
-		fmt.Fprintf(stdout, "daleq %s (schema %d)\n", server.Version, model.SchemaVersion)
+		fmt.Fprintf(stdout, "daleq %s\n", server.VersionLine(server.Version, model.SchemaVersion, server.Build()))
 	default:
 		err = usageError{fmt.Sprintf(voice.Say("unknown command %s", "COMMAND %s IS UNKNOWN."), args[0])}
 	}
@@ -283,7 +285,8 @@ func serve(paths store.Paths, args []string, stderr io.Writer) (int, error) {
 	}
 	_ = store.WriteFileAtomic(paths.PIDFile(), []byte(strconv.Itoa(os.Getpid())+"\n"))
 	d.Start()
-	d.Logf("daleq %s serving on %s (cpu budget %d, io slots %d)", server.Version, paths.Socket(), d.Config.CPUBudget, d.Config.IOSlots)
+	d.Logf("daleq %s serving on %s (cpu budget %d, io slots %d)", server.VersionLine(server.Version, model.SchemaVersion, server.Build()),
+		paths.Socket(), d.Config.CPUBudget, d.Config.IOSlots)
 	<-sigs
 	d.Logf("stopping (running jobs keep going under their supervisors)")
 	l.Close()
@@ -364,9 +367,13 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	untilReady := fs.Bool("until-ready", false, "")
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
 	asJSON := fs.Bool("json", false, "")
+	noPipefail := fs.Bool("no-pipefail", false, "")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return 64, err
+	}
+	if *noPipefail {
+		envs = append(envs, "DALEQ_PIPEFAIL=0")
 	}
 	if len(pos) == 0 && r.Plugin == "" {
 		return 64, usageError{"usage: daleq submit [flags] -- CMD...   (or --plugin NAME --args JSON)"}
@@ -547,11 +554,31 @@ func logs(cl client.Client, args []string, stdout, stderr io.Writer) (int, error
 	follow := fs.Bool("follow", false, "")
 	fs.BoolVar(follow, "f", false, "")
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
+	grep := fs.String("grep", "", "")
 	pos, err := parse(fs, args)
-	if err != nil || len(pos) != 1 {
-		return 64, usageError{"usage: daleq logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]"}
+	if err != nil || len(pos) != 1 || (*grep != "" && (*tail > 0 || *follow)) {
+		return 64, usageError{"usage: daleq logs REF [--tail N | --offset N | --grep RE [--offset N]] [--follow [--max-wait SEC]]"}
 	}
 	ref := pos[0]
+	if *grep != "" {
+		for {
+			res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, Offset: *offset, MaxBytes: 1 << 20, Grep: *grep})
+			if err != nil {
+				return 4, err
+			}
+			if res.Grep == nil {
+				return 4, fmt.Errorf("the daemon is older than --grep: restart it (daleq doctor says how)")
+			}
+			io.WriteString(stdout, res.Grep.Text)
+			if !res.Grep.More {
+				if res.Grep.Matches == 0 {
+					return 1, nil // like grep: nothing matched
+				}
+				return 0, nil
+			}
+			*offset = res.Grep.NextOffset
+		}
+	}
 	if *tail > 0 {
 		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, TailLines: *tail})
 		if err != nil {
@@ -606,6 +633,7 @@ func cancel(cl client.Client, args []string, stdout io.Writer) (int, error) {
 func printJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false) // commands and output are full of &&, < and >
 	return enc.Encode(v)
 }
 

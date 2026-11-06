@@ -82,3 +82,13 @@ constraints stay in the hand-written catalog.
 An agent on one machine leasing a simulator on another: daleq proxies simctl, screenshots and input to the
 node. A remote-device feature in its own right.
 - *Revisit when:* agents commonly run on machines without the devices they need.
+
+## Output
+
+### Failure highlights kept by the supervisor
+Failed jobs' MCP results show `highlights`, the first failure lines above the tail. Today the MCP server finds them
+with a daemon-side grep of the whole log, each time a failed job's result is shown. The supervisor could keep them
+as it streams (it already sees every line for progress), store them in `status.json` and serve them in the job
+view, so every client (CLI, `daleq top`, notify) gets them at no cost and a 200 MB log is never rescanned.
+- *Revisit when:* the job view is settled after the Phase 4 scheduler rewrite, or rescans of big failed logs show
+  up in the daemon's CPU time.
