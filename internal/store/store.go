@@ -50,7 +50,19 @@ func (p Paths) Log(id string) string     { return filepath.Join(p.JobDir(id), "o
 func (p Paths) Cancel(id string) string  { return filepath.Join(p.JobDir(id), "cancel") }
 func (p Paths) Spec(id string) string    { return filepath.Join(p.JobDir(id), "spec.json") }
 func (p Paths) DaemonLog() string        { return filepath.Join(p.Root, "daemon.log") }
-func (p Paths) DaemonLock() string       { return filepath.Join(p.Root, "daemon.lock") }
+func (p Paths) Pools() string            { return filepath.Join(p.Root, "pools.json") }
+
+// HealLog is where the last heal of a pool slot logged to.
+func (p Paths) HealLog(pool, slot string) string {
+	safe := strings.Map(func(r rune) rune {
+		if r == '/' || r == '\\' || r == ':' || r < ' ' {
+			return '_'
+		}
+		return r
+	}, slot)
+	return filepath.Join(p.Root, "pools", pool+"."+safe+".heal.log")
+}
+func (p Paths) DaemonLock() string { return filepath.Join(p.Root, "daemon.lock") }
 
 // SupervisorLock is held by a job's supervisor for as long as it lives.
 func (p Paths) SupervisorLock(id string) string {

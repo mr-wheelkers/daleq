@@ -12,6 +12,7 @@ import (
 
 	"github.com/mr-wheelkers/daleq/internal/client"
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/pool"
 	"github.com/mr-wheelkers/daleq/internal/server"
 	"github.com/mr-wheelkers/daleq/internal/service"
 	"github.com/mr-wheelkers/daleq/internal/store"
@@ -65,6 +66,13 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 		warn("daemon runs %s, this binary is %s: stop it (kill $(cat %q)) to restart on the new one", res.Version, server.Version, cl.Paths.PIDFile())
 	} else {
 		ok("daemon %s on %s", res.Version, cl.Paths.Socket())
+	}
+	if pr, err := cl.Call(server.Request{Op: server.OpPools}); err == nil {
+		for _, sl := range pr.Slots {
+			if sl.State == pool.Broken {
+				bad("pool slot %s/%s is broken: %s (fix it, then taskd pools reset %s/%s)", sl.Pool, sl.ID, sl.LastError, sl.Pool, sl.ID)
+			}
+		}
 	}
 	if installed, line, err := service.Default().Status(); err == nil && installed {
 		ok("service: %s", line)
