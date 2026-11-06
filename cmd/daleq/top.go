@@ -308,10 +308,17 @@ func renderTop(s topSnapshot, now time.Time, width int, st topStyle) string {
 		sort.Strings(names)
 		for _, name := range names {
 			counts := map[plugin.SlotState]int{}
+			leased := 0
 			for _, sl := range s.Pools[name].Slots {
 				counts[sl.State]++
+				if sl.Lease != nil {
+					leased++
+				}
 			}
-			parts := []string{fmt.Sprintf("%d free", counts[plugin.SlotReady]), fmt.Sprintf("%d busy", counts[plugin.SlotBusy])}
+			parts := []string{fmt.Sprintf("%d free", counts[plugin.SlotReady]), fmt.Sprintf("%d busy", counts[plugin.SlotBusy]-leased)}
+			if leased > 0 {
+				parts = append(parts, fmt.Sprintf("%d leased", leased))
+			}
 			if c := counts[plugin.SlotDirty] + counts[plugin.SlotHeal]; c > 0 {
 				parts = append(parts, st.paint("33", fmt.Sprintf("%d healing", c)))
 			}
@@ -319,6 +326,19 @@ func renderTop(s topSnapshot, now time.Time, width int, st topStyle) string {
 				parts = append(parts, st.paint("31", fmt.Sprintf("%d broken", c)))
 			}
 			add("  %-12s %s", name, strings.Join(parts, ", "))
+			for i, sl := range s.Pools[name].Slots {
+				l := sl.Lease
+				if l == nil {
+					continue
+				}
+				idle := "idle " + compactDur(secDur(l.IdleSec))
+				if l.Reclaim {
+					idle = st.paint("33", idle+", reclaimable")
+				}
+				add("    %s  %s  held %s  active %s  %s  %s", padRight(fmt.Sprintf("%s/%d", name, i+1), 10),
+					st.paint("36", "leased"), compactDur(secDur(l.HeldSec)), compactDur(secDur(l.ActiveSec)), idle,
+					short(holderText(l.Holder)+" "+l.Note, 40))
+			}
 		}
 	}
 

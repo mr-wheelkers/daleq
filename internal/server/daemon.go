@@ -41,6 +41,11 @@ type Config struct {
 	NoLocalNode bool `json:"no_local_node,omitempty"`
 	MaxLogMB    int  `json:"max_log_mb,omitempty"` // per-job output cap, keeping head and tail; default 200, -1 = no cap
 
+	// Agent-held pool leases (daleq lease): the most a lease request may ask for, and the default.
+	LeaseTTLSec   int `json:"lease_ttl_sec,omitempty"`   // holder quiet this long: queued jobs may reclaim it; default 120
+	LeaseLapseSec int `json:"lease_lapse_sec,omitempty"` // holder quiet this long: the lease ends; default 900
+	LeaseMaxSec   int `json:"lease_max_sec,omitempty"`   // a lease ends after this long, renewed or not; default 7200
+
 	Plugins map[string]json.RawMessage `json:"plugins,omitempty"` // per-plugin configuration, by plugin name
 }
 
@@ -60,6 +65,9 @@ func (c Config) withDefaults() Config {
 	def(&c.PollMillis, 500)
 	def(&c.OrphanGraceSec, 10)
 	def(&c.LeaseSec, 30)
+	def(&c.LeaseTTLSec, 120)
+	def(&c.LeaseLapseSec, 900)
+	def(&c.LeaseMaxSec, 7200)
 	if c.MaxLogMB == 0 {
 		c.MaxLogMB = 200
 	}
@@ -468,6 +476,16 @@ func (d *Daemon) scheduleLocked() {
 			continue
 		}
 		if len(r.Resources) > 0 && !d.resourcesFreeLocked(r, reservedPools) {
+			blocked := false
+			for name := range r.Resources {
+				blocked = blocked || reservedPools[name]
+			}
+			if !blocked && d.reclaimLeasesLocked(j, now) {
+				for name := range r.Resources { // the reclaimed slots are healing for this job
+					reservedPools[name] = true
+				}
+				continue
+			}
 			if starving(j) {
 				for name := range r.Resources {
 					reservedPools[name] = true
@@ -573,6 +591,7 @@ func (d *Daemon) poll() {
 	defer d.mu.Unlock()
 	now := d.Now()
 	d.expireLeasesLocked(now)
+	d.lapseAgentLeasesLocked(now)
 	d.scheduleLocked()
 	d.notifyDueLocked(now)
 }

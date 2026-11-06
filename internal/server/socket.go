@@ -32,6 +32,12 @@ const (
 	OpReset  Op = "pool_reset" // Ref = POOL/N or POOL/ID: heal the slot again (after fixing a broken one)
 	OpSync   Op = "node_sync"  // a node reports on its jobs and gets its orders (Sync)
 	OpNodes  Op = "nodes"      // the nodes that have synced
+
+	// Agent-held pool leases. Any request may also carry lease ids in Leases, which renews them.
+	OpLease   Op = "lease"         // LeaseRequest: lease a free slot (waiting up to MaxWaitSec)
+	OpRenew   Op = "lease_renew"   // Leases: renew these, or say why they are gone
+	OpRelease Op = "lease_release" // Ref = lease id: end it; the slot heals before reuse
+	OpLeases  Op = "leases"        // live leases and the recently ended ones
 )
 
 // Request is one JSON line from a client; one request per connection.
@@ -48,6 +54,8 @@ type Request struct {
 	Limit      int            `json:"limit,omitempty"`
 	All        bool           `json:"all,omitempty"`
 	Sync       *SyncRequest   `json:"sync,omitempty"`
+	LeaseReq   *LeaseRequest  `json:"lease_request,omitempty"`
+	Leases     []string       `json:"leases,omitempty"` // lease ids the caller holds: renewed by this call
 }
 
 // Response is the JSON line the daemon answers with.
@@ -64,6 +72,8 @@ type Response struct {
 	Version string          `json:"version,omitempty"`
 	Sync    *SyncResponse   `json:"sync,omitempty"`
 	Nodes   []NodeView      `json:"nodes,omitempty"`
+	Lease   *Lease          `json:"lease,omitempty"`
+	Leases  []Lease         `json:"leases,omitempty"`
 }
 
 // Handle answers one request.
@@ -76,11 +86,16 @@ func (d *Daemon) Handle(req Request) Response {
 			code = "not_found"
 		case errors.Is(err, ErrBadRequest):
 			code = "bad_request"
+		case errors.Is(err, ErrBusy):
+			code = "busy"
 		}
 		return Response{Schema: model.SchemaVersion, Error: err.Error(), Code: code}
 	}
 	if req.Schema > model.SchemaVersion {
 		return fail(fmt.Errorf("%w: request schema %d is newer than this daemon's %d; restart the daemon after updating", ErrBadRequest, req.Schema, model.SchemaVersion))
+	}
+	if req.Op != OpRenew {
+		d.touchLeases(req.Leases)
 	}
 	view := func(v model.View, err error) Response {
 		if err != nil {
@@ -133,6 +148,38 @@ func (d *Daemon) Handle(req Request) Response {
 		return res
 	case OpNodes:
 		res.Nodes = d.Nodes()
+		return res
+	case OpLease:
+		if req.LeaseReq == nil || req.LeaseReq.Pool == "" {
+			return fail(fmt.Errorf("%w: lease needs a pool", ErrBadRequest))
+		}
+		l, err := d.AcquireLease(*req.LeaseReq, time.Duration(req.MaxWaitSec*float64(time.Second)))
+		if err != nil {
+			return fail(err)
+		}
+		res.Lease = &l
+		return res
+	case OpRenew:
+		if len(req.Leases) == 0 {
+			return fail(fmt.Errorf("%w: lease_renew needs lease ids", ErrBadRequest))
+		}
+		ls, err := d.RenewLeases(req.Leases)
+		res.Leases = ls
+		if err != nil {
+			r := fail(err)
+			r.Leases = ls
+			return r
+		}
+		return res
+	case OpRelease:
+		l, err := d.ReleaseLease(req.Ref)
+		if err != nil {
+			return fail(err)
+		}
+		res.Lease = &l
+		return res
+	case OpLeases:
+		res.Leases = d.Leases()
 		return res
 	case OpReset:
 		pools, err := d.ResetSlot(req.Ref)

@@ -178,7 +178,7 @@ daleq cluster move-coordinator <node>   # hand the coordinator role to another m
   sleeps. An agent that wants to look between stages simply submits the next one later.
 - The repo snapshot (below) is the first kind of blob input; artifacts are outputs.
 
-**Agent-held pool leases**
+**Agent-held pool leases** ✅
 - An agent can lease a pool slot for itself (`daleq lease sim`), not only through a job: interactive work such
   as screenshots and poking at the UI is session-length, not one command.
 - The lease is renewed by the agent's calls (short TTL), has a maximum hold time, and lapses when the agent goes
@@ -188,6 +188,13 @@ daleq cluster move-coordinator <node>   # hand the coordinator role to another m
 - Release (or lapse) marks the slot dirty, so the existing heal runs before reuse.
 - Same machine only: the agent drives the device directly. Remote proxying is in IDEAS.md.
 - Independent of the cluster work; useful on one Mac today.
+- Done (`internal/server/leases.go`): ops `lease`, `lease_renew`, `lease_release`, `leases`, and a `leases` field
+  that renews on any request. The lease lives on its slot in `pools.json` (busy, no job), with the last 5 ended
+  leases per pool. Config caps and defaults: `lease_ttl_sec` 120 (quiet this long: reclaimable by a queued job
+  that needs the pool), `lease_lapse_sec` 900 (quiet this long: ends), `lease_max_sec` 7200. A lease does not
+  take a slot a starving job is gathering. CLI `daleq lease POOL` / `lease renew` / `leases` / `release`
+  (`DALEQ_LEASE` renews on any call; exit 75 when busy); MCP `daleq_lease` / `daleq_release`, where every tool
+  call renews and the session's end releases.
 
 **Job history**
 - Every finished job keeps: node, queue wait, duration, and which caches it found warm. A few fields, recorded

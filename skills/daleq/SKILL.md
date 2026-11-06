@@ -38,6 +38,16 @@ States: `queued`, `running`, `ready` (ready_on matched, still running), `succeed
 | two jobs must not touch the same thing at once | `locks: [{"name": "repo/node_modules"}]` (`mode: shared` for readers) |
 | urgent | `priority: 10` (waiting jobs gain priority over time anyway) |
 
+## Holding a device (simulator, phone) for hands-on work
+
+For screenshots or driving a UI yourself, `daleq_lease {"pool": "sim", "note": "what for"}` gives you a slot:
+`slot_id` names the device to drive directly (for `sim`: the simulator `simq-N`; `xcrun simctl list devices |
+grep simq-N` gives its UDID). Every daleq tool call renews the lease, or
+`daleq_lease {"renew": id}` without doing anything else. If you go quiet for 2 minutes a queued job may take it,
+after 15 minutes it ends anyway, and it ends after 2 hours at most. `daleq_release {"lease": id}` as soon as you
+are done; the device is reset before anyone else gets it. From the shell: `daleq lease sim`, `daleq lease renew ID`,
+`daleq release ID`.
+
 ## After a cooldown or in a new session
 
 Resubmit the same command: if it is still running, or succeeded and the source tree is unchanged, daleq attaches

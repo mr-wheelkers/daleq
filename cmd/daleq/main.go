@@ -51,6 +51,14 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq cancel REF
   daleq pools [--json]               resource pools of plugins and the state of each slot
   daleq pools reset POOL/SLOT        heal a slot again (e.g. a broken one after you fixed it)
+  daleq lease POOL [--wait SEC] [--holder ID] [--note TEXT] [--ttl SEC] [--lapse SEC] [--max SEC] [--json]
+                                     lease a slot to yourself (interactive device work); prints the lease id and
+                                     DALEQ_SLOT_<POOL>=<slot id>. Your calls renew it: daleq lease renew ID, or any
+                                     daleq call with DALEQ_LEASE=ID. Quiet past --ttl (default 120s) queued jobs may
+                                     reclaim it; quiet past --lapse (900s) or held past --max (2h) it ends. Exit 75:
+                                     no slot free within --wait.
+  daleq release ID...                end a lease; the slot is healed before its next use
+  daleq leases [--json]              live leases and recent ones: holder, time held, time active, idle
   daleq nodes [--json]               the nodes that run jobs and when each last synced
   daleq top [--once] [--every SEC] [--recent N]
                                      live panel: nodes, running and queued jobs, pools, recent outcomes
@@ -116,6 +124,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		code, err = cancel(cl, args[1:], stdout)
 	case "pools":
 		code, err = poolsCmd(cl, args[1:], stdout)
+	case "lease":
+		code, err = leaseCmd(cl, args[1:], stdout, stderr)
+	case "release":
+		code, err = releaseCmd(cl, args[1:], stdout)
+	case "leases":
+		code, err = leasesCmd(cl, args[1:], stdout)
 	case "nodes":
 		code, err = nodesCmd(cl, args[1:], stdout)
 	case "top":
