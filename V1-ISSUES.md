@@ -12,3 +12,4 @@ Status: `fixed in <commit>` · `recorded in IDEAS.md / PLAN.md` · `won't fix (w
 | 3 | MCP tool results and `--json` HTML-escape `&&`, `<`, `>` (agents see `\u0026\u0026`) | inbox review | fixed in f90aed6 |
 | 4 | `daleq_wait` on a running job shows no output, so agents call `daleq_logs` just to see progress: include the last 5 lines as `tail` | inbox review | fixed in f90aed6 |
 | 5 | `daleq_submit` attaching to an earlier successful run only says `attached: true`; easy to mistake for a fresh result. `next` now says it is an earlier run, how old, and `force=true` | inbox review | fixed in f90aed6 |
+| 6 | Finding a failure above the 30-line tail needs paging through `daleq_logs`: add `grep` (MCP) / `--grep` (CLI), matching lines as `OFFSET: line` | inbox review | fixed in 8c36a61 |
