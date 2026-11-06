@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/client"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/server"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/store"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/supervisor"
+	"github.com/mr-wheelkers/daleq/internal/client"
+	"github.com/mr-wheelkers/daleq/internal/server"
+	"github.com/mr-wheelkers/daleq/internal/store"
+	"github.com/mr-wheelkers/daleq/internal/supervisor"
 )
 
 func startDaemon(t *testing.T) client.Client {

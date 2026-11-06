@@ -17,14 +17,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/client"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/hook"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/mcp"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/proc"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/server"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/store"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/supervisor"
+	"github.com/mr-wheelkers/daleq/internal/client"
+	"github.com/mr-wheelkers/daleq/internal/hook"
+	"github.com/mr-wheelkers/daleq/internal/mcp"
+	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/proc"
+	"github.com/mr-wheelkers/daleq/internal/server"
+	"github.com/mr-wheelkers/daleq/internal/store"
+	"github.com/mr-wheelkers/daleq/internal/supervisor"
 )
 
 const usage = `taskd — run long commands for agents without blocking them
@@ -50,7 +50,11 @@ const usage = `taskd — run long commands for agents without blocking them
   taskd doctor                       check the install, the daemon and the Claude Code hook
   taskd mcp                          MCP server on stdio (for Claude Code); starts the daemon when needed
   taskd hook pretooluse              Claude Code PreToolUse hook: send long/waiting Bash commands to taskd
-  taskd serve                        run the daemon in the foreground (normally started on demand)
+  taskd serve [--standby]            run the daemon in the foreground (normally started on demand); --standby
+                                     waits for a running daemon to exit instead of failing
+  taskd service install|uninstall|status
+                                     keep the daemon always on as a launchd agent (macOS) or systemd user unit
+                                     (Linux); optional, since any call starts the daemon anyway
   taskd version
 
 Exit codes of submit --wait / wait: 0 succeeded, 1 failed, 3 timed out or idle-killed, 4 orphaned / daemon
@@ -80,7 +84,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	var err error
 	switch args[0] {
 	case "serve":
-		code, err = serve(paths, stderr)
+		code, err = serve(paths, args[1:], stderr)
+	case "service":
+		code, err = serviceCmd(paths, args[1:], stdout)
 	case "supervise":
 		if len(args) != 2 {
 			return 64
@@ -161,7 +167,32 @@ func launchSupervisor(paths store.Paths, id string) (int, error) {
 	return cmd.Process.Pid, nil
 }
 
-func serve(paths store.Paths, stderr io.Writer) (int, error) {
+func serve(paths store.Paths, args []string, stderr io.Writer) (int, error) {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	standby := fs.Bool("standby", false, "if another daemon runs for this home, wait and take over when it exits")
+	if _, err := parse(fs, args); err != nil {
+		return 64, err
+	}
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGTERM, os.Interrupt)
+	if err := paths.Ensure(); err != nil {
+		return 4, err
+	}
+	release, err := proc.HoldLock(paths.DaemonLock())
+	for *standby && errors.Is(err, proc.ErrLocked) {
+		select {
+		case <-sigs:
+			return 0, nil
+		case <-time.After(time.Second):
+		}
+		release, err = proc.HoldLock(paths.DaemonLock())
+	}
+	if errors.Is(err, proc.ErrLocked) {
+		return 4, fmt.Errorf("another taskd daemon is running for %s", paths.Root)
+	}
+	if err != nil {
+		return 4, fmt.Errorf("daemon lock: %w", err)
+	}
 	var cfg server.Config
 	if err := store.ReadJSON(paths.Config(), &cfg); err != nil && !errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintf(stderr, "taskd: %s: %v (using defaults)\n", paths.Config(), err)
@@ -173,6 +204,10 @@ func serve(paths store.Paths, stderr io.Writer) (int, error) {
 	d.Logf = func(format string, args ...any) {
 		fmt.Fprintf(stderr, "%s %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
 	}
+	d.AdoptLock(release)
+	if err := paths.PrepareSocket(); err != nil {
+		return 4, err
+	}
 	l, err := d.Serve(paths.Socket())
 	if err != nil {
 		return 4, err
@@ -180,8 +215,6 @@ func serve(paths store.Paths, stderr io.Writer) (int, error) {
 	_ = store.WriteFileAtomic(paths.PIDFile(), []byte(strconv.Itoa(os.Getpid())+"\n"))
 	d.Start()
 	d.Logf("taskd %s serving on %s (cpu budget %d, io slots %d)", server.Version, paths.Socket(), d.Config.CPUBudget, d.Config.IOSlots)
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGTERM, os.Interrupt)
 	<-sigs
 	d.Logf("stopping (running jobs keep going under their supervisors)")
 	l.Close()
@@ -522,7 +555,11 @@ func printView(w io.Writer, v model.View, withTail bool) {
 	if v.KillReason != "" {
 		fmt.Fprintf(w, "  reason: %s\n", v.KillReason)
 	}
-	fmt.Fprintf(w, "  output: %d bytes (taskd logs %s)\n", v.LogSize, v.ID)
+	if v.LogDropped > 0 {
+		fmt.Fprintf(w, "  output: %d bytes, %d dropped from the middle by the log cap (taskd logs %s)\n", v.LogSize, v.LogDropped, v.ID)
+	} else {
+		fmt.Fprintf(w, "  output: %d bytes (taskd logs %s)\n", v.LogSize, v.ID)
+	}
 	if withTail && v.Tail != "" {
 		fmt.Fprintln(w, "  --- last lines ---")
 		for _, l := range strings.Split(v.Tail, "\n") {

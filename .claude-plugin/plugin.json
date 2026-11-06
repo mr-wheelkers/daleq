@@ -7,5 +7,5 @@
   },
   "keywords": ["queue", "background", "watchdog", "timeout", "mcp", "tasks"],
   "license": "MIT",
-  "repository": "https://github.com/mr-wheelkers/claude-the-dispatcher"
+  "repository": "https://github.com/mr-wheelkers/daleq"
 }

@@ -11,10 +11,10 @@ import (
 	"os/exec"
 	"time"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/proc"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/server"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/store"
+	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/proc"
+	"github.com/mr-wheelkers/daleq/internal/server"
+	"github.com/mr-wheelkers/daleq/internal/store"
 )
 
 // Client sends requests to the daemon on Paths.Socket().

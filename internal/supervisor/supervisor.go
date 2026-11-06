@@ -14,9 +14,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/proc"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/store"
+	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/proc"
+	"github.com/mr-wheelkers/daleq/internal/store"
 )
 
 // Spec is the fully resolved command the daemon hands to a supervisor.
@@ -29,6 +29,7 @@ type Spec struct {
 	Path           string            `json:"path,omitempty"`   // the submitting client's PATH
 	FailOn         string            `json:"fail_on,omitempty"`
 	ReadyOn        string            `json:"ready_on,omitempty"`
+	LogCapBytes    int64             `json:"log_cap_bytes,omitempty"` // 0 = no cap; see store.LogWriter
 }
 
 // Options tune a run; tests shorten the intervals.
@@ -141,7 +142,7 @@ func Run(paths store.Paths, id string, opt Options) error {
 		}
 	}
 
-	logf, err := os.OpenFile(paths.Log(id), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	logf, err := store.OpenLog(paths, id, spec.LogCapBytes)
 	if err != nil {
 		return fail(fmt.Errorf("open log: %w", err))
 	}

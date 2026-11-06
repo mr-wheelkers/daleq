@@ -30,6 +30,11 @@ Done:
 Also done:
 - completion callbacks (`--notify CMD`, preset `claude`), retried with backoff and persisted
 - `taskd doctor`
+- `taskd service install|uninstall|status`: launchd agent / systemd user unit running `serve --standby`, which
+  waits for an on-demand daemon to exit and takes over (no restart loop); stopping it never touches jobs
+  (`KillMode=process`, `AbandonProcessGroup`). The systemd side is unit-tested only so far.
+- short private socket fallback (`/tmp/taskd-<uid>/<hash>.sock`) when the home path is too long for a unix socket
+- output size cap per job (`max_log_mb`, default 200): head in `output.log`, rolling tail segments, logical offsets
 
 Still open in phase 1, in order:
 1. **Run it for real on the Mac** for a few days with the hook on, and tune the hook patterns and defaults.
@@ -37,8 +42,6 @@ Still open in phase 1, in order:
    open. If it doesn't, switch the preset to a desktop notification.
 2. **Windows Job Objects**: assign each command to a job object with KILL_ON_JOB_CLOSE, replacing `taskkill /T`.
    Then test on Windows. The socket already works there (AF_UNIX on Windows 10 1803+).
-3. Output size cap per job (rotate or truncate `output.log` beyond e.g. 200 MB, keeping head and tail).
-4. Optional launchd/systemd units for people who want the daemon always on (auto-start covers the rest).
 
 ## Phase 2 — plugin protocol and resource pools
 

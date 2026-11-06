@@ -9,8 +9,8 @@ import (
 	"os"
 	"time"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/proc"
+	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/proc"
 )
 
 // Version of taskd, reported by ping.
@@ -116,6 +116,10 @@ func (d *Daemon) Handle(req Request) Response {
 	}
 	return fail(fmt.Errorf("%w: unknown op %q", ErrBadRequest, req.Op))
 }
+
+// AdoptLock hands the daemon the daemon lock its caller already holds (taken before New, so that a standby
+// instance loads the jobs only once it is the daemon).
+func (d *Daemon) AdoptLock(release func()) { d.releaseLock = release }
 
 // Serve listens on the unix socket at path until the listener fails. The daemon lock in taskd's home makes it
 // the only daemon there for as long as it lives (several agents may start one at the same moment); a stale

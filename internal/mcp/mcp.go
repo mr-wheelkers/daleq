@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/client"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/server"
+	"github.com/mr-wheelkers/daleq/internal/client"
+	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/server"
 )
 
 type rpcRequest struct {
@@ -207,6 +207,7 @@ type summary struct {
 	DurationSec  *float64    `json:"duration_sec,omitempty"`
 	LastOutputAt *time.Time  `json:"last_output_at,omitempty"`
 	LogSize      int64       `json:"log_bytes"`
+	LogDropped   int64       `json:"log_dropped_bytes,omitempty"`
 	Cmd          string      `json:"cmd"`
 	Tail         string      `json:"tail,omitempty"`
 	Next         string      `json:"next,omitempty"`
@@ -215,7 +216,7 @@ type summary struct {
 func summarize(v model.View) summary {
 	s := summary{ID: v.ID, Key: v.Key, State: v.State, Attached: v.Attached, Position: v.Position, ExitCode: v.ExitCode,
 		KillReason: v.KillReason, SubmittedAt: v.SubmittedAt, StartedAt: v.StartedAt, ReadyAt: v.ReadyAt,
-		FinishedAt: v.FinishedAt, LastOutputAt: v.LastOutputAt, LogSize: v.LogSize, Cmd: v.Request.Cmd, Tail: v.Tail}
+		FinishedAt: v.FinishedAt, LastOutputAt: v.LastOutputAt, LogSize: v.LogSize, LogDropped: v.LogDropped, Cmd: v.Request.Cmd, Tail: v.Tail}
 	if v.DurationSec != nil {
 		d := float64(int(*v.DurationSec*10)) / 10
 		s.DurationSec = &d
