@@ -193,7 +193,13 @@ func tools() []any {
 				"ready_on":         str("Regex on output that marks the job ready but keeps it running (e.g. \"listening on\")"),
 				"locks": map[string]any{"type": "array", "description": "Named locks held while running",
 					"items": obj(map[string]any{"name": str("Lock name, e.g. repo/node_modules"),
-						"mode": map[string]any{"type": "string", "enum": []string{"exclusive", "shared"}}}, "name")},
+						"mode":  map[string]any{"type": "string", "enum": []string{"exclusive", "shared"}},
+						"scope": map[string]any{"type": "string", "enum": []string{"node", "cluster"}, "description": "node (default): per machine; cluster: across all machines (e.g. a deploy)"}}, "name")},
+				"needs":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Capabilities the job needs on its machine, e.g. [\"go>=1.23\", \"docker\"]; daleq cluster status shows what each node has"},
+				"os":        str("Run only on this OS (darwin, linux, windows)"),
+				"node":      str("Run only on this node"),
+				"tags":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Node tags the job needs (set in a node's config.json)"},
+				"memory_mb": num("Memory the job needs; a node is not overbooked"),
 				"resources": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "integer", "minimum": 1},
 					"description": "Slots of plugin resource pools to lease while running, e.g. {\"sim\": 1} (daleq pools lists them); plugin jobs usually fill this in themselves"},
 				"env":      map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Extra environment variables"},
@@ -263,6 +269,8 @@ type summary struct {
 	State        model.State     `json:"state"`
 	Attached     bool            `json:"attached,omitempty"`
 	Position     *int            `json:"queue_position,omitempty"`
+	Waiting      string          `json:"waiting,omitempty"` // queued: why it has not started
+	Node         string          `json:"node,omitempty"`
 	ExitCode     *int            `json:"exit_code,omitempty"`
 	KillReason   string          `json:"kill_reason,omitempty"`
 	SubmittedAt  time.Time       `json:"submitted_at"`
@@ -286,7 +294,7 @@ func summarize(v model.View) summary {
 	s := summary{ID: v.ID, Key: v.Key, State: v.State, Attached: v.Attached, Position: v.Position, ExitCode: v.ExitCode,
 		KillReason: v.KillReason, SubmittedAt: v.SubmittedAt, StartedAt: v.StartedAt, ReadyAt: v.ReadyAt,
 		FinishedAt: v.FinishedAt, LastOutputAt: v.LastOutputAt, LogSize: v.LogSize, LogDropped: v.LogDropped, Cmd: v.Request.Cmd, Tail: v.Tail,
-		Phase: v.Phase, Progress: v.Progress, Slots: v.Slots, Result: v.Result}
+		Phase: v.Phase, Progress: v.Progress, Slots: v.Slots, Result: v.Result, Waiting: v.Waiting, Node: v.Node}
 	if v.DurationSec != nil {
 		d := float64(int(*v.DurationSec*10)) / 10
 		s.DurationSec = &d

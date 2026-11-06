@@ -294,8 +294,12 @@ func renderTop(s topSnapshot, now time.Time, width int, st topStyle) string {
 		if v.Position != nil {
 			where = fmt.Sprintf("#%d", *v.Position+1)
 		}
-		add("  %s  %s %s%7s  %s%s", v.ID, st.state(v.State, padRight(where, 14)), progCol(nil),
-			compactDur(now.Sub(v.SubmittedAt)), nodeCol(""), short(jobName(v), 60))
+		why := ""
+		if v.Waiting != "" {
+			why = "  " + st.dim(short(v.Waiting, 70))
+		}
+		add("  %s  %s %s%7s  %s%s%s", v.ID, st.state(v.State, padRight(where, 14)), progCol(nil),
+			compactDur(now.Sub(v.SubmittedAt)), nodeCol(""), short(jobName(v), 60), why)
 	}
 
 	if len(s.Pools) > 0 {

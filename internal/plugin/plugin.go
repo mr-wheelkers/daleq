@@ -77,6 +77,8 @@ type Prepared struct {
 	Weight     int             `json:"weight,omitempty"`    // CPU weight, if the plugin knows better
 	Key        string          `json:"key,omitempty"`       // idempotency key, if the plugin knows better
 	TimeoutSec int             `json:"timeout_sec,omitempty"`
+	OS         string          `json:"os,omitempty"`    // the OS the job must run on, e.g. "darwin"
+	Needs      []string        `json:"needs,omitempty"` // capabilities, e.g. "ios-sim"
 }
 
 // Lock mirrors model.Lock without importing it (plugins stay independent of the daemon's model).

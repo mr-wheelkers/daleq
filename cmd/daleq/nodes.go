@@ -7,9 +7,11 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/capability"
 	"github.com/mr-wheelkers/daleq/internal/client"
 	"github.com/mr-wheelkers/daleq/internal/server"
 	"github.com/mr-wheelkers/daleq/internal/store"
@@ -58,6 +60,12 @@ func nodesCmd(cl client.Client, args []string, stdout io.Writer) (int, error) {
 			state = "LOST (lease expired " + time.Since(n.LastSync).Round(time.Second).String() + " ago)"
 		}
 		fmt.Fprintf(stdout, "%-20s %s/%s  cpu %d  running %d  %s\n", n.ID, n.OS, n.Arch, n.CPUBudget, n.Running, state)
+		if len(n.Caps) > 0 {
+			fmt.Fprintf(stdout, "%-20s has %s\n", "", strings.Join(capability.Sorted(n.Caps), ", "))
+		}
+		if len(n.Tags) > 0 {
+			fmt.Fprintf(stdout, "%-20s tags %s\n", "", strings.Join(n.Tags, ", "))
+		}
 	}
 	return 0, nil
 }

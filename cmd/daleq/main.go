@@ -41,7 +41,10 @@ const usage = `daleq — run long commands for agents without blocking them
       --timeout SEC       wall clock (default 1800)             --idle-timeout SEC  no output → killed (default 600, 0 = off)
       --fail-on RE        output regex that ends the job as failed
       --ready-on RE       output regex that marks the job ready (keeps running)
-      --lock NAME[:shared]  named lock, repeatable               --env K=V   repeatable
+      --lock NAME[:shared][:cluster]  named lock, repeatable (cluster: one holder across all machines)
+      --env K=V           repeatable
+      --needs CAP[>=VER]  capability on the machine, repeatable (e.g. go>=1.23, docker, xcode)
+      --os OS  --arch ARCH  --node NODE  --tag TAG  --memory MB    where it may run
       --resource POOL[:N] lease N slots of a plugin's pool (daleq pools lists them)
       --notify CMD        run when the job ends (env DALEQ_ID, DALEQ_STATE, DALEQ_EXIT, …), retried with backoff;
                           "claude" = resume --session headlessly with a one-line report
@@ -348,6 +351,13 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	fs.Var(&envs, "env", "")
 	fs.Var(&locks, "lock", "")
 	fs.Var(&resources, "resource", "")
+	var needs, tags multi
+	fs.Var(&needs, "needs", "")
+	fs.Var(&tags, "tag", "")
+	fs.StringVar(&r.OS, "os", "", "")
+	fs.StringVar(&r.Arch, "arch", "", "")
+	fs.StringVar(&r.Node, "node", "", "")
+	fs.IntVar(&r.MemoryMB, "memory", 0, "")
 	wait := fs.Bool("wait", false, "")
 	untilReady := fs.Bool("until-ready", false, "")
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
@@ -387,9 +397,21 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		r.Env[k] = v
 	}
 	for _, l := range locks {
-		name, mode, _ := strings.Cut(l, ":")
-		r.Locks = append(r.Locks, model.Lock{Name: name, Mode: model.LockMode(mode)})
+		parts := strings.Split(l, ":")
+		lk := model.Lock{Name: parts[0]}
+		for _, p := range parts[1:] {
+			switch p {
+			case "shared", "exclusive":
+				lk.Mode = model.LockMode(p)
+			case "cluster", "node":
+				lk.Scope = p
+			default:
+				return 64, usageError{"--lock wants NAME[:shared][:cluster], got " + l}
+			}
+		}
+		r.Locks = append(r.Locks, lk)
 	}
+	r.Needs, r.Tags = needs, tags
 	for _, rs := range resources {
 		name, count, _ := strings.Cut(rs, ":")
 		n := 1
@@ -601,10 +623,14 @@ func dur(sec float64) string {
 func describeState(v model.View) string {
 	switch v.State {
 	case model.Queued:
+		s := "queued"
 		if v.Position != nil {
-			return fmt.Sprintf("queued (position %d)", *v.Position+1)
+			s = fmt.Sprintf("queued (position %d)", *v.Position+1)
 		}
-		return "queued"
+		if v.Waiting != "" {
+			s += ": " + v.Waiting
+		}
+		return s
 	case model.Running, model.Ready:
 		s := string(v.State)
 		switch {
@@ -717,7 +743,8 @@ func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <
 	host, _ := os.Hostname()
 	agent := &server.NodeAgent{Paths: paths, Launch: launchSupervisor, Logf: logf,
 		Info: server.NodeInfo{ID: ccfg.NodeID, Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH,
-			CPUBudget: cfg.CPUBudget, IOSlots: cfg.IOSlots, Version: server.Version, Home: paths.HomeID()},
+			CPUBudget: cfg.CPUBudget, IOSlots: cfg.IOSlots, Version: server.Version, Home: paths.HomeID(), Tags: cfg.Tags},
+		Detect: true, PluginConfig: cfg.Plugins, ReportPools: true,
 		Coord: client.Coordinator{Client: client.Client{Paths: paths, Remote: client.NewRemote(ccfg.Coordinator, tlsCfg)}},
 		Every: time.Duration(cfg.PollMillis) * time.Millisecond}
 	_ = store.WriteFileAtomic(paths.PIDFile(), []byte(strconv.Itoa(os.Getpid())+"\n"))

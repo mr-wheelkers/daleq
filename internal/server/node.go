@@ -21,7 +21,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/capability"
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/plugin"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
@@ -37,6 +39,20 @@ type NodeInfo struct {
 	IOSlots   int    `json:"io_slots,omitempty"`
 	Version   string `json:"version,omitempty"`
 	Home      string `json:"home,omitempty"` // the node's home id: equal to the coordinator's = shared files
+
+	Caps      map[string]string `json:"caps,omitempty"`       // capability → version (capability.Detect)
+	CapsKnown bool              `json:"caps_known,omitempty"` // detection has run (until then, needs wait)
+	MemoryMB  int               `json:"memory_mb,omitempty"`
+	Tags      []string          `json:"tags,omitempty"`
+	Pools     []NodePool        `json:"pools,omitempty"` // the node's plugin pools, with its own plugin config
+}
+
+// NodePool is a pool a node's plugins provide.
+type NodePool struct {
+	Name   string   `json:"name"`
+	Plugin string   `json:"plugin"`
+	Size   int      `json:"size"`
+	IDs    []string `json:"ids,omitempty"`
 }
 
 // Launch is a node's answer to a start order.
@@ -124,26 +140,7 @@ func LocalNodeID() string {
 func (d *Daemon) LocalNodeInfo() NodeInfo {
 	host, _ := os.Hostname()
 	return NodeInfo{ID: d.NodeID, Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH,
-		CPUBudget: d.Config.CPUBudget, IOSlots: d.Config.IOSlots, Version: Version, Home: d.homeID}
-}
-
-// pickNodeLocked chooses where a job runs. With one node per cluster today this is the local node, or the only
-// live node when the local one is off.
-func (d *Daemon) pickNodeLocked() string {
-	if !d.Config.NoLocalNode {
-		return d.NodeID
-	}
-	ids := make([]string, 0, len(d.nodes))
-	for id, n := range d.nodes {
-		if !n.lost {
-			ids = append(ids, id)
-		}
-	}
-	sort.Strings(ids)
-	if len(ids) == 0 {
-		return ""
-	}
-	return ids[0]
+		CPUBudget: d.Config.CPUBudget, IOSlots: d.Config.IOSlots, Version: Version, Home: d.homeID, Tags: d.Config.Tags}
 }
 
 // Sync is the coordinator's side of a node sync.
@@ -162,6 +159,9 @@ func (d *Daemon) Sync(req SyncRequest) SyncResponse {
 	}
 	// Leases run on the wall clock: they measure whether a node is still there, not scheduling time.
 	n.info, n.lastSync, n.lost = req.Node, time.Now(), false
+	if req.Node.Pools != nil {
+		d.syncNodePoolsLocked(id, req.Node.Pools)
+	}
 
 	own := req.Node.Home != "" && req.Node.Home != d.homeID // no id: a node from before homes had ids, sharing ours
 	for _, r := range req.Reports {
@@ -360,6 +360,15 @@ type NodeAgent struct {
 	// Wake, if set, returns a channel closed when the coordinator has news (in-process only).
 	Wake func() <-chan struct{}
 	Logf func(format string, args ...any)
+	// Detect runs capability and memory detection now and every 30 minutes (off in tests).
+	Detect bool
+	// PluginConfig is this node's plugin settings: its pools, and what its plugin jobs and heals run with.
+	PluginConfig map[string]json.RawMessage
+	// ReportPools sends this node's plugin pools to the coordinator (a node on a machine of its own).
+	ReportPools bool
+
+	detected   chan nodeCaps
+	lastDetect time.Time
 
 	held      []Held
 	own       bool // this node has its own home: ship output and results
@@ -406,6 +415,7 @@ func (a *NodeAgent) SyncOnce() bool {
 	if a.Info.Home == "" {
 		a.Info.Home = a.Paths.HomeID()
 	}
+	a.refreshInfo()
 	reports := append(a.pending, a.observe()...)
 	a.pending = nil
 	res, err := a.Coord.Sync(SyncRequest{Node: a.Info, Reports: reports})
@@ -449,6 +459,60 @@ func (a *NodeAgent) SyncOnce() bool {
 	return len(res.Start) > 0
 }
 
+type nodeCaps struct {
+	caps map[string]string
+	mem  int
+}
+
+// refreshInfo folds finished detection into the node's info and starts the next one when due. Detection runs
+// commands (git --version, xcodebuild -version…), so it runs beside the sync loop, never in it.
+func (a *NodeAgent) refreshInfo() {
+	if a.ReportPools && a.Info.Pools == nil {
+		a.Info.Pools = localPools(a.PluginConfig, a.Logf)
+	}
+	if !a.Detect {
+		return
+	}
+	if a.detected == nil {
+		a.detected = make(chan nodeCaps, 1)
+	}
+	select {
+	case c := <-a.detected:
+		a.Info.Caps, a.Info.CapsKnown = c.caps, true
+		if c.mem > 0 {
+			a.Info.MemoryMB = c.mem
+		}
+	default:
+	}
+	if a.lastDetect.IsZero() || time.Since(a.lastDetect) > 30*time.Minute {
+		a.lastDetect = time.Now()
+		go func() { a.detected <- nodeCaps{caps: capability.Detect(), mem: capability.MemoryMB()} }()
+	}
+}
+
+// localPools asks this binary's plugins for their pools under the given plugin config.
+func localPools(cfg map[string]json.RawMessage, logf func(string, ...any)) []NodePool {
+	out := []NodePool{}
+	for _, name := range plugin.Names() {
+		p, _ := plugin.Get(name)
+		specs, err := p.Pools(cfg[name])
+		if err != nil {
+			if logf != nil {
+				logf("plugin %s: pools: %v", name, err)
+			}
+			continue
+		}
+		for _, sp := range specs {
+			np := NodePool{Name: sp.Name, Plugin: name, Size: sp.Size}
+			if len(sp.IDs) == sp.Size {
+				np.IDs = sp.IDs
+			}
+			out = append(out, np)
+		}
+	}
+	return out
+}
+
 func keepIDs(held []Held) map[string]bool {
 	m := map[string]bool{}
 	for _, h := range held {
@@ -460,6 +524,9 @@ func keepIDs(held []Held) map[string]bool {
 func (a *NodeAgent) start(o StartOrder) *Launch {
 	if o.Spec.Cwd == "" {
 		o.Spec.Cwd = a.Paths.Root // jobs with no directory of their own (heals) run in the node's home
+	}
+	if o.Spec.Plugin != "" && a.PluginConfig != nil {
+		o.Spec.PluginConfig = a.PluginConfig[o.Spec.Plugin] // plugin jobs and heals run with this node's settings
 	}
 	if err := os.MkdirAll(a.Paths.JobDir(o.ID), 0o755); err != nil {
 		return &Launch{Err: err.Error()}

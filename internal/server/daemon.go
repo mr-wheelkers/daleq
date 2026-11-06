@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/capability"
 	"github.com/mr-wheelkers/daleq/internal/fingerprint"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/plugin"
@@ -47,6 +48,7 @@ type Config struct {
 	LeaseMaxSec   int `json:"lease_max_sec,omitempty"`   // a lease ends after this long, renewed or not; default 7200
 
 	Plugins map[string]json.RawMessage `json:"plugins,omitempty"` // per-plugin configuration, by plugin name
+	Tags    []string                   `json:"tags,omitempty"`    // this machine's node tags, for jobs that ask for them
 }
 
 func (c Config) withDefaults() Config {
@@ -104,6 +106,8 @@ type Daemon struct {
 	starts     map[string]StartOrder // assigned to a node, not yet handed to it
 	cancelSent map[string]bool
 	pools      map[string]*Pool
+	savedPools map[string]*Pool            // pools.json as loaded: other nodes' pools come back from it
+	waiting    map[string]string           // queued job → why it has not started (from the last scheduling pass)
 	homeID     string                      // this home's id; nodes with another id have their own files
 	mirrors    map[string]*store.LogWriter // open log mirrors of jobs running on own-home nodes
 }
@@ -123,7 +127,7 @@ func New(paths store.Paths, cfg Config, launch Launcher) (*Daemon, error) {
 		Logf: func(string, ...any) {}, jobs: map[string]*model.Job{}, changed: make(chan struct{}),
 		live: map[string]*liveInfo{}, stop: make(chan struct{}), notifying: map[string]bool{},
 		NodeID: LocalNodeID(), nodes: map[string]*nodeState{}, starts: map[string]StartOrder{}, cancelSent: map[string]bool{},
-		homeID: paths.HomeID(), mirrors: map[string]*store.LogWriter{}}
+		homeID: paths.HomeID(), mirrors: map[string]*store.LogWriter{}, waiting: map[string]string{}}
 	jobs, problems := paths.LoadAll()
 	for _, p := range problems {
 		d.Logf("unreadable job record moved aside: %s", p)
@@ -152,6 +156,7 @@ func (d *Daemon) Start() {
 	if !d.Config.NoLocalNode {
 		agent := &NodeAgent{Paths: d.Paths, Info: d.LocalNodeInfo(), Launch: d.Launch, Signal: d.SignalSupervisor,
 			Coord: direct{d}, Every: time.Duration(d.Config.PollMillis) * time.Millisecond, Logf: d.Logf,
+			Detect: true, PluginConfig: d.Config.Plugins,
 			Wake: func() <-chan struct{} {
 				d.mu.Lock()
 				defer d.mu.Unlock()
@@ -229,9 +234,6 @@ func (d *Daemon) normalize(r model.Request) (model.Request, error) {
 	if r.Weight <= 0 {
 		r.Weight = 1
 	}
-	if r.Weight > d.Config.CPUBudget {
-		r.Weight = d.Config.CPUBudget
-	}
 	if r.TimeoutSec <= 0 {
 		r.TimeoutSec = model.DefaultTimeoutSec
 	}
@@ -265,6 +267,18 @@ func (d *Daemon) normalize(r model.Request) (model.Request, error) {
 		case model.Exclusive, model.Shared:
 		default:
 			return r, fmt.Errorf("lock mode is exclusive or shared, not %q", r.Locks[i].Mode)
+		}
+		switch r.Locks[i].Scope {
+		case "":
+			r.Locks[i].Scope = model.ScopeNode
+		case model.ScopeNode, model.ScopeCluster:
+		default:
+			return r, fmt.Errorf("lock scope is node or cluster, not %q", r.Locks[i].Scope)
+		}
+	}
+	for _, n := range r.Needs {
+		if _, err := capability.ParseNeed(n); err != nil {
+			return r, err
 		}
 	}
 	return r, nil
@@ -314,7 +328,16 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if r.Origin == "" {
+		r.Origin = d.NodeID
+	}
+	if r.OriginHost == "" {
+		r.OriginHost = d.originHostLocked(r.Origin)
+	}
 	if err := d.checkResourcesLocked(r); err != nil {
+		return model.View{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
+	}
+	if err := d.placementCheckLocked(r); err != nil {
 		return model.View{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
 	}
 	now := d.Now()
@@ -384,148 +407,8 @@ type lockState struct {
 	shared    int
 }
 
-// usageLocked sums what running jobs hold.
-func (d *Daemon) usageLocked() (cpu, io int, locks map[string]*lockState) {
-	locks = map[string]*lockState{}
-	for _, j := range d.jobs {
-		if j.State != model.Running && j.State != model.Ready {
-			continue
-		}
-		if j.Request.Kind == model.IO {
-			io++
-		} else {
-			cpu += j.Request.Weight
-		}
-		for _, l := range j.Request.Locks {
-			s := locks[l.Name]
-			if s == nil {
-				s = &lockState{}
-				locks[l.Name] = s
-			}
-			if l.Mode == model.Shared {
-				s.shared++
-			} else {
-				s.exclusive = true
-			}
-		}
-	}
-	return
-}
-
-func locksFree(want []model.Lock, held map[string]*lockState) bool {
-	for _, l := range want {
-		s := held[l.Name]
-		if s == nil {
-			continue
-		}
-		if s.exclusive || (l.Mode != model.Shared && s.shared > 0) {
-			return false
-		}
-	}
-	return true
-}
-
-func takeLocks(want []model.Lock, held map[string]*lockState) {
-	for _, l := range want {
-		s := held[l.Name]
-		if s == nil {
-			s = &lockState{}
-			held[l.Name] = s
-		}
-		if l.Mode == model.Shared {
-			s.shared++
-		} else {
-			s.exclusive = true
-		}
-	}
-}
-
-// scheduleLocked starts every queued job that fits, highest effective priority first. Smaller CPU jobs may
-// back-fill around one that does not fit yet, until that one has waited StarvationMin.
-func (d *Daemon) scheduleLocked() {
-	now := d.Now()
-	cpu, io, held := d.usageLocked()
-	cpuReserved := false
-	reservedLocks := map[string]bool{} // wanted by a job that has waited too long: no new holders
-	reservedPools := map[string]bool{}
-	starving := func(j *model.Job) bool {
-		return now.Sub(j.SubmittedAt) >= time.Duration(d.Config.StarvationMin)*time.Minute
-	}
-	for _, j := range d.queueLocked(now) {
-		r := j.Request
-		if r.NotBefore != nil && now.Before(*r.NotBefore) {
-			continue
-		}
-		if why := d.unservableLocked(r); why != "" { // its pool's slots went broken while it waited
-			d.finishLocked(j, now, model.Failed, nil, "cannot run: "+why)
-			continue
-		}
-		if r.Weight > d.Config.CPUBudget { // the budget may have shrunk since it was queued
-			r.Weight = d.Config.CPUBudget
-			j.Request.Weight = r.Weight
-		}
-		blockedByReservation := false
-		for _, l := range r.Locks {
-			if reservedLocks[l.Name] {
-				blockedByReservation = true
-			}
-		}
-		if blockedByReservation || !locksFree(r.Locks, held) {
-			if !blockedByReservation && starving(j) {
-				for _, l := range r.Locks {
-					reservedLocks[l.Name] = true
-				}
-			}
-			continue
-		}
-		if len(r.Resources) > 0 && !d.resourcesFreeLocked(r, reservedPools) {
-			blocked := false
-			for name := range r.Resources {
-				blocked = blocked || reservedPools[name]
-			}
-			if !blocked && d.reclaimLeasesLocked(j, now) {
-				for name := range r.Resources { // the reclaimed slots are healing for this job
-					reservedPools[name] = true
-				}
-				continue
-			}
-			if starving(j) {
-				for name := range r.Resources {
-					reservedPools[name] = true
-				}
-			}
-			continue
-		}
-		if r.Kind == model.IO {
-			if io >= d.Config.IOSlots {
-				continue
-			}
-		} else {
-			if cpuReserved {
-				continue
-			}
-			if cpu+r.Weight > d.Config.CPUBudget {
-				if starving(j) {
-					cpuReserved = true // let the pool drain for this one
-				}
-				continue
-			}
-		}
-		if len(r.Resources) > 0 {
-			d.leaseLocked(j)
-		}
-		if d.startLocked(j, now) {
-			if r.Kind == model.IO {
-				io++
-			} else {
-				cpu += r.Weight
-			}
-			takeLocks(r.Locks, held)
-		}
-	}
-}
-
-func (d *Daemon) startLocked(j *model.Job, now time.Time) bool {
+// startLocked hands a job to a node.
+func (d *Daemon) startLocked(j *model.Job, node string, now time.Time) {
 	r := j.Request
 	spec := supervisor.Spec{Cmd: r.Cmd, Cwd: r.Cwd, Env: r.Env, TimeoutSec: r.TimeoutSec, IdleTimeoutSec: *r.IdleTimeoutSec,
 		FailOn: r.FailOn, ReadyOn: r.ReadyOn, Path: r.Path, Plugin: r.Plugin, Args: r.Args}
@@ -551,10 +434,6 @@ func (d *Daemon) startLocked(j *model.Job, now time.Time) bool {
 		spec.Heal = &plugin.Slot{Pool: r.HealSlot.Pool, Index: r.HealSlot.Index}
 		spec.Cwd = "" // the node runs heals in its own home
 	}
-	node := d.pickNodeLocked()
-	if node == "" {
-		return false // no node to run it: it stays queued until one syncs
-	}
 	t := now.UTC()
 	j.State, j.StartedAt, j.Node = model.Running, &t, node
 	j.AddEvent(now, "assigned to node %s", node)
@@ -562,7 +441,6 @@ func (d *Daemon) startLocked(j *model.Job, now time.Time) bool {
 	d.saveLocked(j)
 	d.starts[j.ID] = StartOrder{ID: j.ID, Spec: spec}
 	d.notifyLocked()
-	return true
 }
 
 func (d *Daemon) finishLocked(j *model.Job, now time.Time, s model.State, code *int, reason string) {
@@ -653,6 +531,7 @@ func (d *Daemon) viewLocked(j *model.Job) model.View {
 	v.LogSize = d.Paths.LogSize(j.ID)
 	v.LogDropped = d.Paths.LogDropped(j.ID)
 	if j.State == model.Queued {
+		v.Waiting = d.waiting[j.ID]
 		for i, q := range d.queueLocked(d.Now()) {
 			if q.ID == j.ID {
 				i := i

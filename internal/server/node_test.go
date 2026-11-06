@@ -19,7 +19,8 @@ func coordinatorOnly(t *testing.T, cfg Config) (*Daemon, *NodeAgent) {
 	t.Helper()
 	cfg.NoLocalNode = true
 	d := newDaemon(t, cfg)
-	a := &NodeAgent{Paths: d.Paths, Info: NodeInfo{ID: "n1", OS: "test", Arch: "x"}, Launch: inProcess, Coord: direct{d}}
+	a := &NodeAgent{Paths: d.Paths, Info: NodeInfo{ID: "n1", OS: "test", Arch: "x"}, Launch: inProcess, Coord: direct{d},
+		ReportPools: true}
 	return d, a
 }
 
@@ -53,6 +54,7 @@ func TestJobWaitsForANodeThenRunsOnIt(t *testing.T) {
 // A plugin's progress counts travel from the supervisor's status.json through the node's sync to the view.
 func TestProgressTravelsWithTheNodeSync(t *testing.T) {
 	d, a := coordinatorOnly(t, Config{})
+	a.SyncOnce()
 	stop := make(chan struct{})
 	defer close(stop)
 	a.Every = 30 * time.Millisecond
@@ -138,8 +140,10 @@ func ownHomeNode(t *testing.T, d *Daemon, id string) *NodeAgent {
 	if err := paths.Ensure(); err != nil {
 		t.Fatal(err)
 	}
-	return &NodeAgent{Paths: paths, Info: NodeInfo{ID: id, OS: "test", Arch: "x"}, Launch: inProcess, Coord: direct{d},
-		Every: 30 * time.Millisecond}
+	a := &NodeAgent{Paths: paths, Info: NodeInfo{ID: id, OS: "test", Arch: "x"}, Launch: inProcess, Coord: direct{d},
+		Every: 30 * time.Millisecond, ReportPools: true}
+	a.SyncOnce() // join, with its pools
+	return a
 }
 
 func TestOwnHomeNodeShipsOutputAndOutcome(t *testing.T) {
@@ -201,12 +205,17 @@ func TestHealsRunInTheNodesHome(t *testing.T) {
 	d, _ := coordinatorOnly(t, Config{})
 	a := ownHomeNode(t, d, "far")
 	d.mu.Lock()
-	if d.pools["dev"] == nil {
+	if d.pools["dev"] != nil {
 		d.mu.Unlock()
-		t.Skip("the fake plugin's pool is not registered")
+		t.Fatal("a coordinator without a node has pools of its own")
 	}
-	d.pools["dev"].Slots[0].State = plugin.SlotDirty
-	d.enqueueHealLocked(model.SlotRef{Pool: "dev", Index: 1})
+	p := d.pools["dev@far"]
+	if p == nil {
+		d.mu.Unlock()
+		t.Fatalf("the node's pool did not arrive: %v", d.poolsNamed("dev"))
+	}
+	p.Slots[0].State = plugin.SlotDirty
+	d.enqueueHealLocked(model.SlotRef{Pool: "dev@far", Index: 1})
 	j := ""
 	for id, job := range d.jobs {
 		if job.Request.HealSlot != nil {
