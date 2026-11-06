@@ -30,7 +30,7 @@ import (
 const maxRPCBytes = 64 << 20
 
 // localOnly ops are refused over the network.
-var localOnly = map[Op]bool{OpPrune: true}
+var localOnly = map[Op]bool{OpPrune: true, OpMove: true}
 
 // ServeHTTPS listens on addr with the cluster's TLS config until the listener is closed.
 func (d *Daemon) ServeHTTPS(addr string, cfg *tls.Config) (net.Listener, error) {
@@ -118,7 +118,9 @@ func (d *Daemon) httpBlob(w http.ResponseWriter, r *http.Request) {
 		}
 		defer f.Close()
 		w.Header().Set("Content-Type", "application/octet-stream")
-		_, _ = io.Copy(w, f)
+		if _, err := io.Copy(w, f); err == nil {
+			d.blobFetched(sha)
+		}
 	case http.MethodPut:
 		if _, _, err := store.Put(io.LimitReader(r.Body, maxBlobBytes), sha); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -154,6 +156,11 @@ func (d *Daemon) httpRPC(w http.ResponseWriter, r *http.Request) {
 	}
 	if localOnly[req.Op] {
 		fail(http.StatusForbidden, "bad_request", fmt.Sprintf("%s only runs on the coordinator's machine", req.Op))
+		return
+	}
+	d.notePeer(node, r.RemoteAddr)
+	if to := d.MovedTo(); to != "" && req.Op != OpSync {
+		fail(http.StatusMisdirectedRequest, "moved", to)
 		return
 	}
 	if req.Op == OpSync && (req.Sync == nil || req.Sync.Node.ID != node) {

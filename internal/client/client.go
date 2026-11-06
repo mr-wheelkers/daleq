@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/blob"
@@ -45,9 +46,24 @@ type Client struct {
 
 // Remote is a coordinator on another machine.
 type Remote struct {
-	Addr string // host:port
+	mu   sync.Mutex
+	addr string // host:port
 	TLS  *tls.Config
 	http *http.Client
+}
+
+// Addr is where the coordinator is.
+func (r *Remote) Addr() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.addr
+}
+
+// SetAddr points at a coordinator that moved.
+func (r *Remote) SetAddr(a string) {
+	r.mu.Lock()
+	r.addr = a
+	r.mu.Unlock()
 }
 
 // ForHome is the client for a daleq home: over the local socket, or to the coordinator when this home joined a
@@ -72,7 +88,7 @@ func ForHome(p store.Paths, autoStart bool) (Client, error) {
 
 // NewRemote is a coordinator at addr reached with tlsCfg.
 func NewRemote(addr string, tlsCfg *tls.Config) *Remote {
-	return &Remote{Addr: addr, TLS: tlsCfg, http: &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg,
+	return &Remote{addr: addr, TLS: tlsCfg, http: &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg,
 		ForceAttemptHTTP2: true, DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext, MaxIdleConnsPerHost: 4}}}
 }
 
@@ -133,6 +149,17 @@ func (c Client) Call(req server.Request) (server.Response, error) {
 		}
 		return res, err
 	}
+	if !res.OK && res.Code == "moved" && c.Remote != nil && res.Error != "" && res.Error != c.Remote.Addr() {
+		// The coordinator role moved: follow it, and remember it for the next call.
+		c.Remote.SetAddr(res.Error)
+		if cfg, err := cluster.Load(c.Paths); err == nil && cfg.Role == cluster.Node {
+			cfg.Coordinator = res.Error
+			_ = cluster.Save(c.Paths, cfg)
+		}
+		if res, err = c.send(req); err != nil {
+			return res, err
+		}
+	}
 	if !res.OK {
 		return res, &Error{Code: res.Code, Msg: res.Error}
 	}
@@ -171,7 +198,7 @@ func (c Client) sendHTTPS(req server.Request) (server.Response, error) {
 	body, _ := json.Marshal(req)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second+time.Duration(req.MaxWaitSec*float64(time.Second)))
 	defer cancel()
-	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+r.Addr+"/v1/rpc", bytes.NewReader(body))
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+r.Addr()+"/v1/rpc", bytes.NewReader(body))
 	if err != nil {
 		return res, err
 	}
@@ -336,7 +363,7 @@ func (c Client) attachSnapshot(j *model.Request) error {
 
 // putBlob uploads a blob to the coordinator unless it has it already.
 func (r *Remote) putBlob(store blob.Store, sha string) error {
-	url := "https://" + r.Addr + "/v1/blobs/" + sha
+	url := "https://" + r.Addr() + "/v1/blobs/" + sha
 	head, err := http.NewRequest(http.MethodHead, url, nil)
 	if err != nil {
 		return err
@@ -373,7 +400,7 @@ func (c Client) Blob(sha string) (io.ReadCloser, error) {
 	if c.Remote == nil {
 		return blob.In(c.Paths.Root).Open(sha)
 	}
-	res, err := c.Remote.http.Get("https://" + c.Remote.Addr + "/v1/blobs/" + sha)
+	res, err := c.Remote.http.Get("https://" + c.Remote.Addr() + "/v1/blobs/" + sha)
 	if err != nil {
 		return nil, err
 	}

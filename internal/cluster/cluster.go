@@ -144,6 +144,9 @@ func Init(p store.Paths, nodeID, listen, advertise string) (Config, error) {
 }
 
 // issueServer signs a serving certificate for the coordinator with the cluster CA.
+// IssueServer (re)makes the coordinator's serving certificate; it needs the CA key.
+func IssueServer(p store.Paths, nodeID string) error { return issueServer(p, nodeID) }
+
 func issueServer(p store.Paths, nodeID string) error {
 	ca, caKey, err := loadCA(p)
 	if err != nil {
@@ -578,3 +581,63 @@ func Join(paths store.Paths, addr, token, fingerprint, id string) error {
 	}
 	return CompleteJoin(paths, jr, id, addr, fingerprint)
 }
+
+// IssueNode signs a client certificate for this home's own node with the CA key it holds: a coordinator that
+// hands its role on becomes a node of the new one without joining again.
+func IssueNode(p store.Paths, nodeID string) error {
+	ca, caKey, err := loadCA(p)
+	if err != nil {
+		return err
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial(), Subject: pkix.Name{CommonName: nodeID},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().AddDate(10, 0, 0),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &key.PublicKey, caKey)
+	if err != nil {
+		return err
+	}
+	if err := writeCert(file(p, "node.pem"), der); err != nil {
+		return err
+	}
+	return writeKey(file(p, "node.key"), key)
+}
+
+// InstallCAKey puts a backed-up CA key (from backup-ca) into this home, after checking it belongs to its CA.
+func InstallCAKey(p store.Paths, keyFile string) error {
+	key, err := readKey(keyFile)
+	if err != nil {
+		return err
+	}
+	ca, err := readCert(file(p, "ca.pem"))
+	if err != nil {
+		return err
+	}
+	pub, ok := ca.PublicKey.(*ecdsa.PublicKey)
+	if !ok || !pub.Equal(&key.PublicKey) {
+		return errors.New("that key is not this cluster's CA key")
+	}
+	return writeKey(file(p, "ca.key"), key)
+}
+
+// Peers are addresses where a coordinator of this cluster may be found: every member's, as the coordinator saw
+// them. A node whose coordinator went quiet tries them; only a certificate the cluster CA signed for serving
+// answers, so a wrong address costs nothing.
+func SavePeers(p store.Paths, addrs []string) error {
+	return store.WriteJSON(file(p, "peers.json"), addrs)
+}
+
+// LoadPeers reads the saved peers.
+func LoadPeers(p store.Paths) []string {
+	var out []string
+	_ = store.ReadJSON(file(p, "peers.json"), &out)
+	return out
+}
+
+// StateFile is where a node keeps the coordinator's last state snapshot (for move-coordinator --force).
+func StateFile(p store.Paths) string { return file(p, "state.tgz") }

@@ -150,3 +150,89 @@ func Unpack(r io.Reader, dest string) (int, error) {
 		}
 	}
 }
+
+// PackPaths writes every file matching any of the patterns (relative to root) into one stream; patterns that
+// match nothing are skipped.
+func PackPaths(w io.Writer, root string, patterns []string) (int, error) {
+	gz := gzip.NewWriter(w)
+	tw := tar.NewWriter(gz)
+	files := 0
+	for _, pattern := range patterns {
+		matches, err := filepath.Glob(filepath.Join(root, pattern))
+		if err != nil {
+			return files, err
+		}
+		for _, m := range matches {
+			info, err := os.Lstat(m)
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			rel, err := filepath.Rel(root, m)
+			if err != nil {
+				return files, err
+			}
+			hdr, err := tar.FileInfoHeader(info, "")
+			if err != nil {
+				return files, err
+			}
+			hdr.Name, hdr.Uname, hdr.Gname = filepath.ToSlash(rel), "", ""
+			f, err := os.Open(m)
+			if err != nil {
+				continue // gone since the glob (a rotated log segment)
+			}
+			if err := tw.WriteHeader(hdr); err != nil {
+				f.Close()
+				return files, err
+			}
+			_, err = io.CopyN(tw, f, hdr.Size)
+			f.Close()
+			if err != nil {
+				return files, err
+			}
+			files++
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return files, err
+	}
+	return files, gz.Close()
+}
+
+// UnpackFilter is Unpack with a say on each entry: keep(name) decides whether it is written.
+func UnpackFilter(r io.Reader, dest string, keep func(name string) bool) (int, error) {
+	gz, err := gzip.NewReader(r)
+	if err != nil {
+		return 0, err
+	}
+	defer gz.Close()
+	pr, pw := io.Pipe()
+	go func() {
+		tr := tar.NewReader(gz)
+		zw := gzip.NewWriter(pw)
+		tw := tar.NewWriter(zw)
+		var werr error
+		for werr == nil {
+			hdr, err := tr.Next()
+			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					werr = err
+				}
+				break
+			}
+			if !keep(hdr.Name) {
+				continue
+			}
+			if werr = tw.WriteHeader(hdr); werr == nil {
+				_, werr = io.Copy(tw, tr)
+			}
+		}
+		if werr == nil {
+			werr = tw.Close()
+		}
+		if werr == nil {
+			werr = zw.Close()
+		}
+		pw.CloseWithError(werr)
+	}()
+	return Unpack(pr, dest)
+}

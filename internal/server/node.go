@@ -92,6 +92,23 @@ type LogPiece struct {
 type SyncRequest struct {
 	Node    NodeInfo     `json:"node"`
 	Reports []NodeReport `json:"reports,omitempty"`
+	// Running lists the jobs this node runs, from its own job directories: a coordinator that has just taken
+	// over (or rebuilt its state) adopts them.
+	Running []RunningJob `json:"running,omitempty"`
+}
+
+// RunningJob is a job a node runs, as it knows it.
+type RunningJob struct {
+	ID        string    `json:"id"`
+	StartedAt time.Time `json:"started_at"`
+	Cmd       string    `json:"cmd,omitempty"`
+	Cwd       string    `json:"cwd,omitempty"`
+}
+
+// Promote hands the coordinator role to the node that gets it: the state to start from, and where to listen.
+type Promote struct {
+	Blob      string `json:"blob"`
+	Advertise string `json:"advertise"`
 }
 
 // StartOrder tells a node to run a job.
@@ -120,6 +137,11 @@ type SyncResponse struct {
 	OrphanGraceSec int          `json:"orphan_grace_sec"`
 	Home           string       `json:"home,omitempty"`        // the coordinator's home id
 	RetainDays     int          `json:"retain_days,omitempty"` // own-home nodes prune finished job dirs after this
+	// Moving the coordinator (PLAN phase 4, step 5).
+	Redirect string   `json:"redirect,omitempty"` // the coordinator is now at this address
+	Promote  *Promote `json:"promote,omitempty"`  // this node becomes the coordinator
+	State    string   `json:"state,omitempty"`    // blob: the latest state snapshot, kept by nodes for --force
+	Peers    []string `json:"peers,omitempty"`    // where a coordinator of this cluster may be found
 }
 
 // NodeView is a node as `daleq nodes` shows it.
@@ -162,6 +184,11 @@ func (d *Daemon) Sync(req SyncRequest) SyncResponse {
 	defer d.mu.Unlock()
 	now := d.Now()
 	id := req.Node.ID
+	if d.move != nil && d.move.done {
+		// The role moved on: every node goes to the new coordinator, which has the state.
+		return SyncResponse{LeaseSec: d.Config.LeaseSec, OrphanGraceSec: d.Config.OrphanGraceSec, Home: d.homeID,
+			Redirect: d.move.advertise}
+	}
 	n := d.nodes[id]
 	if n == nil {
 		n = &nodeState{}
@@ -177,6 +204,7 @@ func (d *Daemon) Sync(req SyncRequest) SyncResponse {
 	}
 
 	own := req.Node.Home != "" && req.Node.Home != d.homeID // no id: a node from before homes had ids, sharing ours
+	d.adoptLocked(id, req.Running, now)
 	for _, r := range req.Reports {
 		j := d.jobs[r.ID]
 		if j == nil || j.Node != id || (j.State != model.Running && j.State != model.Ready) {
@@ -198,7 +226,10 @@ func (d *Daemon) Sync(req SyncRequest) SyncResponse {
 	d.scheduleLocked()
 
 	res := SyncResponse{LeaseSec: d.Config.LeaseSec, OrphanGraceSec: d.Config.OrphanGraceSec, Home: d.homeID,
-		RetainDays: d.Config.RetainDays}
+		RetainDays: d.Config.RetainDays, State: d.stateBlob, Peers: d.peersLocked()}
+	if d.move != nil && d.move.target == id && d.move.blob != "" {
+		res.Promote = &Promote{Blob: d.move.blob, Advertise: d.move.advertise}
+	}
 	for jid, o := range d.starts {
 		if j := d.jobs[jid]; j != nil && j.Node == id {
 			res.Start = append(res.Start, o)
@@ -406,6 +437,20 @@ type NodeAgent struct {
 	PluginConfig map[string]json.RawMessage
 	// ReportPools sends this node's plugin pools to the coordinator (a node on a machine of its own).
 	ReportPools bool
+	// Moving the coordinator: OnRedirect is told the new address, OnPromote that this node takes the role (it
+	// returns once it has the state, and the agent stops), OnState the latest state snapshot, OnPeers where a
+	// coordinator may be found, and OnSyncFailing how long syncs have been failing.
+	OnRedirect    func(addr string)
+	OnPromote     func(p Promote) error
+	OnState       func(sha string)
+	OnPeers       func(addrs []string)
+	OnSyncFailing func(since time.Duration)
+	// Promoted is closed when this node became the coordinator.
+	Promoted chan struct{}
+
+	failingSince  time.Time
+	lastInventory time.Time
+	lastState     string
 
 	detected   chan nodeCaps
 	lastDetect time.Time
@@ -458,6 +503,9 @@ func (a *NodeAgent) SyncOnce() bool {
 	if a.pids == nil {
 		a.pids, a.reported = map[string]int{}, map[string]bool{}
 	}
+	if a.Logf == nil {
+		a.Logf = func(string, ...any) {}
+	}
 	if a.Info.Home == "" {
 		a.Info.Home = a.Paths.HomeID()
 	}
@@ -466,8 +514,19 @@ func (a *NodeAgent) SyncOnce() bool {
 	a.collectPacked()
 	reports := append(a.pending, a.observe()...)
 	a.pending = nil
-	res, err := a.Coord.Sync(SyncRequest{Node: a.Info, Reports: reports})
+	req := SyncRequest{Node: a.Info, Reports: reports}
+	if time.Since(a.lastInventory) > 30*time.Second {
+		a.lastInventory = time.Now()
+		req.Running = a.inventory()
+	}
+	res, err := a.Coord.Sync(req)
 	if err != nil {
+		if a.failingSince.IsZero() {
+			a.failingSince = time.Now()
+		}
+		if a.OnSyncFailing != nil {
+			a.OnSyncFailing(time.Since(a.failingSince))
+		}
 		a.Logf("node %s: sync failed: %v", a.Info.ID, err)
 		for _, r := range reports {
 			if r.Launch != nil {
@@ -476,6 +535,37 @@ func (a *NodeAgent) SyncOnce() bool {
 			delete(a.reported, r.ID)
 		}
 		return false
+	}
+	a.failingSince = time.Time{}
+	if res.Redirect != "" {
+		a.Logf("node %s: the coordinator moved to %s", a.Info.ID, res.Redirect)
+		a.Retarget()
+		for _, r := range reports {
+			if r.Launch != nil {
+				a.pending = append(a.pending, r)
+			}
+		}
+		if a.OnRedirect != nil {
+			a.OnRedirect(res.Redirect)
+		}
+		return false
+	}
+	if res.Promote != nil && a.OnPromote != nil {
+		a.Logf("node %s: taking over as coordinator", a.Info.ID)
+		if err := a.OnPromote(*res.Promote); err != nil {
+			a.Logf("node %s: could not take over: %v", a.Info.ID, err)
+		} else if a.Promoted != nil {
+			close(a.Promoted)
+			a.OnPromote = nil
+		}
+		return false
+	}
+	if res.State != "" && res.State != a.lastState && a.OnState != nil {
+		a.lastState = res.State
+		go a.OnState(res.State)
+	}
+	if len(res.Peers) > 0 && a.OnPeers != nil {
+		a.OnPeers(res.Peers)
 	}
 	a.held = res.Held
 	a.grace = time.Duration(res.OrphanGraceSec) * time.Second
@@ -569,6 +659,43 @@ func localPools(cfg map[string]json.RawMessage, logf func(string, ...any)) []Nod
 			}
 			out = append(out, np)
 		}
+	}
+	return out
+}
+
+// Retarget is called when this node starts talking to another coordinator: outcomes already reported go again
+// (the new one may not have them) and the jobs it runs go with the next sync.
+func (a *NodeAgent) Retarget() {
+	a.reported = map[string]bool{}
+	a.lastInventory = time.Time{}
+	a.held = nil
+}
+
+// inventory lists the jobs this node runs, from its job directories: a spec here and a supervisor alive.
+func (a *NodeAgent) inventory() []RunningJob {
+	entries, err := os.ReadDir(a.Paths.Jobs())
+	if err != nil {
+		return nil
+	}
+	var out []RunningJob
+	for _, e := range entries {
+		id := e.Name()
+		if !e.IsDir() {
+			continue
+		}
+		var spec supervisor.Spec
+		if store.ReadJSON(a.Paths.Spec(id), &spec) != nil {
+			continue
+		}
+		st, ok, _ := a.Paths.ReadStatus(id)
+		if (ok && st.State.Terminal()) || (!proc.LockHeld(a.Paths.SupervisorLock(id)) && !a.preparing[id]) {
+			continue
+		}
+		started := time.Now()
+		if ok {
+			started = st.StartedAt
+		}
+		out = append(out, RunningJob{ID: id, StartedAt: started, Cmd: spec.Cmd, Cwd: spec.Cwd})
 	}
 	return out
 }

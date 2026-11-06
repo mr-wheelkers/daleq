@@ -1,0 +1,311 @@
+package server
+
+// Moving the coordinator (PLAN phase 4, step 5). Running jobs keep running throughout: they live under their
+// supervisors on their nodes, whoever coordinates.
+//
+// An orderly move (`daleq cluster move-coordinator NODE`): the old coordinator stops starting jobs and refuses
+// submits, writes a full state snapshot (job records, pools, log mirrors, the cluster CA and its key) as a blob,
+// and hands it to the target in its next sync answer (Promote). Once the target has fetched it, the old
+// coordinator answers every node with Redirect and turns itself into a node of the new one. Nodes report the jobs
+// they run from their own job directories (SyncRequest.Running) and resend outcomes, so nothing that finished
+// during the move is lost.
+//
+// For the coordinator being gone for good, every coordinator pushes a smaller state snapshot (no logs, no CA key)
+// to all nodes every few minutes, with the addresses of all members (Peers). `move-coordinator NODE --force` on a
+// node rebuilds a coordinator from its last snapshot and a backed-up CA key; nodes whose coordinator went quiet
+// try the peers, and only a certificate the cluster CA signed for serving answers.
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/mr-wheelkers/daleq/internal/blob"
+	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/pack"
+	"github.com/mr-wheelkers/daleq/internal/store"
+)
+
+type moveState struct {
+	target    string
+	advertise string
+	blob      string
+	done      bool // the target fetched the state: everyone is redirected
+}
+
+// MoveRequest asks the coordinator to hand its role to a node.
+type MoveRequest struct {
+	Node      string `json:"node"`
+	Advertise string `json:"advertise,omitempty"` // host:port the new coordinator is reached at (default: its hostname, same port)
+}
+
+// StatePatterns are the files of a coordinator's state, relative to its home.
+func StatePatterns(full bool) []string {
+	p := []string{"jobs/*/job.json", "pools.json", "cluster/ca.pem", "cluster/tokens.json", "cluster/denied.json"}
+	if full {
+		p = append(p, "cluster/ca.key", "jobs/*/output.log", "jobs/*/output.*.seg", "jobs/*/result.json")
+	}
+	return p
+}
+
+// buildState writes a state snapshot into the blob store and returns its sha.
+func (d *Daemon) buildState(full bool) (string, error) {
+	store := blob.In(d.Paths.Root)
+	if err := os.MkdirAll(store.Root, 0o755); err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(store.Root, ".state-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := pack.PackPaths(tmp, d.Paths.Root, StatePatterns(full)); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	tmp.Close()
+	sha, _, err := store.PutFile(tmp.Name())
+	return sha, err
+}
+
+// StartMove hands the coordinator role to a node: no new starts or submits from now on, and a full state
+// snapshot for the target, which it gets with its next sync.
+func (d *Daemon) StartMove(r MoveRequest, listenPort string) error {
+	d.mu.Lock()
+	n := d.nodes[r.Node]
+	switch {
+	case d.move != nil:
+		d.mu.Unlock()
+		return fmt.Errorf("%w: already moving to %s", ErrBadRequest, d.move.target)
+	case r.Node == d.NodeID:
+		d.mu.Unlock()
+		return fmt.Errorf("%w: %s is this coordinator", ErrBadRequest, r.Node)
+	case n == nil || n.lost:
+		d.mu.Unlock()
+		return fmt.Errorf("%w: node %s is not reporting (daleq nodes)", ErrBadRequest, r.Node)
+	case n.info.Home == "" || n.info.Home == d.homeID:
+		d.mu.Unlock()
+		return fmt.Errorf("%w: node %s shares this home; move to a node on another machine", ErrBadRequest, r.Node)
+	}
+	adv := r.Advertise
+	if adv == "" {
+		host := n.info.Hostname
+		if a := d.peerAddrs[r.Node]; a != "" {
+			host = a
+		}
+		adv = net.JoinHostPort(host, listenPort)
+	}
+	d.move = &moveState{target: r.Node, advertise: adv}
+	d.Logf("handing the coordinator role to %s (%s): no new starts", r.Node, adv)
+	d.mu.Unlock()
+
+	sha, err := d.buildState(true)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err != nil {
+		d.move = nil
+		return fmt.Errorf("state snapshot: %w", err)
+	}
+	d.move.blob = sha
+	d.notifyLocked()
+	return nil
+}
+
+// blobFetched notes that someone fetched a blob; when it is the move's state, the move is done.
+func (d *Daemon) blobFetched(sha string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.move == nil || d.move.done || d.move.blob != sha {
+		return
+	}
+	d.move.done = true
+	d.Logf("%s took over as coordinator (%s); redirecting nodes, then becoming a node", d.move.target, d.move.advertise)
+	go func() {
+		// Give the other nodes a few syncs to hear the redirect before this daemon turns into a node.
+		time.Sleep(max(10*time.Second, 3*time.Duration(d.Config.PollMillis)*time.Millisecond))
+		close(d.demote)
+	}()
+}
+
+// Demoted is closed once this daemon handed its role on: its owner restarts it as a node of the new coordinator.
+func (d *Daemon) Demoted() <-chan struct{} { return d.demote }
+
+// MovedTo is the new coordinator's address, once the role moved.
+func (d *Daemon) MovedTo() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.move == nil || !d.move.done {
+		return ""
+	}
+	return d.move.advertise
+}
+
+// moving reports a move in progress (for refusing submits).
+func (d *Daemon) movingLocked() string {
+	if d.move == nil {
+		return ""
+	}
+	return d.move.target
+}
+
+// adoptLocked takes the jobs a node says it runs: a coordinator that just took over knows them from the state as
+// running (nothing to do) or as queued (its start order went out before the snapshot); one rebuilt from an older
+// snapshot may not know them at all.
+func (d *Daemon) adoptLocked(node string, running []RunningJob, now time.Time) {
+	for _, r := range running {
+		j := d.jobs[r.ID]
+		switch {
+		case j == nil:
+			d.seq++
+			t := r.StartedAt.UTC()
+			j = &model.Job{Schema: model.SchemaVersion, ID: r.ID, Seq: d.seq, Key: "-",
+				Request: model.Request{Cmd: r.Cmd, Cwd: r.Cwd, Kind: model.CPU, Weight: 1, Prepared: true},
+				State:   model.Running, SubmittedAt: t, StartedAt: &t, Node: node}
+			j.AddEvent(now, "adopted from node %s (not in this coordinator's records)", node)
+			d.jobs[j.ID] = j
+			_ = os.MkdirAll(d.Paths.JobDir(j.ID), 0o755)
+		case j.State == model.Queued:
+			t := r.StartedAt.UTC()
+			j.State, j.StartedAt, j.Node = model.Running, &t, node
+			j.AddEvent(now, "adopted from node %s", node)
+		default:
+			continue
+		}
+		d.saveLocked(j)
+		d.notifyLocked()
+	}
+}
+
+// notePeer records where a node's calls come from.
+func (d *Daemon) notePeer(node, remoteAddr string) {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil || host == "" {
+		return
+	}
+	d.mu.Lock()
+	d.peerAddrs[node] = host
+	d.mu.Unlock()
+}
+
+// peersLocked lists every member's address with the cluster port, for nodes to look for a new coordinator.
+func (d *Daemon) peersLocked() []string {
+	if d.ClusterPort == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(host string) {
+		if host == "" || seen[host] {
+			return
+		}
+		seen[host] = true
+		out = append(out, net.JoinHostPort(host, d.ClusterPort))
+	}
+	for id, n := range d.nodes {
+		add(d.peerAddrs[id])
+		add(n.info.Hostname)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// refreshStateLocked rebuilds the state snapshot nodes keep, at most every StateEvery.
+func (d *Daemon) refreshState() {
+	d.mu.Lock()
+	due := d.ClusterPort != "" && d.move == nil && time.Since(d.stateAt) > time.Duration(d.Config.StateEverySec)*time.Second
+	if due {
+		d.stateAt = time.Now()
+	}
+	d.mu.Unlock()
+	if !due {
+		return
+	}
+	sha, err := d.buildState(false)
+	if err != nil {
+		d.Logf("state snapshot: %v", err)
+		return
+	}
+	d.mu.Lock()
+	d.stateBlob = sha
+	d.mu.Unlock()
+}
+
+// StateEvery is how often a coordinator in a cluster refreshes the state snapshot its nodes keep.
+var StateEvery = 5 * time.Minute
+
+// TakeOver turns this home into a coordinator from a state snapshot (the stream of a state blob): job records,
+// pools, the cluster CA. Files of jobs that run in this home (their spec.json is here) keep their own output;
+// only their records come from the snapshot.
+func TakeOver(p store.Paths, state *os.File) error {
+	local := func(name string) bool { // jobs/<id>/... of a job this home runs
+		parts := strings.SplitN(name, "/", 3)
+		if len(parts) < 3 || parts[0] != "jobs" {
+			return false
+		}
+		_, err := os.Stat(p.Spec(parts[1]))
+		return err == nil
+	}
+	_, err := pack.UnpackFilter(state, p.Root, func(name string) bool {
+		switch {
+		case strings.HasSuffix(name, "/job.json"), name == "pools.json":
+			return true
+		case strings.HasPrefix(name, "cluster/"):
+			base := filepath.Base(name)
+			return base == "ca.pem" || base == "ca.key" || base == "tokens.json" || base == "denied.json"
+		case strings.HasPrefix(name, "jobs/"):
+			return !local(name)
+		}
+		return false
+	})
+	return err
+}
+
+// rekeyPools fixes pool keys after the coordinator role moved: a pool is keyed by its bare name on the
+// coordinator's own node and name@node elsewhere, so the same pool has another key under a new coordinator.
+// Slot references in active jobs follow.
+func (d *Daemon) rekeyPools(saved map[string]*Pool) map[string]*Pool {
+	out := map[string]*Pool{}
+	remap := map[string]string{}
+	for key, p := range saved {
+		name, node := p.Name, p.Node
+		if name == "" {
+			name, node, _ = strings.Cut(key, "@")
+		}
+		if node == "" {
+			node = d.NodeID
+		}
+		p.Name, p.Node = name, node
+		nk := d.poolKey(node, name)
+		out[nk] = p
+		if nk != key {
+			remap[key] = nk
+		}
+	}
+	if len(remap) == 0 {
+		return out
+	}
+	for _, j := range d.jobs {
+		if !j.State.Active() {
+			continue
+		}
+		changed := false
+		for i, sl := range j.Slots {
+			if nk, ok := remap[sl.Pool]; ok {
+				j.Slots[i].Pool, changed = nk, true
+			}
+		}
+		if h := j.Request.HealSlot; h != nil {
+			if nk, ok := remap[h.Pool]; ok {
+				h.Pool, changed = nk, true
+			}
+		}
+		if changed {
+			d.saveLocked(j)
+		}
+	}
+	return out
+}

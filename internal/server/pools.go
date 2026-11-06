@@ -49,6 +49,7 @@ func (d *Daemon) poolsFile() string { return filepath.Join(d.Paths.Root, "pools.
 func (d *Daemon) initPools() {
 	saved := map[string]*Pool{}
 	_ = store.ReadJSON(d.poolsFile(), &saved)
+	saved = d.rekeyPools(saved) // keys are relative to the coordinator, which may have changed
 	d.savedPools = saved
 	d.pools = map[string]*Pool{}
 	for key, p := range saved { // pools of other nodes come back as those nodes report; until then, as they were
