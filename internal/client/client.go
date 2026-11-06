@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/cluster"
 	"github.com/mr-wheelkers/daleq/internal/fingerprint"
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/pack"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/server"
 	"github.com/mr-wheelkers/daleq/internal/snapshot"
@@ -288,6 +290,14 @@ type Coordinator struct{ Client Client }
 // Blob opens a blob of the coordinator's store.
 func (c Coordinator) Blob(sha string) (io.ReadCloser, error) { return c.Client.Blob(sha) }
 
+// PutBlob hands the coordinator a blob of the node's store.
+func (c Coordinator) PutBlob(store blob.Store, sha string) error {
+	if c.Client.Remote != nil {
+		return c.Client.Remote.putBlob(store, sha)
+	}
+	return server.CopyBlob(store, blob.In(c.Client.Paths.Root), sha)
+}
+
 func (c Coordinator) Sync(r server.SyncRequest) (server.SyncResponse, error) {
 	res, err := c.Client.Call(server.Request{Op: server.OpSync, Sync: &r})
 	if err != nil {
@@ -392,4 +402,47 @@ func prepareHere(j model.Request) (model.Request, error) {
 	j.SourceFingerprint = fingerprint.Of(j.Cwd)
 	j.Prepared = true
 	return j, nil
+}
+
+// Fetched is an output Fetch unpacked.
+type Fetched struct {
+	Name  string `json:"name"`
+	Dest  string `json:"dest"`
+	Files int    `json:"files"`
+}
+
+// Fetch unpacks a finished job's kept outputs (all, or the one named) into dest.
+func (c Client) Fetch(ref, name, dest string) ([]Fetched, error) {
+	res, err := c.Call(server.Request{Op: server.OpStatus, Ref: ref})
+	if err != nil {
+		return nil, err
+	}
+	v := res.Job
+	if len(v.Outputs) == 0 {
+		return nil, fmt.Errorf("job %s kept no outputs (%s; declare them with --output)", v.ID, v.State)
+	}
+	names := make([]string, 0, len(v.Outputs))
+	for n := range v.Outputs {
+		if name == "" || n == name {
+			names = append(names, n)
+		}
+	}
+	if len(names) == 0 {
+		return nil, fmt.Errorf("job %s has no output %q", v.ID, name)
+	}
+	sort.Strings(names)
+	var out []Fetched
+	for _, n := range names {
+		rc, err := c.Blob(v.Outputs[n].Blob)
+		if err != nil {
+			return out, fmt.Errorf("output %s: %w", n, err)
+		}
+		files, err := pack.Unpack(rc, dest)
+		rc.Close()
+		if err != nil {
+			return out, fmt.Errorf("output %s: %w", n, err)
+		}
+		out = append(out, Fetched{Name: n, Dest: dest, Files: files})
+	}
+	return out, nil
 }

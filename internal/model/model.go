@@ -112,6 +112,13 @@ type Request struct {
 	Snapshot *Snapshot `json:"snapshot,omitempty"`
 	Here     bool      `json:"here,omitempty"`
 
+	// Pipelines: Outputs are paths (or globs) relative to the cwd kept when the job succeeds; Inputs are other
+	// jobs' outputs unpacked into the cwd before it starts; After holds it until those jobs succeed (a failed
+	// one cancels it). Inputs imply After.
+	Outputs []string `json:"outputs,omitempty"`
+	Inputs  []Input  `json:"inputs,omitempty"`
+	After   []string `json:"after,omitempty"`
+
 	// Placement (PLAN phase 4). Plugins add their own in Prepare (iOS: darwin + ios-sim).
 	OS       string   `json:"os,omitempty"`        // e.g. darwin, linux, windows
 	Arch     string   `json:"arch,omitempty"`      // e.g. arm64, amd64
@@ -170,26 +177,27 @@ type Event struct {
 
 // Job is a request plus everything that happened to it.
 type Job struct {
-	Schema          int             `json:"schema"`
-	ID              string          `json:"id"`
-	Seq             int64           `json:"seq"`
-	Key             string          `json:"key"`
-	Fingerprint     string          `json:"fingerprint,omitempty"`
-	Request         Request         `json:"request"`
-	State           State           `json:"state"`
-	SubmittedAt     time.Time       `json:"submitted_at"`
-	StartedAt       *time.Time      `json:"started_at,omitempty"`
-	ReadyAt         *time.Time      `json:"ready_at,omitempty"`
-	FinishedAt      *time.Time      `json:"finished_at,omitempty"`
-	ExitCode        *int            `json:"exit_code,omitempty"`
-	KillReason      string          `json:"kill_reason,omitempty"`
-	SupervisorPID   int             `json:"supervisor_pid,omitempty"`
-	CancelRequested bool            `json:"cancel_requested,omitempty"`
-	Node            string          `json:"node,omitempty"` // the node it was started on
-	Notify          *NotifyState    `json:"notify,omitempty"`
-	Slots           []SlotRef       `json:"slots,omitempty"`  // leased while running
-	Result          json.RawMessage `json:"result,omitempty"` // a plugin job's result
-	Events          []Event         `json:"events"`
+	Schema          int               `json:"schema"`
+	ID              string            `json:"id"`
+	Seq             int64             `json:"seq"`
+	Key             string            `json:"key"`
+	Fingerprint     string            `json:"fingerprint,omitempty"`
+	Request         Request           `json:"request"`
+	State           State             `json:"state"`
+	SubmittedAt     time.Time         `json:"submitted_at"`
+	StartedAt       *time.Time        `json:"started_at,omitempty"`
+	ReadyAt         *time.Time        `json:"ready_at,omitempty"`
+	FinishedAt      *time.Time        `json:"finished_at,omitempty"`
+	ExitCode        *int              `json:"exit_code,omitempty"`
+	KillReason      string            `json:"kill_reason,omitempty"`
+	SupervisorPID   int               `json:"supervisor_pid,omitempty"`
+	CancelRequested bool              `json:"cancel_requested,omitempty"`
+	Node            string            `json:"node,omitempty"` // the node it was started on
+	Notify          *NotifyState      `json:"notify,omitempty"`
+	Slots           []SlotRef         `json:"slots,omitempty"`   // leased while running
+	Result          json.RawMessage   `json:"result,omitempty"`  // a plugin job's result
+	Outputs         map[string]Output `json:"outputs,omitempty"` // declared outputs, kept as blobs
+	Events          []Event           `json:"events"`
 }
 
 // AddEvent appends a timestamped history line.
@@ -277,4 +285,18 @@ func (s *Snapshot) Blobs() []string {
 		}
 	}
 	return out
+}
+
+// Input is another job's output a job starts with.
+type Input struct {
+	Job  string `json:"job"`          // job id (refs are resolved at submit)
+	Name string `json:"name"`         // the output, as the upstream job declared it
+	As   string `json:"as,omitempty"` // directory under the cwd to unpack into (default ".")
+}
+
+// Output is a kept output of a finished job.
+type Output struct {
+	Blob  string `json:"blob"`
+	Size  int64  `json:"size"`
+	Files int    `json:"files"`
 }
