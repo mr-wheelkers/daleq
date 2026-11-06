@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/store"
 )
 
@@ -210,5 +211,28 @@ func TestLogCapKeepsHeadAndTail(t *testing.T) {
 	}
 	if tail := p.TailLines("j", 2); tail != "line 19999\ndone-marker" {
 		t.Fatalf("tail %q", tail)
+	}
+}
+
+func TestSupervisorWaitsOutABriefLockProbe(t *testing.T) {
+	p := store.Paths{Root: t.TempDir()}
+	if err := p.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteJSON(p.Spec("j"), Spec{Cmd: "echo ok", Cwd: t.TempDir(), TimeoutSec: 30}); err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(p.JobDir("j"), 0o755)
+	// A liveness probe holds the lock just as the supervisor starts.
+	release, err := proc.HoldLock(p.SupervisorLock("j"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { time.Sleep(100 * time.Millisecond); release() }()
+	if err := Run(p, "j", fast()); err != nil {
+		t.Fatal(err)
+	}
+	if st, ok, _ := p.ReadStatus("j"); !ok || st.State != model.Succeeded {
+		t.Fatalf("%+v", st)
 	}
 }

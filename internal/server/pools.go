@@ -20,7 +20,8 @@ import (
 // Slot is one resource of a pool, as the daemon tracks it.
 type Slot struct {
 	State    plugin.SlotState `json:"state"`
-	Job      string           `json:"job,omitempty"` // the job using or healing it
+	Job      string           `json:"job,omitempty"`   // the job using or healing it
+	Lease    *Lease           `json:"lease,omitempty"` // the agent holding it (state busy, no job)
 	Failures int              `json:"failures,omitempty"`
 	Note     string           `json:"note,omitempty"`
 }
@@ -30,6 +31,7 @@ type Pool struct {
 	Plugin string   `json:"plugin"`
 	IDs    []string `json:"ids,omitempty"` // external slot ids, when the plugin names its slots
 	Slots  []*Slot  `json:"slots"`
+	Recent []*Lease `json:"recent_leases,omitempty"` // the last few agent leases that ended
 }
 
 // HealAttempts before a slot is marked broken.
@@ -63,6 +65,9 @@ func (d *Daemon) initPools() {
 				pool.IDs = spec.IDs
 			}
 			old := saved[spec.Name]
+			if old != nil {
+				pool.Recent = old.Recent
+			}
 			for i := 0; i < spec.Size; i++ {
 				sl := &Slot{State: plugin.SlotReady}
 				if old != nil && i < len(old.Slots) && old.Slots[i] != nil {
@@ -78,6 +83,10 @@ func (d *Daemon) initPools() {
 			j := d.jobs[sl.Job]
 			switch sl.State {
 			case plugin.SlotBusy, plugin.SlotHeal:
+				if sl.Lease != nil && sl.State == plugin.SlotBusy {
+					continue // an agent's lease: it lapses on its own clock if the holder went quiet
+				}
+				sl.Lease = nil
 				if j == nil || !j.State.Active() {
 					sl.State, sl.Job = plugin.SlotDirty, ""
 				}
@@ -349,10 +358,19 @@ func (d *Daemon) Pools() map[string]Pool {
 	defer d.mu.Unlock()
 	out := map[string]Pool{}
 	for name, p := range d.pools {
+		now := d.Now().UTC()
 		cp := Pool{Plugin: p.Plugin, IDs: p.IDs}
 		for _, s := range p.Slots {
 			c := *s
+			if s.Lease != nil {
+				l := s.Lease.view(now)
+				c.Lease = &l
+			}
 			cp.Slots = append(cp.Slots, &c)
+		}
+		for _, l := range p.Recent {
+			v := d.endedViewLocked(l, now)
+			cp.Recent = append(cp.Recent, &v)
 		}
 		out[name] = cp
 	}
@@ -381,6 +399,10 @@ func (d *Daemon) ResetSlot(ref string) (map[string]Pool, error) {
 	}
 	sref := model.SlotRef{Pool: name, Index: idx}
 	sl := d.slot(sref)
+	if sl.Lease != nil {
+		d.mu.Unlock()
+		return nil, fmt.Errorf("%w: slot %s is leased by %s (lease %s; daleq release %s)", ErrBadRequest, sref, orUnknown(sl.Lease.Holder), sl.Lease.ID, sl.Lease.ID)
+	}
 	switch sl.State {
 	case plugin.SlotBusy, plugin.SlotHeal:
 		d.mu.Unlock()

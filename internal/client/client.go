@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/model"
@@ -21,6 +22,23 @@ import (
 type Client struct {
 	Paths     store.Paths
 	AutoStart bool // start `daleq serve` in the background when nobody answers
+	// Leases returns the agent leases this caller holds; every call carries them, which renews them. Without
+	// it, DALEQ_LEASE (lease ids, comma-separated) is carried.
+	Leases func() []string
+}
+
+// heldLeases is what a call carries to renew the caller's leases.
+func (c Client) heldLeases() []string {
+	if c.Leases != nil {
+		return c.Leases()
+	}
+	var out []string
+	for _, id := range strings.Split(os.Getenv("DALEQ_LEASE"), ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // ErrUnavailable means the daemon could not be reached (and could not be started).
@@ -29,6 +47,9 @@ var ErrUnavailable = errors.New("daleq daemon unavailable")
 // Call sends one request and returns the response. A response with ok=false becomes an error.
 func (c Client) Call(req server.Request) (server.Response, error) {
 	req.Schema = model.SchemaVersion
+	if req.Op != server.OpRenew && req.Op != server.OpSync {
+		req.Leases = append(req.Leases, c.heldLeases()...)
+	}
 	if req.Job != nil && req.Job.Path == "" {
 		j := *req.Job
 		j.Path = os.Getenv("PATH") // jobs run with the submitter's tools, not the daemon starter's
@@ -160,4 +181,18 @@ func (c Client) WaitFor(ref string, maxWait time.Duration, untilReady bool, prog
 		}
 		ref = v.ID
 	}
+}
+
+// Coordinator syncs a node with the daemon over the socket (server.Coordinator).
+type Coordinator struct{ Client Client }
+
+func (c Coordinator) Sync(r server.SyncRequest) (server.SyncResponse, error) {
+	res, err := c.Client.Call(server.Request{Op: server.OpSync, Sync: &r})
+	if err != nil {
+		return server.SyncResponse{}, err
+	}
+	if res.Sync == nil {
+		return server.SyncResponse{}, errors.New("node_sync: empty answer")
+	}
+	return *res.Sync, nil
 }

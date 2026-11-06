@@ -25,6 +25,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/server"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
+	"github.com/mr-wheelkers/daleq/internal/voice"
 )
 
 const usage = `daleq — run long commands for agents without blocking them
@@ -50,6 +51,19 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq cancel REF
   daleq pools [--json]               resource pools of plugins and the state of each slot
   daleq pools reset POOL/SLOT        heal a slot again (e.g. a broken one after you fixed it)
+  daleq lease POOL [--wait SEC] [--holder ID] [--note TEXT] [--ttl SEC] [--lapse SEC] [--max SEC] [--json]
+                                     lease a slot to yourself (interactive device work); prints the lease id and
+                                     DALEQ_SLOT_<POOL>=<slot id>. Your calls renew it: daleq lease renew ID, or any
+                                     daleq call with DALEQ_LEASE=ID. Quiet past --ttl (default 120s) queued jobs may
+                                     reclaim it; quiet past --lapse (900s) or held past --max (2h) it ends. Exit 75:
+                                     no slot free within --wait.
+  daleq release ID...                end a lease; the slot is healed before its next use
+  daleq leases [--json]              live leases and recent ones: holder, time held, time active, idle
+  daleq nodes [--json]               the nodes that run jobs and when each last synced
+  daleq top [--once] [--every SEC] [--recent N]
+                                     live panel: nodes, running and queued jobs, pools, recent outcomes
+                                     (Ctrl-C quits; one frame when stdout is not a terminal)
+  daleq node [--id ID]               run a node as its own process (for a daemon with no_local_node)
   daleq prune                        remove finished jobs older than retain_days
   daleq doctor                       check the install, the daemon and the Claude Code hook
   daleq mcp                          MCP server on stdio (for Claude Code); starts the daemon when needed
@@ -110,10 +124,22 @@ func run(args []string, stdout, stderr io.Writer) int {
 		code, err = cancel(cl, args[1:], stdout)
 	case "pools":
 		code, err = poolsCmd(cl, args[1:], stdout)
+	case "lease":
+		code, err = leaseCmd(cl, args[1:], stdout, stderr)
+	case "release":
+		code, err = releaseCmd(cl, args[1:], stdout)
+	case "leases":
+		code, err = leasesCmd(cl, args[1:], stdout)
+	case "nodes":
+		code, err = nodesCmd(cl, args[1:], stdout)
+	case "top":
+		code, err = topCmd(cl, args[1:], stdout)
+	case "node":
+		code, err = nodeCmd(paths, args[1:], stderr)
 	case "prune":
 		var res server.Response
 		if res, err = cl.Call(server.Request{Op: server.OpPrune}); err == nil {
-			fmt.Fprintf(stdout, "pruned %d job(s)\n", len(res.Pruned))
+			fmt.Fprintf(stdout, voice.Say("pruned %d job(s)\n", "%d JOBS HAVE BEEN PRUNED.\n"), len(res.Pruned))
 		}
 	case "mcp":
 		err = mcp.Serve(cl, os.Stdin, stdout)
@@ -127,12 +153,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "ping":
 		var res server.Response
 		if res, err = cl.Call(server.Request{Op: server.OpPing}); err == nil {
-			fmt.Fprintf(stdout, "daleq daemon %s at %s\n", res.Version, paths.Socket())
+			fmt.Fprintf(stdout, voice.Say("daleq daemon %s at %s\n", "DAEMON %s IS ACTIVE AT %s.\n"), res.Version, paths.Socket())
 		}
 	case "version", "--version":
 		fmt.Fprintf(stdout, "daleq %s (schema %d)\n", server.Version, model.SchemaVersion)
 	default:
-		err = usageError{"unknown command " + args[0]}
+		err = usageError{fmt.Sprintf(voice.Say("unknown command %s", "COMMAND %s IS UNKNOWN."), args[0])}
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "daleq: %v\n", err)
@@ -194,7 +220,7 @@ func serve(paths store.Paths, args []string, stderr io.Writer) (int, error) {
 		release, err = proc.HoldLock(paths.DaemonLock())
 	}
 	if errors.Is(err, proc.ErrLocked) {
-		return 4, fmt.Errorf("another daleq daemon is running for %s", paths.Root)
+		return 4, fmt.Errorf(voice.Say("another daleq daemon is running for %s", "ANOTHER DAEMON ALREADY CONTROLS %s."), paths.Root)
 	}
 	if err != nil {
 		return 4, fmt.Errorf("daemon lock: %w", err)
@@ -545,8 +571,13 @@ func describeState(v model.View) string {
 		return "queued"
 	case model.Running, model.Ready:
 		s := string(v.State)
-		if v.Phase != "" {
+		switch {
+		case v.Phase != "" && v.Progress != nil:
+			s += " (" + v.Phase + ", " + v.Progress.String() + ")"
+		case v.Phase != "":
 			s += " (" + v.Phase + ")"
+		case v.Progress != nil:
+			s += " (" + v.Progress.String() + ")"
 		}
 		if v.DurationSec != nil {
 			s += " " + dur(*v.DurationSec)

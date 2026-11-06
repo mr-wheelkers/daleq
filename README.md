@@ -12,7 +12,7 @@ daleq wait 20261104-102825-2af8           # pick it up again
 ```
 
 Claude Code sessions use it through MCP tools (`daleq_submit`, `daleq_wait`, `daleq_status`, `daleq_logs`,
-`daleq_cancel`, `daleq_list`). A PreToolUse hook turns away Bash commands that wait or never end and points the
+`daleq_cancel`, `daleq_list`, and `daleq_lease`/`daleq_release` for holding a device). A PreToolUse hook turns away Bash commands that wait or never end and points the
 agent to daleq.
 
 ## How it works
@@ -30,6 +30,12 @@ agent to daleq.
   job. Everything about the job lives in `jobs/<id>/`: `job.json` (the daemon's record and event history),
   `status.json` (the supervisor's), `output.log`. A restarted daemon reads them and carries on. A job whose
   supervisor vanished without an outcome becomes `orphaned`, and its leftover processes are killed.
+- **Coordinator and nodes.** Inside the daemon, the coordinator owns the queue and a node runs the jobs: it
+  launches supervisors, watches them and reports back through one `node_sync` call, which also renews its lease.
+  The daemon runs its own node in-process. With `"no_local_node": true` it only coordinates, and `daleq node`
+  runs a node as its own process. A node that stops syncing for `lease_sec` loses its running jobs (`orphaned`),
+  and `daleq nodes` lists the nodes and when each last synced. This is the first step towards one queue across
+  several machines (PLAN.md, phase 4); today every node shares the coordinator's home on one machine.
 - **Output cap.** A job's output is capped at `max_log_mb` (default 200). `output.log` keeps the first half and
   then stops growing; the rest goes to rolling `output.<offset>.seg` files, of which the newest quarter to half of
   the cap is kept. The middle is dropped. Log offsets always count the full output, so `daleq logs --offset` and
@@ -96,19 +102,32 @@ daleq list [--all] [--limit N]
 daleq wait REF [--max-wait SEC] [--until-ready]
 daleq logs REF [--tail N | --offset N] [--follow]
 daleq cancel REF
+daleq top [--once] [--every SEC] [--recent N]   # live panel: nodes, running/queued jobs, pools, recent outcomes
+daleq lease POOL [--wait SEC]        # take a device for yourself (below); daleq release ID gives it back
 daleq prune
 daleq service install|uninstall|status   # optional: keep the daemon always on (launchd agent / systemd user unit)
 ```
 
 Configuration lives in `config.json` in daleq's home. Every key is optional: `cpu_budget`, `io_slots`,
 `aging_minutes`, `starvation_minutes`, `max_timeout_sec`, `reuse_hours`, `retain_days` (7; finished jobs and their
-logs are pruned after this), `poll_millis`, `orphan_grace_sec`, `max_log_mb` (200 per job, keeping head and tail; `-1` = no
-cap), `plugins` (per-plugin settings, below).
+logs are pruned after this), `poll_millis`, `orphan_grace_sec`, `lease_sec` (30), `no_local_node`, `max_log_mb` (200 per
+job, keeping head and tail; `-1` = no cap), `lease_ttl_sec` (120), `lease_lapse_sec` (900), `lease_max_sec` (7200)
+(agent leases, below), `plugins` (per-plugin settings, below).
 
 Home is `$DALEQ_HOME`, else `~/Library/Application Support/daleq` (macOS), `$XDG_STATE_HOME/daleq` or
 `~/.local/state/daleq` (Linux), or `%LOCALAPPDATA%\daleq` (Windows). The socket is `daleq.sock` there, or
 `$DALEQ_SOCKET`; when the home path is too long for a unix socket (~104 bytes), daleq uses
 `/tmp/daleq-<uid>/<hash>.sock` in a directory only you can open.
+
+**Watching.** `daleq top` redraws a panel in place every second: each node's CPU and IO use, running jobs with
+their phase, progress counts, slots and how long they have been quiet, the queue in order, pool health (free, busy, healing,
+broken) and the last finished jobs. Ctrl-C quits. With `--once`, or when stdout is not a terminal, it prints one
+frame, for scripts and agents. It never starts a daemon; if none is running it says so and keeps retrying.
+`NO_COLOR` turns colour off.
+
+**Voice.** A few of daleq's sentences speak with a Dalek cadence: `[daleq …] timed out after 30m0s. PROCESS GROUP
+3145199 WILL BE TERMINATED.` Only a handful, and never data, JSON, MCP or hook output. `DALEQ_VOICE=plain` turns
+them back to ordinary prose (set it before the daemon starts; job logs follow the daemon's setting).
 
 **Always on (optional).** `daleq service install` registers the daemon as a launchd agent (macOS) or a systemd user
 unit (Linux) that runs `daleq serve --standby`: if a daemon started on demand is already running, the service waits
@@ -146,6 +165,12 @@ daleq pools                                                             # sim/1 
 daleq pools reset sim/2                                                 # heal a slot again after fixing it
 ```
 
+While it runs, `daleq status`, `wait`, `top` and the MCP summaries show real counts read from xcodebuild's
+output: `running (building, targets 2/3)`, then `running (testing, tests 37)`. Targets are those the build has
+reached out of its dependency graph; xcodebuild prints no test total up front, so tests count without one.
+Counts only, never percentages: a percentage sits at 99% for minutes and says nothing. Plugins report them with
+`env.Progress(label, done, total)` (total 0 = unknown), usually from an `ExecOptions.OnLine` callback.
+
 It reads `.simq.toml`. Configure it in `config.json`:
 
 ```json
@@ -165,6 +190,27 @@ loses its supervisor leaves its slot dirty, and the heal runs before anyone else
 after 30 s × failures, and three failures in a row mark the slot broken: `daleq doctor` reports it, queued jobs
 that can no longer be served fail with the reason, and `daleq pools reset phones/R5CT02` heals it again once you
 have fixed it.
+
+**Holding a device yourself.** Interactive work, such as screenshots or poking at a simulator's UI, is not one
+command, so an agent can lease a slot for itself instead of through a job (same machine only: the agent drives the
+device directly):
+
+```bash
+daleq lease sim --note "login screen screenshots"   # prints the lease id and DALEQ_SLOT_SIM=simq-2
+daleq lease renew lease-3f9a1c2e                    # or run any daleq command with DALEQ_LEASE=lease-3f9a1c2e
+daleq leases                                        # holder, time held, time active, idle, when it ends
+daleq release lease-3f9a1c2e                        # the slot is healed before anyone else gets it
+```
+
+The MCP server has the same as `daleq_lease` and `daleq_release`; every daleq tool call renews the leases taken
+through it, and they are released when the session ends. A lease is meant to be held only while it is used, so a
+holder that goes quiet loses it: after `--ttl` (120 s) without a call, a queued job that needs the pool may
+reclaim it; after `--lapse` (900 s) it ends anyway; and it ends after `--max` (2 h) however often it is renewed.
+A compacted, cooled-down or crashed session therefore never keeps a scarce device. However a lease ends, the slot
+is dirty and the plugin's heal runs before reuse. `daleq lease` exits 75 when no slot frees up within `--wait`.
+Each lease records its holder (`--holder`, default `$CLAUDE_SESSION_ID`), the time held and the time active
+(within the TTL of a holder's call); `daleq pools`, `daleq doctor` and `daleq top` show them, with the last few
+ended leases and why they ended. Leases survive daemon restarts with the rest of `pools.json`.
 
 ## Roadmap
 

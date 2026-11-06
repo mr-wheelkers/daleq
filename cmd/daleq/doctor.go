@@ -73,6 +73,18 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 				if sl.State == plugin.SlotBroken {
 					bad("pool slot %s/%d is broken after %d failed heals: %s (fix it, then: daleq pools reset %s/%d)", name, i+1, sl.Failures, sl.Note, name, i+1)
 				}
+				if l := sl.Lease; l != nil {
+					if l.Reclaim {
+						warn("lease %s on %s/%d: %s (queued jobs may reclaim it)", l.ID, name, i+1, leaseLine(*l))
+					} else {
+						ok("lease %s on %s/%d: %s", l.ID, name, i+1, leaseLine(*l))
+					}
+				}
+			}
+			for _, l := range p.Recent {
+				if strings.HasPrefix(l.End, "lapsed") || strings.HasPrefix(l.End, "expired") || strings.HasPrefix(l.End, "reclaimed") {
+					warn("lease %s on %s/%d: %s (holders should release what they no longer use: daleq release ID)", l.ID, l.Pool, l.Slot, leaseLine(*l))
+				}
 			}
 		}
 	}

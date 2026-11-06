@@ -1,0 +1,117 @@
+//go:build !windows
+
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mr-wheelkers/daleq/internal/server"
+	"github.com/mr-wheelkers/daleq/internal/store"
+	"github.com/mr-wheelkers/daleq/internal/supervisor"
+)
+
+// cliDaemon serves a daemon with a shell pool "phones" (slots p-a, p-b) for run() to talk to.
+func cliDaemon(t *testing.T) {
+	t.Helper()
+	root, err := os.MkdirTemp("", "tc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	t.Setenv("DALEQ_HOME", root)
+	t.Setenv("DALEQ_SOCKET", filepath.Join(root, "s.sock"))
+	t.Setenv("DALEQ_LEASE", "")
+	t.Setenv("CLAUDE_SESSION_ID", "sess-cli")
+	pools, _ := json.Marshal(map[string]any{"phones": map[string]any{"slots": []string{"p-a", "p-b"}, "heal": "true"}})
+	p := store.Paths{Root: root}
+	d, err := server.New(p, server.Config{PollMillis: 30, Plugins: map[string]json.RawMessage{"shell": pools}},
+		func(p store.Paths, id string) (int, error) {
+			go supervisor.Run(p, id, supervisor.Options{Tick: 20 * time.Millisecond, KillGrace: 200 * time.Millisecond, StatusEvery: 50 * time.Millisecond, DrainTimeout: time.Second})
+			return os.Getpid(), nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.SignalSupervisor = func(int) {}
+	l, err := d.Serve(p.Socket())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Start()
+	t.Cleanup(func() { l.Close(); d.Stop() })
+}
+
+func runCLI(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	code := run(args, &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+func TestLeaseCLI(t *testing.T) {
+	cliDaemon(t)
+	code, out, errOut := runCLI(t, "lease", "phones", "--note", "screenshots")
+	if code != 0 || !strings.Contains(out, "DALEQ_SLOT_PHONES=p-a\n") || !strings.Contains(out, "daleq release lease-") {
+		t.Fatalf("%d %q %q", code, out, errOut)
+	}
+	first := strings.TrimSuffix(strings.Fields(out)[1], ":")
+
+	code, out, _ = runCLI(t, "lease", "phones", "--json", "--ttl", "30")
+	var second server.Lease
+	if code != 0 || json.Unmarshal([]byte(out), &second) != nil || second.SlotID != "p-b" || second.TTLSec != 30 || second.Holder != "sess-cli" {
+		t.Fatalf("%d %q", code, out)
+	}
+	if code, _, errOut = runCLI(t, "lease", "phones"); code != 75 || !strings.Contains(errOut, "no free slot") {
+		t.Fatalf("all leased: %d %q", code, errOut)
+	}
+
+	// DALEQ_LEASE makes any call renew; lease renew does it explicitly.
+	t.Setenv("DALEQ_LEASE", first)
+	runCLI(t, "list")
+	t.Setenv("DALEQ_LEASE", "")
+	if code, out, _ = runCLI(t, "lease", "renew", first); code != 0 || !strings.Contains(out, "renewed") {
+		t.Fatalf("%d %q", code, out)
+	}
+	code, out, _ = runCLI(t, "leases", "--json")
+	var ls []server.Lease
+	if code != 0 || json.Unmarshal([]byte(out), &ls) != nil {
+		t.Fatalf("%d %q", code, out)
+	}
+	for _, l := range ls {
+		if l.ID == first && l.Renewals != 2 {
+			t.Fatalf("renewals %d, want 2", l.Renewals)
+		}
+	}
+	if code, out, _ = runCLI(t, "pools"); code != 0 || !strings.Contains(out, "busy      "+first) || !strings.Contains(out, "holder sess-cli  screenshots") {
+		t.Fatalf("%d %q", code, out)
+	}
+
+	if code, out, _ = runCLI(t, "release", first); code != 0 || !strings.Contains(out, "released") {
+		t.Fatalf("%d %q", code, out)
+	}
+	if code, _, errOut = runCLI(t, "lease", "renew", first); code != 1 || !strings.Contains(errOut, "ended (released)") {
+		t.Fatalf("renew a released lease: %d %q", code, errOut)
+	}
+	// The released slot heals, then serves the next lease.
+	if code, out, errOut = runCLI(t, "lease", "phones", "--wait", "10"); code != 0 || !strings.Contains(out, "=p-a") {
+		t.Fatalf("%d %q %q", code, out, errOut)
+	}
+	if code, out, _ = runCLI(t, "pools"); !strings.Contains(out, "on phones/1: held") || !strings.Contains(out, "released") {
+		t.Fatalf("recent leases in pools: %q", out)
+	}
+	if code, out, _ = runCLI(t, "top", "--once"); code != 0 || !strings.Contains(out, "2 leased") || !strings.Contains(out, "sess-cli") {
+		t.Fatalf("%d %q", code, out)
+	}
+	if code, out, _ = runCLI(t, "doctor"); !strings.Contains(out, "lease lease-") {
+		t.Fatalf("doctor: %q", out)
+	}
+	if code, _, _ = runCLI(t, "lease"); code != 64 {
+		t.Fatalf("usage: %d", code)
+	}
+}

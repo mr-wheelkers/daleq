@@ -47,6 +47,9 @@ func poolsCmd(cl client.Client, args []string, stdout io.Writer) (int, error) {
 			if sl.Job != "" {
 				line += "  job " + sl.Job
 			}
+			if l := sl.Lease; l != nil {
+				line += "  " + l.ID + "  " + leaseLine(*l)
+			}
 			if sl.Failures > 0 {
 				line += fmt.Sprintf("  %d failed heal(s)", sl.Failures)
 			}
@@ -54,6 +57,10 @@ func poolsCmd(cl client.Client, args []string, stdout io.Writer) (int, error) {
 				line += "  " + sl.Note
 			}
 			fmt.Fprintln(stdout, line)
+		}
+		for i := len(p.Recent) - 1; i >= 0; i-- {
+			l := p.Recent[i]
+			fmt.Fprintf(stdout, "  lease %s on %s/%d: %s\n", l.ID, l.Pool, l.Slot, leaseLine(*l))
 		}
 	}
 	return 0, nil
