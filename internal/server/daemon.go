@@ -823,3 +823,6 @@ func absDur(d time.Duration) time.Duration {
 	}
 	return d
 }
+
+// WithDefaults fills in the defaults of every unset setting.
+func (c Config) WithDefaults() Config { return c.withDefaults() }

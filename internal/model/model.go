@@ -92,6 +92,7 @@ type Request struct {
 	Label    string            `json:"label,omitempty"`
 	Session  string            `json:"session,omitempty"` // the submitting agent's session, for display and callbacks
 	Path     string            `json:"path,omitempty"`    // the client's PATH, so jobs find the same tools (not part of the key)
+	Origin   string            `json:"origin,omitempty"`  // the node the job was submitted from (set by the cluster, not the client)
 
 	// Key makes submits idempotent: resubmitting an active or successfully finished job with the same key (and an
 	// unchanged source tree) attaches to it instead of running again. Empty = derived from cmd + cwd + env + the

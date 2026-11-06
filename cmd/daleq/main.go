@@ -8,16 +8,19 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/client"
+	"github.com/mr-wheelkers/daleq/internal/cluster"
 	"github.com/mr-wheelkers/daleq/internal/hook"
 	"github.com/mr-wheelkers/daleq/internal/mcp"
 	"github.com/mr-wheelkers/daleq/internal/model"
@@ -60,6 +63,8 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq release ID...                end a lease; the slot is healed before its next use
   daleq leases [--json]              live leases and recent ones: holder, time held, time active, idle
   daleq nodes [--json]               the nodes that run jobs and when each last synced
+  daleq cluster init|token|join|status|remove|leave|backup-ca
+                                     one queue across machines (daleq cluster for details)
   daleq top [--once] [--every SEC] [--recent N]
                                      live panel: nodes, running and queued jobs, pools, recent outcomes
                                      (Ctrl-C quits; one frame when stdout is not a terminal)
@@ -97,7 +102,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	paths := store.Paths{Root: store.DefaultRoot()}
-	cl := client.Client{Paths: paths, AutoStart: true}
+	cl, cerr := client.ForHome(paths, true)
+	if cerr != nil {
+		fmt.Fprintf(stderr, "daleq: %v (using this machine's daemon)\n", cerr)
+	}
 	var code int
 	var err error
 	switch args[0] {
@@ -132,6 +140,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		code, err = leasesCmd(cl, args[1:], stdout)
 	case "nodes":
 		code, err = nodesCmd(cl, args[1:], stdout)
+	case "cluster":
+		code, err = clusterCmd(paths, args[1:], stdout, stderr)
 	case "top":
 		code, err = topCmd(cl, args[1:], stdout)
 	case "node":
@@ -229,12 +239,24 @@ func serve(paths store.Paths, args []string, stderr io.Writer) (int, error) {
 	if err := store.ReadJSON(paths.Config(), &cfg); err != nil && !errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintf(stderr, "daleq: %s: %v (using defaults)\n", paths.Config(), err)
 	}
+	logf := func(format string, args ...any) {
+		fmt.Fprintf(stderr, "%s %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
+	}
+	ccfg, cerr := cluster.Load(paths)
+	if cerr != nil && !errors.Is(cerr, cluster.ErrNoCluster) {
+		return 4, fmt.Errorf("cluster config: %w", cerr)
+	}
+	if cerr == nil && ccfg.Role == cluster.Node {
+		defer release()
+		return serveNode(paths, cfg, ccfg, sigs, logf)
+	}
 	d, err := server.New(paths, cfg, launchSupervisor)
 	if err != nil {
 		return 4, err
 	}
-	d.Logf = func(format string, args ...any) {
-		fmt.Fprintf(stderr, "%s %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
+	d.Logf = logf
+	if cerr == nil {
+		d.NodeID = ccfg.NodeID
 	}
 	d.AdoptLock(release)
 	if err := paths.PrepareSocket(); err != nil {
@@ -244,12 +266,26 @@ func serve(paths store.Paths, args []string, stderr io.Writer) (int, error) {
 	if err != nil {
 		return 4, err
 	}
+	var hl net.Listener
+	if cerr == nil && ccfg.Role == cluster.Coordinator {
+		tlsCfg, err := cluster.ServerTLS(paths)
+		if err != nil {
+			return 4, fmt.Errorf("cluster certificate: %w", err)
+		}
+		if hl, err = d.ServeHTTPS(ccfg.Listen, tlsCfg); err != nil {
+			return 4, fmt.Errorf("cluster listener %s: %w", ccfg.Listen, err)
+		}
+		d.Logf("coordinating cluster on %s (advertised as %s)", ccfg.Listen, ccfg.Coordinator)
+	}
 	_ = store.WriteFileAtomic(paths.PIDFile(), []byte(strconv.Itoa(os.Getpid())+"\n"))
 	d.Start()
 	d.Logf("daleq %s serving on %s (cpu budget %d, io slots %d)", server.Version, paths.Socket(), d.Config.CPUBudget, d.Config.IOSlots)
 	<-sigs
 	d.Logf("stopping (running jobs keep going under their supervisors)")
 	l.Close()
+	if hl != nil {
+		hl.Close()
+	}
 	d.Stop()
 	os.Remove(paths.Socket())
 	os.Remove(paths.PIDFile())
@@ -661,4 +697,38 @@ func printView(w io.Writer, v model.View, withTail bool) {
 			fmt.Fprintf(w, "  %s\n", l)
 		}
 	}
+}
+
+// serveNode runs a machine that joined a cluster: its node syncs with the coordinator over HTTPS and runs the jobs
+// it is given; the local socket only answers pings (clients here talk to the coordinator directly).
+func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <-chan os.Signal, logf func(string, ...any)) (int, error) {
+	cfg = cfg.WithDefaults()
+	tlsCfg, err := cluster.ClientTLS(paths)
+	if err != nil {
+		return 4, fmt.Errorf("cluster certificate: %w", err)
+	}
+	if err := paths.PrepareSocket(); err != nil {
+		return 4, err
+	}
+	l, err := server.ServeNodeSocket(paths.Socket(), ccfg.Coordinator)
+	if err != nil {
+		return 4, err
+	}
+	host, _ := os.Hostname()
+	agent := &server.NodeAgent{Paths: paths, Launch: launchSupervisor, Logf: logf,
+		Info: server.NodeInfo{ID: ccfg.NodeID, Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH,
+			CPUBudget: cfg.CPUBudget, IOSlots: cfg.IOSlots, Version: server.Version, Home: paths.HomeID()},
+		Coord: client.Coordinator{Client: client.Client{Paths: paths, Remote: client.NewRemote(ccfg.Coordinator, tlsCfg)}},
+		Every: time.Duration(cfg.PollMillis) * time.Millisecond}
+	_ = store.WriteFileAtomic(paths.PIDFile(), []byte(strconv.Itoa(os.Getpid())+"\n"))
+	stop := make(chan struct{})
+	go agent.Run(stop)
+	logf("daleq %s: node %s of the cluster at %s (cpu budget %d, io slots %d)", server.Version, ccfg.NodeID, ccfg.Coordinator, cfg.CPUBudget, cfg.IOSlots)
+	<-sigs
+	logf("stopping (running jobs keep going under their supervisors)")
+	close(stop)
+	l.Close()
+	os.Remove(paths.Socket())
+	os.Remove(paths.PIDFile())
+	return 0, nil
 }

@@ -55,6 +55,7 @@ type LeaseRequest struct {
 	TTLSec   float64 `json:"ttl_sec,omitempty"`
 	LapseSec float64 `json:"lapse_sec,omitempty"`
 	MaxSec   float64 `json:"max_sec,omitempty"`
+	Origin   string  `json:"-"` // the node asking (set by the coordinator, never by the client): leases are same-machine only
 }
 
 // ErrBusy is returned when no slot of a pool is free for a lease.
