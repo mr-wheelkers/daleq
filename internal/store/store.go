@@ -59,14 +59,6 @@ func (p Paths) SupervisorLock(id string) string {
 func (p Paths) PIDFile() string { return filepath.Join(p.Root, "daemon.pid") }
 func (p Paths) Config() string  { return filepath.Join(p.Root, "config.json") }
 
-// Socket is $TASKD_SOCKET, else taskd.sock in the root (unix sockets work on Windows 10+ too).
-func (p Paths) Socket() string {
-	if s := os.Getenv("TASKD_SOCKET"); s != "" {
-		return s
-	}
-	return filepath.Join(p.Root, "taskd.sock")
-}
-
 // Ensure creates the directories.
 func (p Paths) Ensure() error { return os.MkdirAll(p.Jobs(), 0o755) }
 

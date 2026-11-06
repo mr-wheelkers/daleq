@@ -173,6 +173,9 @@ func serve(paths store.Paths, stderr io.Writer) (int, error) {
 	d.Logf = func(format string, args ...any) {
 		fmt.Fprintf(stderr, "%s %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
 	}
+	if err := paths.PrepareSocket(); err != nil {
+		return 4, err
+	}
 	l, err := d.Serve(paths.Socket())
 	if err != nil {
 		return 4, err
