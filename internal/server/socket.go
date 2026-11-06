@@ -29,6 +29,7 @@ const (
 	OpCancel Op = "cancel"
 	OpPrune  Op = "prune"
 	OpPools  Op = "pools"
+	OpReset  Op = "pool_reset" // Ref = POOL/N or POOL/ID: heal the slot again (after fixing a broken one)
 )
 
 // Request is one JSON line from a client; one request per connection.
@@ -117,6 +118,13 @@ func (d *Daemon) Handle(req Request) Response {
 		return res
 	case OpPools:
 		res.Pools = d.Pools()
+		return res
+	case OpReset:
+		pools, err := d.ResetSlot(req.Ref)
+		if err != nil {
+			return fail(err)
+		}
+		res.Pools = pools
 		return res
 	}
 	return fail(fmt.Errorf("%w: unknown op %q", ErrBadRequest, req.Op))
