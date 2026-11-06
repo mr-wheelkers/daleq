@@ -83,7 +83,92 @@ Still open:
 4. `simq` CLI alias (`simq submit` → `taskd submit --plugin ios`, same flags and exit codes) and the merged
    skill, then retire simq's broker and workers.
 
-## Phase 4 — Android plugin
+## Phase 4 — multi-machine queue
+
+One queue across the Mac, a Linux box and a Windows PC, connected over Tailscale/WireGuard. A job runs where
+its requirements fit: iOS on the Mac, Android/QEMU on Linux, Windows builds on the PC.
+
+**Roles**
+- **Coordinator** (one per cluster): owns the queue, scheduling, cluster-wide locks, job records, logs and
+  results. You choose it during setup and can move it later.
+- **Node** (every machine, the coordinator included): advertises what it has and runs the jobs it is given. It
+  runs them under local supervisors, exactly as today, so a node or network blip never kills a running job.
+- **Clients** (MCP, CLI, hook) always talk to the local taskd. It forwards to the coordinator, so agents need
+  no cluster knowledge.
+
+**Setup**
+```
+taskd cluster init                      # on the machine you pick as coordinator: prints a join command + token
+taskd cluster join <addr> <token>       # on each other machine
+taskd cluster status                    # nodes, capabilities, pools, health
+taskd cluster move-coordinator <node>   # hand the coordinator role to another machine
+```
+- `cluster.json` in each taskd home holds the coordinator address, this node's id and token, and the
+  cluster's CA fingerprint.
+- Without a cluster, taskd stays the single-machine daemon it is now.
+
+**Moving the coordinator**
+1. The old coordinator stops scheduling, puts queued jobs and pools in a state snapshot, and streams it to the
+   target.
+2. The target starts coordinating.
+3. Every node is told the new address (and `cluster.json` is rewritten on each). Nodes reconnect and
+   re-report their running leases.
+4. Running jobs keep running throughout.
+5. If the old coordinator is gone for good, run `taskd cluster move-coordinator <node> --force` on the target.
+   It rebuilds state from the nodes' reports plus the last snapshot each node received.
+
+**Transport and auth**
+- HTTPS (HTTP/2) between taskd processes, over the tailnet.
+- `cluster init` creates a small CA. Joining exchanges the one-time token for a node certificate (mTLS).
+- The local unix socket stays for clients on the same machine.
+
+**Nodes and placement**
+- A node registers: os/arch, CPU budget, IO slots, its plugins' pools (`sim/1..N`), tags, tool versions (Xcode
+  build, Android SDK) and the repos it can check out.
+- Jobs may declare `os`, `arch`, `tags`, `node` and `resources`. Plugins add their own requirements: iOS needs
+  darwin + `sim`.
+- The scheduler matches requirements; among the nodes that fit, it prefers the submitting node, then the least
+  loaded. CPU budgets, IO slots and pools are per node.
+- Locks get a scope: `node` (default; `node_modules` on that machine) or `cluster` (e.g. a deploy, a shared
+  account).
+
+**Leases (as simq)**
+- A node pulls work and holds a lease for each running job, renewed by heartbeat.
+- Heartbeats carry state, phase, last output time and log offset.
+- When a lease lapses (node gone), the job becomes orphaned on that node. It is re-queued elsewhere only if it
+  is marked idempotent (plugin jobs: if the plugin says so, e.g. tests). Shell jobs are re-queued only with
+  `retry: true`.
+- When the node comes back, it reports the outcome. A report for a lease it no longer holds is kept as
+  information and does not change the job.
+
+**Code on another machine: snapshot**
+- At submit, the client records the repo remote, HEAD sha and a patch of the dirty tree. Untracked,
+  non-ignored files are included. The patch is built in a temporary index, so the submitter's repository is
+  never touched (simq's snapshot design).
+- The node applies them in its own checkout per repo (`git clone --shared` cache, worktree per job) and runs
+  there. The job's cwd maps to the same relative path.
+- Jobs submitted with `--here` (or cwd outside git) can only run on the submitting node.
+- Idempotency already keys on the source fingerprint, so a resubmit from another machine with the same tree
+  attaches.
+
+**Output**
+- Logs stream to the coordinator in chunks by offset. A node keeps its local copy until the coordinator
+  acknowledges it.
+- `taskd logs`, `wait` and `status` work from any machine.
+- Artifacts (xcresult, screenshots, APKs) stay on the node by default and are listed in the result with a
+  `taskd fetch <job> <artifact>` path. With `upload: true`, the coordinator stores them.
+
+**Windows**
+- Before Windows can be a node: Job Objects for tree-kill, `cmd`/PowerShell shells, and tests on Windows.
+
+**Build order**
+1. Node registration + leases on one machine (coordinator and node in one process, over the same protocol).
+2. A second node over the tailnet: placement, log streaming, cluster locks.
+3. Snapshot checkouts.
+4. `move-coordinator`, then `--force` recovery.
+5. Windows node.
+
+## Phase 5 — Android plugin
 
 - `avd` pool cloned from a golden AVD/snapshot. Boot with `-no-window -no-snapshot-save` and a bounded
   `adb wait-for-device` + `sys.boot_completed` poll.
@@ -91,7 +176,7 @@ Still open:
 - Jobs: Gradle `connectedAndroidTest` / `am instrument`, with JUnit XML parsed into the normalised result. The
   Gradle daemon and build cache are shared under an exclusive build lock per project.
 
-## Phase 5 — QEMU plugin
+## Phase 6 — QEMU plugin
 
 - `vm` pool from base images, with a qcow2 overlay per job. `Heal` = discard the overlay.
 - The serial console is the progress stream, and boot readiness uses `ready_on`. Commands go over SSH or the
