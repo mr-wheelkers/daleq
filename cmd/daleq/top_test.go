@@ -9,6 +9,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/plugin"
 	"github.com/mr-wheelkers/daleq/internal/server"
+	"github.com/mr-wheelkers/daleq/internal/voice"
 )
 
 func TestRenderTop(t *testing.T) {
@@ -68,7 +69,7 @@ func TestRenderTopEmptyAndUnreachable(t *testing.T) {
 		t.Errorf("one node should have no node column:\n%s", out)
 	}
 	out := renderTop(topSnapshot{}, now, 0, topStyle{})
-	if !strings.Contains(out, "nothing running") || !strings.Contains(out, "queue empty") {
+	if !strings.Contains(out, voice.Say("nothing running", "NOTHING IS RUNNING.")) || !strings.Contains(out, "queue empty") {
 		t.Errorf("empty frame:\n%s", out)
 	}
 	out = renderTop(topSnapshot{Err: errors.New("no socket")}, now, 0, topStyle{})

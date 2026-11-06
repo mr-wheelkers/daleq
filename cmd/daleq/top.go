@@ -16,6 +16,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/plugin"
 	"github.com/mr-wheelkers/daleq/internal/server"
+	"github.com/mr-wheelkers/daleq/internal/voice"
 )
 
 // topSnapshot is everything one frame of `daleq top` shows.
@@ -230,7 +231,7 @@ func renderTop(s topSnapshot, now time.Time, width int, st topStyle) string {
 	add("")
 	add(st.bold("RUNNING"))
 	if len(running) == 0 {
-		add(st.dim("  nothing running"))
+		add(st.dim(voice.Say("  nothing running", "  NOTHING IS RUNNING.")))
 	}
 	for _, v := range running {
 		started := v.SubmittedAt

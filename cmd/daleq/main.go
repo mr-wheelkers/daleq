@@ -25,6 +25,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/server"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
+	"github.com/mr-wheelkers/daleq/internal/voice"
 )
 
 const usage = `daleq — run long commands for agents without blocking them
@@ -124,7 +125,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "prune":
 		var res server.Response
 		if res, err = cl.Call(server.Request{Op: server.OpPrune}); err == nil {
-			fmt.Fprintf(stdout, "pruned %d job(s)\n", len(res.Pruned))
+			fmt.Fprintf(stdout, voice.Say("pruned %d job(s)\n", "%d JOBS HAVE BEEN PRUNED.\n"), len(res.Pruned))
 		}
 	case "mcp":
 		err = mcp.Serve(cl, os.Stdin, stdout)
@@ -138,12 +139,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "ping":
 		var res server.Response
 		if res, err = cl.Call(server.Request{Op: server.OpPing}); err == nil {
-			fmt.Fprintf(stdout, "daleq daemon %s at %s\n", res.Version, paths.Socket())
+			fmt.Fprintf(stdout, voice.Say("daleq daemon %s at %s\n", "DAEMON %s IS ACTIVE AT %s.\n"), res.Version, paths.Socket())
 		}
 	case "version", "--version":
 		fmt.Fprintf(stdout, "daleq %s (schema %d)\n", server.Version, model.SchemaVersion)
 	default:
-		err = usageError{"unknown command " + args[0]}
+		err = usageError{fmt.Sprintf(voice.Say("unknown command %s", "COMMAND %s IS UNKNOWN."), args[0])}
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "daleq: %v\n", err)
@@ -205,7 +206,7 @@ func serve(paths store.Paths, args []string, stderr io.Writer) (int, error) {
 		release, err = proc.HoldLock(paths.DaemonLock())
 	}
 	if errors.Is(err, proc.ErrLocked) {
-		return 4, fmt.Errorf("another daleq daemon is running for %s", paths.Root)
+		return 4, fmt.Errorf(voice.Say("another daleq daemon is running for %s", "ANOTHER DAEMON ALREADY CONTROLS %s."), paths.Root)
 	}
 	if err != nil {
 		return 4, fmt.Errorf("daemon lock: %w", err)

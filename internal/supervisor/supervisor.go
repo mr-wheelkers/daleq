@@ -19,6 +19,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/plugin"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/store"
+	"github.com/mr-wheelkers/daleq/internal/voice"
 )
 
 // Spec is the fully resolved command the daemon hands to a supervisor.
@@ -269,7 +270,7 @@ func (s *session) exec(cmd *exec.Cmd, w watch) stepResult {
 			return
 		}
 		res.Outcome, res.Reason = state, why
-		s.note("%s; stopping process group %d", why, pid)
+		s.note(voice.Say("%s; stopping process group %d", "%s. PROCESS GROUP %d WILL BE TERMINATED."), why, pid)
 		proc.Terminate(pid)
 		killAt = time.Now().Add(s.opt.KillGrace)
 	}

@@ -123,6 +123,10 @@ broken) and the last finished jobs. Ctrl-C quits. With `--once`, or when stdout 
 frame, for scripts and agents. It never starts a daemon; if none is running it says so and keeps retrying.
 `NO_COLOR` turns colour off.
 
+**Voice.** A few of daleq's sentences speak with a Dalek cadence: `[daleq …] timed out after 30m0s. PROCESS GROUP
+3145199 WILL BE TERMINATED.` Only a handful, and never data, JSON, MCP or hook output. `DALEQ_VOICE=plain` turns
+them back to ordinary prose (set it before the daemon starts; job logs follow the daemon's setting).
+
 **Always on (optional).** `daleq service install` registers the daemon as a launchd agent (macOS) or a systemd user
 unit (Linux) that runs `daleq serve --standby`: if a daemon started on demand is already running, the service waits
 and takes over when it exits. It keeps the `PATH` and `DALEQ_HOME` of the shell you install from, so re-run it after
