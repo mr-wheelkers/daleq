@@ -30,6 +30,12 @@ agent to daleq.
   job. Everything about the job lives in `jobs/<id>/`: `job.json` (the daemon's record and event history),
   `status.json` (the supervisor's), `output.log`. A restarted daemon reads them and carries on. A job whose
   supervisor vanished without an outcome becomes `orphaned`, and its leftover processes are killed.
+- **Coordinator and nodes.** Inside the daemon, the coordinator owns the queue and a node runs the jobs: it
+  launches supervisors, watches them and reports back through one `node_sync` call, which also renews its lease.
+  The daemon runs its own node in-process. With `"no_local_node": true` it only coordinates, and `daleq node`
+  runs a node as its own process. A node that stops syncing for `lease_sec` loses its running jobs (`orphaned`),
+  and `daleq nodes` lists the nodes and when each last synced. This is the first step towards one queue across
+  several machines (PLAN.md, phase 4); today every node shares the coordinator's home on one machine.
 - **Output cap.** A job's output is capped at `max_log_mb` (default 200). `output.log` keeps the first half and
   then stops growing; the rest goes to rolling `output.<offset>.seg` files, of which the newest quarter to half of
   the cap is kept. The middle is dropped. Log offsets always count the full output, so `daleq logs --offset` and
@@ -102,8 +108,8 @@ daleq service install|uninstall|status   # optional: keep the daemon always on (
 
 Configuration lives in `config.json` in daleq's home. Every key is optional: `cpu_budget`, `io_slots`,
 `aging_minutes`, `starvation_minutes`, `max_timeout_sec`, `reuse_hours`, `retain_days` (7; finished jobs and their
-logs are pruned after this), `poll_millis`, `orphan_grace_sec`, `max_log_mb` (200 per job, keeping head and tail; `-1` = no
-cap), `plugins` (per-plugin settings, below).
+logs are pruned after this), `poll_millis`, `orphan_grace_sec`, `lease_sec` (30), `no_local_node`, `max_log_mb` (200 per
+job, keeping head and tail; `-1` = no cap), `plugins` (per-plugin settings, below).
 
 Home is `$DALEQ_HOME`, else `~/Library/Application Support/daleq` (macOS), `$XDG_STATE_HOME/daleq` or
 `~/.local/state/daleq` (Linux), or `%LOCALAPPDATA%\daleq` (Windows). The socket is `daleq.sock` there, or

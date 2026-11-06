@@ -340,10 +340,22 @@ func Run(paths store.Paths, id string, opt Options) error {
 	sigs := make(chan os.Signal, 2)
 	signal.Notify(sigs, syscall.SIGTERM, os.Interrupt)
 	defer signal.Stop(sigs)
-	// The lock is how the daemon knows we are alive, immune to pid reuse.
+	// The lock is how the daemon knows we are alive, immune to pid reuse. A node checking whether we are alive
+	// takes the lock for an instant (proc.LockHeld), so a busy lock is retried briefly; a lock that stays busy
+	// means another supervisor runs this job.
 	release, err := proc.HoldLock(paths.SupervisorLock(id))
+	for deadline := time.Now().Add(250 * time.Millisecond); errors.Is(err, proc.ErrLocked) && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+		release, err = proc.HoldLock(paths.SupervisorLock(id))
+	}
 	if err != nil {
 		return fmt.Errorf("supervisor lock: %w", err)
+	}
+	// A node removes status.json before it launches us; finding one means this job was supervised already (a
+	// second supervisor that got the lock after the first finished must not run the command again).
+	if _, err := os.Stat(paths.Status(id)); err == nil {
+		release()
+		return fmt.Errorf("job %s already has a supervisor's status; refusing to run it again", id)
 	}
 	defer release()
 

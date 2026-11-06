@@ -21,7 +21,6 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/fingerprint"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/plugin"
-	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
 )
@@ -37,7 +36,10 @@ type Config struct {
 	RetainDays     int `json:"retain_days,omitempty"`        // finished jobs and logs are pruned after; default 7
 	PollMillis     int `json:"poll_millis,omitempty"`        // how often supervisors' status is read; default 500
 	OrphanGraceSec int `json:"orphan_grace_sec,omitempty"`   // a started job without a live supervisor after this is orphaned; default 10
-	MaxLogMB       int `json:"max_log_mb,omitempty"`         // per-job output cap, keeping head and tail; default 200, -1 = no cap
+	LeaseSec       int `json:"lease_sec,omitempty"`          // a node that has not synced for this long loses its running jobs; default 30
+	// NoLocalNode leaves running jobs to nodes started separately (`daleq node`); the daemon only coordinates.
+	NoLocalNode bool `json:"no_local_node,omitempty"`
+	MaxLogMB    int  `json:"max_log_mb,omitempty"` // per-job output cap, keeping head and tail; default 200, -1 = no cap
 
 	Plugins map[string]json.RawMessage `json:"plugins,omitempty"` // per-plugin configuration, by plugin name
 }
@@ -57,6 +59,7 @@ func (c Config) withDefaults() Config {
 	def(&c.RetainDays, 7)
 	def(&c.PollMillis, 500)
 	def(&c.OrphanGraceSec, 10)
+	def(&c.LeaseSec, 30)
 	if c.MaxLogMB == 0 {
 		c.MaxLogMB = 200
 	}
@@ -86,7 +89,13 @@ type Daemon struct {
 
 	notifying   map[string]bool // callbacks in flight
 	releaseLock func()          // the daemon lock, once serving
-	pools       map[string]*Pool
+
+	// NodeID names this machine's node (its hostname by default).
+	NodeID     string
+	nodes      map[string]*nodeState
+	starts     map[string]StartOrder // assigned to a node, not yet handed to it
+	cancelSent map[string]bool
+	pools      map[string]*Pool
 }
 
 type liveInfo struct {
@@ -101,7 +110,8 @@ func New(paths store.Paths, cfg Config, launch Launcher) (*Daemon, error) {
 	}
 	d := &Daemon{Paths: paths, Config: cfg.withDefaults(), Launch: launch, Now: time.Now,
 		Logf: func(string, ...any) {}, jobs: map[string]*model.Job{}, changed: make(chan struct{}),
-		live: map[string]*liveInfo{}, stop: make(chan struct{}), notifying: map[string]bool{}}
+		live: map[string]*liveInfo{}, stop: make(chan struct{}), notifying: map[string]bool{},
+		NodeID: LocalNodeID(), nodes: map[string]*nodeState{}, starts: map[string]StartOrder{}, cancelSent: map[string]bool{}}
 	jobs, problems := paths.LoadAll()
 	for _, p := range problems {
 		d.Logf("unreadable job record moved aside: %s", p)
@@ -110,6 +120,11 @@ func New(paths store.Paths, cfg Config, launch Launcher) (*Daemon, error) {
 		d.jobs[j.ID] = j
 		if j.Seq >= d.seq {
 			d.seq = j.Seq
+		}
+	}
+	for _, j := range d.jobs {
+		if j.Node == "" && (j.State == model.Running || j.State == model.Ready) {
+			j.Node = d.NodeID // a record from before nodes existed: it ran here
 		}
 	}
 	d.initPools()
@@ -122,6 +137,16 @@ func (d *Daemon) Start() {
 	d.mu.Lock()
 	d.scheduleLocked()
 	d.mu.Unlock()
+	if !d.Config.NoLocalNode {
+		agent := &NodeAgent{Paths: d.Paths, Info: d.LocalNodeInfo(), Launch: d.Launch, Signal: d.SignalSupervisor,
+			Coord: direct{d}, Every: time.Duration(d.Config.PollMillis) * time.Millisecond, Logf: d.Logf,
+			Wake: func() <-chan struct{} {
+				d.mu.Lock()
+				defer d.mu.Unlock()
+				return d.changed
+			}}
+		go agent.Run(d.stop)
+	}
 	go func() {
 		t := time.NewTicker(time.Duration(d.Config.PollMillis) * time.Millisecond)
 		defer t.Stop()
@@ -503,29 +528,23 @@ func (d *Daemon) startLocked(j *model.Job, now time.Time) bool {
 	if r.HealSlot != nil {
 		spec.Heal = &plugin.Slot{Pool: r.HealSlot.Pool, Index: r.HealSlot.Index}
 	}
-	os.Remove(d.Paths.Status(j.ID))
-	os.Remove(d.Paths.Cancel(j.ID))
-	if err := store.WriteJSON(d.Paths.Spec(j.ID), spec); err != nil {
-		d.finishLocked(j, now, model.Failed, nil, "could not write spec: "+err.Error())
-		return false
+	node := d.pickNodeLocked()
+	if node == "" {
+		return false // no node to run it: it stays queued until one syncs
 	}
 	t := now.UTC()
-	j.State, j.StartedAt = model.Running, &t
-	// On disk before the supervisor exists: a crash right after launching must not run the command twice.
+	j.State, j.StartedAt, j.Node = model.Running, &t, node
+	j.AddEvent(now, "assigned to node %s", node)
+	// On disk before the node gets it: a crash right after must not run the command twice (it ends orphaned).
 	d.saveLocked(j)
-	pid, err := d.Launch(d.Paths, j.ID)
-	if err != nil {
-		d.finishLocked(j, now, model.Failed, nil, "could not start supervisor: "+err.Error())
-		return false
-	}
-	j.SupervisorPID = pid
-	j.AddEvent(now, "started (supervisor %d)", pid)
-	d.saveLocked(j)
+	d.starts[j.ID] = StartOrder{ID: j.ID, Spec: spec}
 	d.notifyLocked()
 	return true
 }
 
 func (d *Daemon) finishLocked(j *model.Job, now time.Time, s model.State, code *int, reason string) {
+	delete(d.starts, j.ID)
+	delete(d.cancelSent, j.ID)
 	t := now.UTC()
 	j.State, j.FinishedAt, j.ExitCode, j.KillReason = s, &t, code, reason
 	what := "finished: " + string(s)
@@ -547,76 +566,12 @@ func (d *Daemon) finishLocked(j *model.Job, now time.Time, s model.State, code *
 	d.notifyLocked()
 }
 
-// poll folds supervisors' status files into jobs, detects orphans, and schedules freed capacity.
+// poll expires the leases of silent nodes and schedules freed capacity; nodes report on their jobs through Sync.
 func (d *Daemon) poll() {
-	d.mu.Lock()
-	var running []*model.Job
-	for _, j := range d.jobs {
-		if j.State == model.Running || j.State == model.Ready {
-			running = append(running, j)
-		}
-	}
-	d.mu.Unlock()
-
-	type update struct {
-		j     *model.Job
-		st    model.Status
-		ok    bool
-		alive bool
-	}
-	var ups []update
-	for _, j := range running {
-		st, ok, _ := d.Paths.ReadStatus(j.ID)
-		ups = append(ups, update{j, st, ok, proc.LockHeld(d.Paths.SupervisorLock(j.ID))})
-	}
-
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := d.Now()
-	for _, u := range ups {
-		j := u.j
-		if j.State != model.Running && j.State != model.Ready {
-			continue
-		}
-		if u.ok {
-			d.live[j.ID] = &liveInfo{lastOutput: u.st.LastOutputAt, phase: u.st.Phase}
-			if u.st.State.Terminal() {
-				reason := u.st.KillReason
-				if u.st.Error != "" {
-					reason = u.st.Error
-				}
-				state := u.st.State
-				if j.CancelRequested && state != model.Succeeded {
-					state = model.Cancelled
-				}
-				if u.st.ReadyAt != nil && j.ReadyAt == nil {
-					j.ReadyAt = u.st.ReadyAt
-				}
-				d.finishLocked(j, now, state, u.st.ExitCode, reason)
-				delete(d.live, j.ID)
-				continue
-			}
-			if u.st.State == model.Ready && j.State != model.Ready {
-				j.State, j.ReadyAt = model.Ready, u.st.ReadyAt
-				j.AddEvent(now, "ready (ready_on matched)")
-				d.saveLocked(j)
-				d.notifyLocked()
-			}
-		}
-		if !u.alive && j.StartedAt != nil && now.Sub(*j.StartedAt) > time.Duration(d.Config.OrphanGraceSec)*time.Second {
-			// One last look: the supervisor may have written its outcome just before exiting.
-			if st, ok, _ := d.Paths.ReadStatus(j.ID); ok && st.State.Terminal() {
-				continue // folded in on the next poll
-			} else if ok && st.ChildPID > 0 && st.ChildStartedAt != nil && proc.GroupAlive(st.ChildPID) {
-				// Nobody watches it any more; kill it only if that pid is still the process we started.
-				if started, known := proc.StartTime(st.ChildPID); known && absDur(started.Sub(*st.ChildStartedAt)) < 5*time.Second {
-					proc.Kill(st.ChildPID)
-				}
-			}
-			d.finishLocked(j, now, model.Orphaned, nil, "supervisor gone without an outcome")
-			delete(d.live, j.ID)
-		}
-	}
+	d.expireLeasesLocked(now)
 	d.scheduleLocked()
 	d.notifyDueLocked(now)
 }
@@ -743,11 +698,7 @@ func (d *Daemon) Cancel(ref string) (model.View, error) {
 		if !j.CancelRequested {
 			j.CancelRequested = true
 			j.AddEvent(now, "cancel requested")
-			_ = os.WriteFile(d.Paths.Cancel(j.ID), nil, 0o644)
-			if d.SignalSupervisor != nil {
-				d.SignalSupervisor(j.SupervisorPID)
-			}
-			d.saveLocked(j)
+			d.saveLocked(j) // the node writes the cancel marker on its next sync
 			d.notifyLocked()
 		}
 	}

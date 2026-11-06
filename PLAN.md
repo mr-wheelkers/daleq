@@ -174,7 +174,14 @@ daleq cluster move-coordinator <node>   # hand the coordinator role to another m
 - Before Windows can be a node: Job Objects for tree-kill, `cmd`/PowerShell shells, and tests on Windows.
 
 **Build order**
-1. Node registration + leases on one machine (coordinator and node in one process, over the same protocol).
+1. ✅ Node registration + leases on one machine (coordinator and node in one process, over the same protocol).
+   `internal/server/node.go`: `Sync` (`node_sync` op) carries the node's info and reports (launch results,
+   supervisor status, orphaned) and answers with start orders, cancels and the jobs it holds; every sync renews the
+   lease (`lease_sec`, wall clock; the in-process node never expires). Jobs record their `node`. The daemon runs a
+   local `NodeAgent` in-process; `no_local_node` + `daleq node` run it as a separate process over the socket;
+   `daleq nodes` lists nodes. Placement is trivial (the local node, else the first live one); budgets and pools
+   are still the coordinator's config. Tested in-process, over the socket, and as two processes (kill the node:
+   its job is orphaned when the lease lapses; restart it: it rejoins).
 2. A second node over the tailnet: placement, log streaming, cluster locks.
 3. Snapshot checkouts.
 4. `move-coordinator`, then `--force` recovery.

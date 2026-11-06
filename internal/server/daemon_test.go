@@ -200,7 +200,9 @@ func TestPriorityAndAging(t *testing.T) {
 	d := newDaemon(t, Config{CPUBudget: 1, AgingMinutes: 1})
 	clock := time.Now()
 	var mu sync.Mutex
+	d.mu.Lock() // the daemon's own goroutines read d.Now under its lock
 	d.Now = func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+	d.mu.Unlock()
 	blocker, _ := d.Submit(req(t, "sleep 0.5"))
 	old, _ := d.Submit(model.Request{Cmd: "true", Cwd: t.TempDir(), Key: "-", Priority: 0})
 	mu.Lock()

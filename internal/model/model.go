@@ -158,6 +158,7 @@ type Job struct {
 	KillReason      string          `json:"kill_reason,omitempty"`
 	SupervisorPID   int             `json:"supervisor_pid,omitempty"`
 	CancelRequested bool            `json:"cancel_requested,omitempty"`
+	Node            string          `json:"node,omitempty"` // the node it was started on
 	Notify          *NotifyState    `json:"notify,omitempty"`
 	Slots           []SlotRef       `json:"slots,omitempty"`  // leased while running
 	Result          json.RawMessage `json:"result,omitempty"` // a plugin job's result

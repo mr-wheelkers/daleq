@@ -161,3 +161,17 @@ func (c Client) WaitFor(ref string, maxWait time.Duration, untilReady bool, prog
 		ref = v.ID
 	}
 }
+
+// Coordinator syncs a node with the daemon over the socket (server.Coordinator).
+type Coordinator struct{ Client Client }
+
+func (c Coordinator) Sync(r server.SyncRequest) (server.SyncResponse, error) {
+	res, err := c.Client.Call(server.Request{Op: server.OpSync, Sync: &r})
+	if err != nil {
+		return server.SyncResponse{}, err
+	}
+	if res.Sync == nil {
+		return server.SyncResponse{}, errors.New("node_sync: empty answer")
+	}
+	return *res.Sync, nil
+}

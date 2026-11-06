@@ -97,7 +97,7 @@ func pluginReq(t *testing.T, args string) model.Request {
 
 func waitSlot(t *testing.T, d *Daemon, pool string, i int, want plugin.SlotState) {
 	t.Helper()
-	for n := 0; n < 200; n++ {
+	for n := 0; n < 400; n++ {
 		if d.Pools()[pool].Slots[i-1].State == want {
 			return
 		}

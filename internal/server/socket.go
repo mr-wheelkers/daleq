@@ -30,6 +30,8 @@ const (
 	OpPrune  Op = "prune"
 	OpPools  Op = "pools"
 	OpReset  Op = "pool_reset" // Ref = POOL/N or POOL/ID: heal the slot again (after fixing a broken one)
+	OpSync   Op = "node_sync"  // a node reports on its jobs and gets its orders (Sync)
+	OpNodes  Op = "nodes"      // the nodes that have synced
 )
 
 // Request is one JSON line from a client; one request per connection.
@@ -45,6 +47,7 @@ type Request struct {
 	TailLines  int            `json:"tail_lines,omitempty"`
 	Limit      int            `json:"limit,omitempty"`
 	All        bool           `json:"all,omitempty"`
+	Sync       *SyncRequest   `json:"sync,omitempty"`
 }
 
 // Response is the JSON line the daemon answers with.
@@ -59,6 +62,8 @@ type Response struct {
 	Pruned  []string        `json:"pruned,omitempty"`
 	Pools   map[string]Pool `json:"pools,omitempty"`
 	Version string          `json:"version,omitempty"`
+	Sync    *SyncResponse   `json:"sync,omitempty"`
+	Nodes   []NodeView      `json:"nodes,omitempty"`
 }
 
 // Handle answers one request.
@@ -118,6 +123,16 @@ func (d *Daemon) Handle(req Request) Response {
 		return res
 	case OpPools:
 		res.Pools = d.Pools()
+		return res
+	case OpSync:
+		if req.Sync == nil || req.Sync.Node.ID == "" {
+			return fail(fmt.Errorf("%w: node_sync needs a node id", ErrBadRequest))
+		}
+		r := d.Sync(*req.Sync)
+		res.Sync = &r
+		return res
+	case OpNodes:
+		res.Nodes = d.Nodes()
 		return res
 	case OpReset:
 		pools, err := d.ResetSlot(req.Ref)
