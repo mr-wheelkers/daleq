@@ -53,7 +53,8 @@ agent to daleq.
   all the time. A reader that quits early (`| head`, `| grep -q`) can then fail the job with exit 141 (SIGPIPE).
   `pipefail: false` (`--no-pipefail`, or `DALEQ_PIPEFAIL=0` in the job's env) restores plain sh. On Windows,
   cmd.exe has no pipefail. When a job succeeds but its tail has a failure line (`--- FAIL`, `panic:`, `npm ERR!`,
-  `error:`), the MCP result carries a `warning`.
+  `error:`), the MCP result carries a `warning`; when one fails, it carries `highlights`, the first such lines above
+  the tail (up to 10, as `OFFSET: line`), so the first error shows even under a long stack trace.
 - **Watchdogs** (in the supervisor):
   - Wall clock: default 30 min, capped at 6 h.
   - Idle output: no output for 10 min means hung.

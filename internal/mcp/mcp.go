@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -285,7 +286,8 @@ type summary struct {
 	Progress     *model.Progress `json:"progress,omitempty"` // real counts (tests done/total); total 0 = unknown
 	Slots        []model.SlotRef `json:"slots,omitempty"`
 	Result       json.RawMessage `json:"result,omitempty"`
-	Warning      string          `json:"warning,omitempty"` // succeeded, yet the tail reads like a failure
+	Highlights   []string        `json:"highlights,omitempty"` // failed: the first failure lines above the tail, "OFFSET: line"
+	Warning      string          `json:"warning,omitempty"`    // succeeded, yet the tail reads like a failure
 	Next         string          `json:"next,omitempty"`
 }
 
@@ -324,7 +326,10 @@ func summarize(v model.View) summary {
 			s.Warning = fmt.Sprintf("exit 0, but the output has a %q line: a failure may be hidden (cmd; other, || true, or pipefail off)", strings.TrimSpace(l))
 		}
 	case model.Failed:
-		s.Next = "see tail; daleq_logs with grep (e.g. \"FAIL|panic|error\") finds errors further up"
+		s.Next = "see highlights (first failure lines, \"OFFSET: line\") and tail; daleq_logs {\"offset\": OFFSET} reads around one, grep finds more"
+		if v.LogSize == 0 {
+			s.Next = "failed with no output at all: check that the command exists and cwd is right"
+		}
 		if v.ExitCode != nil && *v.ExitCode == 141 && strings.Contains(v.Request.Cmd, "|") {
 			s.Next = "exit 141 is SIGPIPE: a command in the pipeline was cut off by a reader that quit early (| head, | grep -q), " +
 				"which fails the job under pipefail. Drop the pipe (the result has the tail), or pipefail=false"
@@ -367,7 +372,42 @@ func jobText(cl client.Client, v model.View) (string, error) {
 			s.Tail = strings.TrimRight(res.Logs.Text, "\n")
 		}
 	}
+	if v.State.Terminal() && v.State != model.Succeeded && v.State != model.Cancelled {
+		s.Highlights = highlights(cl, v)
+	}
 	return asText(s)
+}
+
+// highlightLines are the lines test runners, compilers and package managers print where something went wrong.
+const highlightLines = `--- FAIL|^FAIL\b|panic: |fatal error: |WARNING: DATA RACE|^\s*(error|Error|ERROR)(\[\w+\])?: |npm ERR!|` +
+	`_test\.go:\d+: |^\S+\.\w+:\d+:\d+: |^Traceback \(most recent call last\)|^\s*\w*(Error|Exception): |\): error TS\d+: `
+
+// maxHighlights caps the failure lines a failed job's result shows.
+const maxHighlights = 10
+
+// highlights finds the first failure lines of a finished job that lie above its tail, so an agent sees the first
+// error (a --- FAIL or DATA RACE far above the end of a stack trace) without paging through daleq_logs. The daemon
+// scans the whole output, the kept head and tail of a capped log included.
+func highlights(cl client.Client, v model.View) []string {
+	tailStart := v.LogSize - int64(len(v.Tail)) - 1 // lines from here on are in the tail already
+	if v.LogSize == 0 || tailStart <= 0 {
+		return nil
+	}
+	res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: v.ID, Grep: highlightLines, MaxBytes: 4096})
+	if err != nil || res.Grep == nil {
+		return nil // an older daemon has no grep: the tail still says what it can
+	}
+	var out []string
+	for _, l := range strings.Split(strings.TrimSuffix(res.Grep.Text, "\n"), "\n") {
+		off, _, ok := strings.Cut(l, ": ")
+		if n, err := strconv.ParseInt(off, 10, 64); !ok || err != nil || n >= tailStart {
+			continue
+		}
+		if out = append(out, l); len(out) == maxHighlights {
+			break
+		}
+	}
+	return out
 }
 
 func call(cl client.Client, leases *held, name string, raw json.RawMessage) (string, error) {

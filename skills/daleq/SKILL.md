@@ -19,7 +19,9 @@ Bash `run_in_background` for them either. A hook turns most of these away and po
    Add `"wait_sec": 60` to wait inline for short jobs.
 2. `daleq_wait {"ref": id, "max_seconds": 120}` → returns when done, or after at most 120s with the current state.
    While `state` is `queued` or `running`, do other work or call it again. Never loop faster than that.
-3. Done: `exit_code`, `finished_at`, `kill_reason` and the last 30 lines (`tail`) are in the result.
+3. Done: `exit_code`, `finished_at`, `kill_reason` and the last 30 lines (`tail`) are in the result. A failed
+   job also has `highlights`: up to 10 of the first failure lines above the tail (`--- FAIL`, `panic:`,
+   `WARNING: DATA RACE`, `file.go:12:3:`, `error:`), each as `OFFSET: line`.
    `daleq_logs {"ref": id, "tail_lines": 200}` or `{"offset": N}` (continue from `next_offset`) for more.
    `{"grep": "FAIL|panic|error:"}` returns only the matching lines, each as `OFFSET: line`, to find a failure
    far above the tail; then read around it with `{"offset": OFFSET}`.

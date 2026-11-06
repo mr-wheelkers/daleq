@@ -140,6 +140,34 @@ func TestPipelinesFailWithPipefail(t *testing.T) {
 	}
 }
 
+func TestFailedJobHighlights(t *testing.T) {
+	cl := startDaemon(t)
+	s := newSession(t, cl)
+	dir := t.TempDir()
+	run := func(cmd string) map[string]any {
+		t.Helper()
+		out, isErr := s.tool("daleq_submit", map[string]any{"cmd": cmd, "cwd": dir, "wait_sec": 10, "key": "-"})
+		if isErr || out["state"] != "failed" {
+			t.Fatalf("%v", out)
+		}
+		return out
+	}
+	// The first failure is 50 lines above the end: it is not in the tail, so highlights show it.
+	out := run(`echo "=== RUN TestX"; echo "--- FAIL: TestX (0.01s)"; echo "    x_test.go:42: got 1, want 2"; ` +
+		`for i in $(seq 50); do echo "  goroutine frame $i"; done; exit 1`)
+	h, _ := out["highlights"].([]any)
+	if len(h) != 2 || h[0] != "14: --- FAIL: TestX (0.01s)" || h[1] != "38:     x_test.go:42: got 1, want 2" {
+		t.Fatalf("highlights %q", h)
+	}
+	// A failure already in the tail is not repeated.
+	if out := run(`echo "--- FAIL: TestY"; exit 1`); out["highlights"] != nil || out["tail"] != "--- FAIL: TestY" {
+		t.Fatalf("%v", out)
+	}
+	if out := run(`exit 2`); !strings.Contains(out["next"].(string), "no output") {
+		t.Fatalf("%v", out)
+	}
+}
+
 func TestMCPFlow(t *testing.T) {
 	cl := startDaemon(t)
 	s := newSession(t, cl)
