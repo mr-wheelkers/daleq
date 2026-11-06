@@ -56,6 +56,9 @@ func Shell(cmd string) *exec.Cmd {
 	return c
 }
 
+// ShellPipefail is Shell: cmd.exe has no pipefail, a pipeline's status is the last command's.
+func ShellPipefail(cmd string) *exec.Cmd { return Shell(cmd) }
+
 // NewGroup prepares c to run in its own process group and Job Object. The process is created suspended; the
 // caller must call Started right after c.Start, which puts it in the job and lets it run.
 func NewGroup(c *exec.Cmd) {

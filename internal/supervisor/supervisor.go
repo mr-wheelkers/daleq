@@ -460,7 +460,11 @@ func Run(paths store.Paths, id string, opt Options) error {
 		return s.runPlugin(spec, w, fail)
 	}
 
-	cmd := proc.Shell(spec.Cmd)
+	// Pipelines fail when any command in them fails (pipefail), unless the job's env sets DALEQ_PIPEFAIL=0.
+	cmd := proc.ShellPipefail(spec.Cmd)
+	if spec.Env["DALEQ_PIPEFAIL"] == "0" {
+		cmd = proc.Shell(spec.Cmd)
+	}
 	cmd.Dir = spec.Cwd
 	cmd.Env = buildEnv(spec.Path, spec.Env)
 	r := s.exec(cmd, w)

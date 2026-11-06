@@ -28,6 +28,10 @@ Bash `run_in_background` for them either. A hook turns most of these away and po
 States: `queued`, `running`, `ready` (ready_on matched, still running), `succeeded`, `failed`, `timed_out`,
 `idle_killed` (no output for idle_timeout), `cancelled`, `orphaned` (its supervisor died; rerun).
 
+Pipelines run with pipefail: `cmd | tail -30` fails when `cmd` does. You rarely need the pipe: the result has
+the last 30 lines and `daleq_logs` (with `grep`) reads the rest. Avoid `| head` and `| grep -q`: a reader that
+quits early kills the writer (exit 141). A `warning` on a succeeded job means its output looks like a failure.
+
 ## Choosing options
 
 | situation | options |

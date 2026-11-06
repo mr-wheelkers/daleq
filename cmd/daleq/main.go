@@ -37,6 +37,7 @@ const usage = `daleq — run long commands for agents without blocking them
       --force             rerun even if the key matches a finished success
       --timeout SEC       wall clock (default 1800)             --idle-timeout SEC  no output → killed (default 600, 0 = off)
       --fail-on RE        output regex that ends the job as failed
+      --no-pipefail       a pipeline's status is its last command's (default: any failing command fails it)
       --ready-on RE       output regex that marks the job ready (keeps running)
       --lock NAME[:shared]  named lock, repeatable               --env K=V   repeatable
       --resource POOL[:N] lease N slots of a plugin's pool (daleq pools lists them)
@@ -318,9 +319,13 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	untilReady := fs.Bool("until-ready", false, "")
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
 	asJSON := fs.Bool("json", false, "")
+	noPipefail := fs.Bool("no-pipefail", false, "")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return 64, err
+	}
+	if *noPipefail {
+		envs = append(envs, "DALEQ_PIPEFAIL=0")
 	}
 	if len(pos) == 0 && r.Plugin == "" {
 		return 64, usageError{"usage: daleq submit [flags] -- CMD...   (or --plugin NAME --args JSON)"}

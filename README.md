@@ -18,7 +18,7 @@ agent to daleq.
 ## How it works
 
 ```
- agents ── MCP / CLI ──▶ daleq daemon ── starts ──▶ daleq supervise <id> ──▶ sh -c CMD (own process group)
+ agents ── MCP / CLI ──▶ daleq daemon ── starts ──▶ daleq supervise <id> ──▶ sh -o pipefail -c CMD (own process group)
             unix socket   queue, pools,             one per job, detached:      stdin=/dev/null, CI=true
                           locks, keys               watchdogs, output.log,
                                                     status.json
@@ -48,6 +48,12 @@ agent to daleq.
   Higher `priority` runs first, and queued jobs gain one point per 5 minutes, so nothing starves. Small CPU jobs
   back-fill around a big one until it has waited 10 minutes; after that the pool drains for it. Named `locks`
   (`exclusive` or `shared`) keep, e.g., two `npm install`s out of the same `node_modules`.
+- **Pipelines fail when any part fails.** Commands run under `sh -o pipefail` where `/bin/sh` supports it (bash,
+  zsh, dash 0.5.11+, busybox), so `go test ./... 2>&1 | tail -30` fails when go test does; agents write `| tail`
+  all the time. A reader that quits early (`| head`, `| grep -q`) can then fail the job with exit 141 (SIGPIPE).
+  `pipefail: false` (`--no-pipefail`, or `DALEQ_PIPEFAIL=0` in the job's env) restores plain sh. On Windows,
+  cmd.exe has no pipefail. When a job succeeds but its tail has a failure line (`--- FAIL`, `panic:`, `npm ERR!`,
+  `error:`), the MCP result carries a `warning`.
 - **Watchdogs** (in the supervisor):
   - Wall clock: default 30 min, capped at 6 h.
   - Idle output: no output for 10 min means hung.

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -180,7 +181,10 @@ func tools() []any {
 				"(or after wait_sec, at most 120). Resubmitting the same command in the same unchanged tree attaches to the " +
 				"running or successfully finished job instead of rerunning it.",
 			"inputSchema": obj(map[string]any{
-				"cmd":              str("Shell command (sh -c; cmd /C on Windows). Runs with stdin closed and CI=true."),
+				"cmd": str("Shell command (sh -o pipefail -c; cmd /C on Windows). Runs with stdin closed and CI=true. " +
+					"A pipeline fails when any command in it fails, so `go test ./... 2>&1 | tail -30` reports go test's failure. " +
+					"No need to pipe through tail/head: the result has the last lines and daleq_logs reads the rest."),
+				"pipefail":         boolean("Default true. false: a pipeline's status is its last command's (plain sh)"),
 				"cwd":              str("Absolute working directory; default: the project directory"),
 				"kind":             map[string]any{"type": "string", "enum": []string{"cpu", "io"}, "description": "cpu: builds/tests (weighted pool); io: downloads, servers, polling"},
 				"weight":           num("CPU budget units, e.g. 4 for a full build, 1 for lint (default 1)"),
@@ -281,8 +285,13 @@ type summary struct {
 	Progress     *model.Progress `json:"progress,omitempty"` // real counts (tests done/total); total 0 = unknown
 	Slots        []model.SlotRef `json:"slots,omitempty"`
 	Result       json.RawMessage `json:"result,omitempty"`
+	Warning      string          `json:"warning,omitempty"` // succeeded, yet the tail reads like a failure
 	Next         string          `json:"next,omitempty"`
 }
+
+// failureLine matches the lines test runners and compilers print when something failed. A succeeded job whose tail
+// has one probably hid a failure (`cmd; echo done`, `|| true`, a pipe with pipefail off).
+var failureLine = regexp.MustCompile(`(?m)^(FAIL\b|--- FAIL|panic: |npm ERR!|error(\[E\d+\])?: |fatal: |Traceback \(most recent call last\))`)
 
 // sec rounds a time to whole seconds: agents don't need the microseconds, and they cost tokens.
 func sec(t *time.Time) *time.Time {
@@ -311,6 +320,15 @@ func summarize(v model.View) summary {
 	case model.Ready:
 		s.Next = "ready and still running; daleq_cancel when done with it"
 	case model.Succeeded:
+		if l := failureLine.FindString(v.Tail); l != "" {
+			s.Warning = fmt.Sprintf("exit 0, but the output has a %q line: a failure may be hidden (cmd; other, || true, or pipefail off)", strings.TrimSpace(l))
+		}
+	case model.Failed:
+		s.Next = "see tail; daleq_logs with grep (e.g. \"FAIL|panic|error\") finds errors further up"
+		if v.ExitCode != nil && *v.ExitCode == 141 && strings.Contains(v.Request.Cmd, "|") {
+			s.Next = "exit 141 is SIGPIPE: a command in the pipeline was cut off by a reader that quit early (| head, | grep -q), " +
+				"which fails the job under pipefail. Drop the pipe (the result has the tail), or pipefail=false"
+		}
 	default:
 		s.Next = "see tail / kill_reason; daleq_logs with grep (e.g. \"FAIL|panic|error\") finds errors further up"
 	}
@@ -363,6 +381,7 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		MaxBytes   int64  `json:"max_bytes"`
 		TailLines  int    `json:"tail_lines"`
 		Grep       string `json:"grep"`
+		Pipefail   *bool  `json:"pipefail"`
 		All        bool   `json:"all"`
 		Limit      int    `json:"limit"`
 		server.LeaseRequest
@@ -388,6 +407,13 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		r := a.Request
 		if r.Cwd == "" {
 			r.Cwd, _ = os.Getwd()
+		}
+		if a.Pipefail != nil && !*a.Pipefail {
+			env := map[string]string{"DALEQ_PIPEFAIL": "0"}
+			for k, v := range r.Env {
+				env[k] = v
+			}
+			r.Env = env
 		}
 		if r.Session == "" {
 			r.Session = os.Getenv("CLAUDE_SESSION_ID")

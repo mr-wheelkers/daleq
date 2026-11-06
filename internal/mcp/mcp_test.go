@@ -111,6 +111,35 @@ func TestAsTextKeepsShellCharacters(t *testing.T) {
 	}
 }
 
+func TestPipelinesFailWithPipefail(t *testing.T) {
+	cl := startDaemon(t)
+	s := newSession(t, cl)
+	dir := t.TempDir()
+	run := func(args map[string]any) map[string]any {
+		t.Helper()
+		args["cwd"], args["wait_sec"], args["key"] = dir, 10, "-"
+		out, isErr := s.tool("daleq_submit", args)
+		if isErr {
+			t.Fatalf("%v", out)
+		}
+		return out
+	}
+	if out := run(map[string]any{"cmd": "sh -c 'echo --- FAIL: TestX; exit 3' 2>&1 | tail -5"}); out["state"] != "failed" || out["exit_code"].(float64) != 3 {
+		t.Fatalf("a failing command piped into tail must fail the job: %v", out)
+	}
+	out := run(map[string]any{"cmd": "sh -c 'echo --- FAIL: TestX; exit 3' 2>&1 | tail -5", "pipefail": false})
+	if out["state"] != "succeeded" || !strings.Contains(out["warning"].(string), "--- FAIL") {
+		t.Fatalf("pipefail=false: tail's status, with a warning about the FAIL line: %v", out)
+	}
+	if out := run(map[string]any{"cmd": "echo all fine | cat"}); out["state"] != "succeeded" || out["warning"] != nil {
+		t.Fatalf("%v", out)
+	}
+	out = run(map[string]any{"cmd": "yes | head -1"})
+	if out["state"] != "failed" || !strings.Contains(out["next"].(string), "SIGPIPE") {
+		t.Fatalf("yes | head under pipefail: %v", out)
+	}
+}
+
 func TestMCPFlow(t *testing.T) {
 	cl := startDaemon(t)
 	s := newSession(t, cl)
