@@ -16,6 +16,7 @@ package server
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -135,7 +136,7 @@ func (d *Daemon) staticFit(n *nodeLoad, r model.Request) (fitKind, string) {
 		return elsewhere, ""
 	}
 	movable := r.Snapshot != nil && !r.Here // its source can be checked out anywhere
-	away := !movable && r.HealSlot == nil && r.OriginHost != "" && info.Hostname != "" && !sameHost(info.Hostname, r.OriginHost)
+	away := !movable && r.HealSlot == nil && !sameMachine(info, r.OriginHost, r.OriginOS)
 	if r.OS != "" && info.OS != "" && info.OS != r.OS {
 		return never, fmt.Sprintf("%s is %s, the job needs %s", n.id, info.OS, r.OS)
 	}
@@ -167,6 +168,11 @@ func (d *Daemon) staticFit(n *nodeLoad, r model.Request) (fitKind, string) {
 			return install, fmt.Sprintf("install %s on %s%s", nd, n.id, have)
 		}
 	}
+	if sn := r.Snapshot; sn != nil && !sn.Full && sn.Remote != "" && !r.Here && !sameMachine(info, r.OriginHost, r.OriginOS) {
+		if ok, known := info.Access[capability.GitAccessKey(sn.Remote)]; known && !ok {
+			return install, fmt.Sprintf("%s could not fetch %s last time (give it access to the remote)", n.id, sn.Remote)
+		}
+	}
 	for _, t := range r.Tags {
 		if !contains(info.Tags, t) {
 			return install, fmt.Sprintf("tag %s on %s (\"tags\" in its config.json)", t, n.id)
@@ -189,6 +195,15 @@ func (d *Daemon) staticFit(n *nodeLoad, r model.Request) (fitKind, string) {
 		return filesAway, fmt.Sprintf("%s could run it, but its files are on %s and %s", n.id, r.OriginHost, hint)
 	}
 	return fits, ""
+}
+
+// sameMachine reports whether a node is where a request's files are: same host and same OS (WSL and the Windows
+// it runs on share a hostname, not a filesystem view). Unknown means yes.
+func sameMachine(info NodeInfo, host, goos string) bool {
+	if host == "" || info.Hostname == "" {
+		return true // not known: real nodes always report a hostname
+	}
+	return sameHost(info.Hostname, host) && (goos == "" || info.OS == "" || info.OS == goos)
 }
 
 func sameHost(a, b string) bool {
@@ -427,6 +442,17 @@ func (d *Daemon) placementCheckLocked(r model.Request) error {
 		return fmt.Errorf("cannot run: %s", reason)
 	}
 	return nil
+}
+
+// originOSLocked is the OS of the node a request was submitted from.
+func (d *Daemon) originOSLocked(origin string) string {
+	if origin == "" || origin == d.NodeID {
+		return runtime.GOOS
+	}
+	if n := d.nodes[origin]; n != nil {
+		return n.info.OS
+	}
+	return ""
 }
 
 // originHost is the hostname of the machine a request was submitted from.

@@ -17,7 +17,7 @@ import (
 
 // Pack writes the files matching pattern (a path or glob relative to root; a directory means all of it) to w.
 func Pack(w io.Writer, root, pattern string) (int, error) {
-	if filepath.IsAbs(pattern) || strings.HasPrefix(filepath.Clean(pattern), "..") {
+	if rooted(pattern) || strings.HasPrefix(filepath.Clean(pattern), "..") {
 		return 0, fmt.Errorf("output %q must be inside the job's directory", pattern)
 	}
 	matches, err := filepath.Glob(filepath.Join(root, pattern))
@@ -111,7 +111,7 @@ func Unpack(r io.Reader, dest string) (int, error) {
 			return files, err
 		}
 		target := filepath.Join(destAbs, filepath.FromSlash(hdr.Name))
-		if !inside(target) {
+		if rooted(hdr.Name) || !inside(target) {
 			return files, fmt.Errorf("refusing %q: outside the destination", hdr.Name)
 		}
 		switch hdr.Typeflag {
@@ -137,7 +137,7 @@ func Unpack(r io.Reader, dest string) (int, error) {
 			files++
 		case tar.TypeSymlink:
 			linkTarget := hdr.Linkname
-			if filepath.IsAbs(linkTarget) || !inside(filepath.Join(filepath.Dir(target), linkTarget)) {
+			if rooted(linkTarget) || !inside(filepath.Join(filepath.Dir(target), filepath.FromSlash(linkTarget))) {
 				return files, fmt.Errorf("refusing link %q -> %q: points outside the destination", hdr.Name, hdr.Linkname)
 			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
@@ -235,4 +235,14 @@ func UnpackFilter(r io.Reader, dest string, keep func(name string) bool) (int, e
 		pw.CloseWithError(werr)
 	}()
 	return Unpack(pr, dest)
+}
+
+// rooted reports a path that names a root or a drive on any OS: /x, \x, C:x, \\server\share. (On Windows
+// "/etc/passwd" is not filepath.IsAbs, yet it is no path inside a destination either.)
+func rooted(p string) bool {
+	if p == "" {
+		return false
+	}
+	return filepath.IsAbs(p) || p[0] == '/' || p[0] == '\\' || filepath.VolumeName(p) != "" ||
+		(len(p) >= 2 && p[1] == ':')
 }

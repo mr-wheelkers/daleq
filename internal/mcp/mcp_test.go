@@ -15,6 +15,7 @@ import (
 
 	"github.com/mr-wheelkers/daleq/internal/client"
 	_ "github.com/mr-wheelkers/daleq/internal/plugins/shell"
+	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/server"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
@@ -112,6 +113,9 @@ func TestAsTextKeepsShellCharacters(t *testing.T) {
 }
 
 func TestPipelinesFailWithPipefail(t *testing.T) {
+	if proc.PipefailShell() == "" {
+		t.Skip("no shell here supports pipefail (neither /bin/sh nor bash)")
+	}
 	cl := startDaemon(t)
 	s := newSession(t, cl)
 	dir := t.TempDir()

@@ -189,7 +189,11 @@ func restartDaemon(paths store.Paths, stderr io.Writer) {
 	if err != nil {
 		return
 	}
-	if err := p.Signal(syscall.SIGTERM); err == nil {
+	err = p.Signal(syscall.SIGTERM)
+	if err != nil {
+		err = p.Kill() // Windows has no SIGTERM; jobs live under their own supervisors either way
+	}
+	if err == nil {
 		fmt.Fprintln(stderr, "daleq: the daemon was restarted in its new role (running jobs keep going)")
 	}
 }

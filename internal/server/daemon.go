@@ -23,6 +23,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/fingerprint"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/plugin"
+	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
 )
@@ -230,7 +231,7 @@ func (d *Daemon) normalize(r model.Request) (model.Request, error) {
 	if r.Cwd == "" {
 		return r, errors.New("cwd is required")
 	}
-	if !filepath.IsAbs(r.Cwd) {
+	if !filepath.IsAbs(r.Cwd) && !(r.Prepared && absAnywhere(r.Cwd)) {
 		return r, fmt.Errorf("cwd must be absolute: %s", r.Cwd)
 	}
 	if fi, err := os.Stat(r.Cwd); !r.Prepared && (err != nil || !fi.IsDir()) {
@@ -288,6 +289,22 @@ func (d *Daemon) normalize(r model.Request) (model.Request, error) {
 			return r, fmt.Errorf("lock scope is node or cluster, not %q", r.Locks[i].Scope)
 		}
 	}
+	if r.Shell != "" {
+		known := false
+		for _, sh := range proc.Shells {
+			known = known || sh == r.Shell
+		}
+		if !known {
+			return r, fmt.Errorf("unknown shell %q (one of %v)", r.Shell, proc.Shells)
+		}
+		goos, need := proc.ShellNeeds(r.Shell)
+		if goos != "" && r.OS == "" {
+			r.OS = goos
+		}
+		if need != "" && !contains(r.Needs, need) {
+			r.Needs = append(r.Needs, need)
+		}
+	}
 	for _, n := range r.Needs {
 		if _, err := capability.ParseNeed(n); err != nil {
 			return r, err
@@ -309,6 +326,8 @@ func autoKey(r model.Request) string {
 	for _, o := range r.Outputs {
 		fmt.Fprintf(h, "out=%s\x00", o)
 	}
+	// Where it may run is part of what it is: the same command for another OS is another task.
+	fmt.Fprintf(h, "place=%s/%s/%s/%s/%v/%v\x00", r.OS, r.Arch, r.Node, r.Shell, r.Needs, r.Tags)
 	keys := make([]string, 0, len(r.Env))
 	for k := range r.Env {
 		keys = append(keys, k)
@@ -360,6 +379,9 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	}
 	if r.OriginHost == "" {
 		r.OriginHost = d.originHostLocked(r.Origin)
+	}
+	if r.OriginOS == "" {
+		r.OriginOS = d.originOSLocked(r.Origin)
 	}
 	if err := d.resolvePipelineLocked(&r); err != nil {
 		return model.View{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
@@ -449,7 +471,7 @@ type lockState struct {
 func (d *Daemon) startLocked(j *model.Job, node string, now time.Time) {
 	r := j.Request
 	spec := supervisor.Spec{Cmd: r.Cmd, Cwd: r.Cwd, Env: r.Env, TimeoutSec: r.TimeoutSec, IdleTimeoutSec: *r.IdleTimeoutSec,
-		FailOn: r.FailOn, ReadyOn: r.ReadyOn, Path: r.Path, Plugin: r.Plugin, Args: r.Args}
+		FailOn: r.FailOn, ReadyOn: r.ReadyOn, Path: r.Path, Plugin: r.Plugin, Args: r.Args, Shell: r.Shell}
 	if d.Config.MaxLogMB > 0 {
 		spec.LogCapBytes = int64(d.Config.MaxLogMB) << 20
 	}
@@ -480,7 +502,7 @@ func (d *Daemon) startLocked(j *model.Job, node string, now time.Time) {
 	spec.Outputs = r.Outputs
 	o := StartOrder{ID: j.ID, Spec: spec, Inputs: d.stageInputsLocked(j)}
 	if r.Snapshot != nil && !r.Here {
-		o.Snapshot, o.OriginHost = r.Snapshot, r.OriginHost
+		o.Snapshot, o.OriginHost, o.OriginOS = r.Snapshot, r.OriginHost, r.OriginOS
 	}
 	d.starts[j.ID] = o
 	d.notifyLocked()
@@ -761,3 +783,10 @@ func absDur(d time.Duration) time.Duration {
 
 // WithDefaults fills in the defaults of every unset setting.
 func (c Config) WithDefaults() Config { return c.withDefaults() }
+
+// absAnywhere reports a path that is absolute on some OS: a request prepared on a Windows node carries C:\...,
+// which a coordinator on macOS or Linux would not call absolute.
+func absAnywhere(p string) bool {
+	return strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\\`) ||
+		(len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') && (p[0]|0x20 >= 'a' && p[0]|0x20 <= 'z'))
+}

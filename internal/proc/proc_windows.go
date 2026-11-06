@@ -59,6 +59,9 @@ func Shell(cmd string) *exec.Cmd {
 // ShellPipefail is Shell: cmd.exe has no pipefail, a pipeline's status is the last command's.
 func ShellPipefail(cmd string) *exec.Cmd { return Shell(cmd) }
 
+// PipefailShell is "": no shell here supports pipefail.
+func PipefailShell() string { return "" }
+
 // NewGroup prepares c to run in its own process group and Job Object. The process is created suspended; the
 // caller must call Started right after c.Start, which puts it in the job and lets it run.
 func NewGroup(c *exec.Cmd) {
@@ -381,4 +384,15 @@ func Alive(pid int) bool {
 func Signal(pid int) {}
 
 // StartTime is not implemented on Windows; callers then never kill by a recorded pid.
-func StartTime(pid int) (time.Time, bool) { return time.Time{}, false }
+func StartTime(pid int) (time.Time, bool) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return time.Time{}, false
+	}
+	defer windows.CloseHandle(h)
+	var created, exited, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &created, &exited, &kernel, &user); err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(0, created.Nanoseconds()), true
+}

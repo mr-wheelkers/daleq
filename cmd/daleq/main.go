@@ -47,6 +47,7 @@ const usage = `daleq — run long commands for agents without blocking them
       --needs CAP[>=VER]  capability on the machine, repeatable (e.g. go>=1.23, docker, xcode)
       --os OS  --arch ARCH  --node NODE  --tag TAG  --memory MB    where it may run
       --here              run on this machine only (no snapshot of the source for another machine)
+      --shell SH          sh, bash, cmd, powershell or pwsh (default: sh, cmd.exe on Windows); places it on a node that has it
       --output PATH       keep a path or glob (relative to the cwd) when the job succeeds, repeatable
       --after REF         start only after that job succeeded (cancelled if it fails), repeatable
       --input REF:OUTPUT[:DIR]  unpack another job's output into the cwd (or DIR) first; implies --after
@@ -417,6 +418,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	fs.StringVar(&r.Node, "node", "", "")
 	fs.IntVar(&r.MemoryMB, "memory", 0, "")
 	fs.BoolVar(&r.Here, "here", false, "")
+	fs.StringVar(&r.Shell, "shell", "", "")
 	var after, inputs, outputs multi
 	fs.Var(&after, "after", "")
 	fs.Var(&inputs, "input", "")

@@ -88,7 +88,7 @@ func TestTakeAndCheckout(t *testing.T) {
 	there := blob.Store{Root: filepath.Join(node, "blobs")}
 	fetched := 0
 	fetch := func(sha string) (io.ReadCloser, error) { fetched++; return here.Open(sha) }
-	cwd, err := Checkout(context.Background(), node, "job1", snap, there, fetch, t.Logf)
+	cwd, err := Checkout(context.Background(), node, "job1", snap, there, fetch, t.Logf, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestTakeAndCheckout(t *testing.T) {
 	}
 
 	// A second job from the same source reuses the repository and the blobs.
-	if _, err := Checkout(context.Background(), node, "job2", snap, there, fetch, t.Logf); err != nil {
+	if _, err := Checkout(context.Background(), node, "job2", snap, there, fetch, t.Logf, nil); err != nil {
 		t.Fatal(err)
 	}
 	if fetched != 2 {
@@ -124,5 +124,14 @@ func TestTakeAndCheckout(t *testing.T) {
 func TestTakeOutsideGit(t *testing.T) {
 	if _, err := Take(t.TempDir(), blob.Store{Root: t.TempDir()}); err != ErrNotGit {
 		t.Fatalf("%v", err)
+	}
+}
+
+func TestRemoteWithoutCredentials(t *testing.T) {
+	if got := withoutCredentials("https://me:ghp_token@github.com/o/r.git"); got != "https://github.com/o/r.git" {
+		t.Fatal(got)
+	}
+	if got := withoutCredentials("git@github.com:o/r.git"); got != "git@github.com:o/r.git" {
+		t.Fatal(got)
 	}
 }

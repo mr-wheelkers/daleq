@@ -125,7 +125,7 @@ func (c Client) Call(req server.Request) (server.Response, error) {
 	}
 	if c.Remote != nil && req.Op == server.OpSubmit && req.Job != nil && !req.Job.Prepared {
 		// The coordinator is another machine: what needs this machine's files happens here.
-		j, err := prepareHere(*req.Job)
+		j, err := prepareHere(c.Paths, *req.Job)
 		if err != nil {
 			return server.Response{}, &Error{Code: "bad_request", Msg: err.Error()}
 		}
@@ -413,7 +413,7 @@ func (c Client) Blob(sha string) (io.ReadCloser, error) {
 
 // prepareHere checks the cwd, runs a plugin job's Prepare and takes the source fingerprint on the submitting
 // machine.
-func prepareHere(j model.Request) (model.Request, error) {
+func prepareHere(paths store.Paths, j model.Request) (model.Request, error) {
 	if j.Cwd == "" {
 		return j, errors.New("cwd is required")
 	}
@@ -422,7 +422,9 @@ func prepareHere(j model.Request) (model.Request, error) {
 	}
 	if j.Plugin != "" {
 		var err error
-		if j, err = server.PreparePlugin(j); err != nil {
+		var cfg server.Config // this machine's plugin settings
+		_ = store.ReadJSON(paths.Config(), &cfg)
+		if j, err = server.PreparePlugin(j, cfg.Plugins[j.Plugin]); err != nil {
 			return j, err
 		}
 	}

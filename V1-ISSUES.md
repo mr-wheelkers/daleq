@@ -19,3 +19,4 @@ Status: `fixed in <commit>` · `recorded in IDEAS.md / PLAN.md` · `won't fix (w
 | 10 | A failed job with 0 bytes of output reads as just "failed, exit 1": `next` now says there was no output and to check the command and cwd | Phase 4 session | fixed in 19fd1bf |
 | 11 | Resubmitting after an edit reruns (fingerprint changed) with nothing saying so: submit results now carry `previous: "ID (succeeded 4m ago; the source changed since)"` and the other reasons | Phase 4 session | fixed in ef25e59 |
 | 12 | `gofmt -l .` (and grep -r, find) walk into nested `.claude/worktrees/*` checkouts. Not daleq's to fix (Go's `./...` already skips dot-dirs); skill now mentions it | Phase 4 session | documented in ef25e59 |
+| 13 | Pipefail was off on Ubuntu (dash has no pipefail, so the probe fell back to plain sh): now falls back to `bash -o pipefail`; verified on Ubuntu 24.04 | Phase 4 session (WSL box) | fixed in 8a4b315 |

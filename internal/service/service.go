@@ -1,5 +1,5 @@
 // Package service installs daleq's daemon as a per-user service: a launchd agent on macOS, a systemd user unit on
-// Linux. It is optional: any daleq call starts the daemon on demand. The service runs `daleq serve --standby`, so
+// Linux, a scheduled task at logon on Windows (running a small .cmd launcher). It is optional: any daleq call starts the daemon on demand. The service runs `daleq serve --standby`, so
 // when a daemon started on demand already runs, the service waits and takes over once it exits instead of
 // failing in a restart loop. Stopping the service stops only the daemon; jobs keep running under their
 // supervisors, as with any daemon restart.
@@ -53,7 +53,10 @@ func Default() Manager {
 }
 
 // ErrUnsupported is returned on systems without a supported service manager.
-var ErrUnsupported = errors.New("daleq service supports macOS (launchd) and Linux (systemd --user); elsewhere the daemon starts on demand")
+var ErrUnsupported = errors.New("daleq service supports macOS (launchd), Linux (systemd --user) and Windows (Task Scheduler); elsewhere the daemon starts on demand")
+
+// Task is the Windows scheduled task's name.
+const Task = "daleq"
 
 // File is where the service definition goes.
 func (m Manager) File() (string, error) {
@@ -66,6 +69,12 @@ func (m Manager) File() (string, error) {
 			cfg = filepath.Join(m.HomeDir, ".config")
 		}
 		return filepath.Join(cfg, "systemd", "user", Unit), nil
+	case "windows":
+		base := os.Getenv("LOCALAPPDATA")
+		if base == "" {
+			base = filepath.Join(m.HomeDir, "AppData", "Local")
+		}
+		return filepath.Join(base, "daleq", "daleq-service.cmd"), nil
 	}
 	return "", ErrUnsupported
 }
@@ -77,8 +86,26 @@ func (m Manager) Render(s Spec) (string, error) {
 		return renderPlist(s), nil
 	case "linux":
 		return renderUnit(s), nil
+	case "windows":
+		return renderCmd(s), nil
 	}
 	return "", ErrUnsupported
+}
+
+// renderCmd is the launcher the scheduled task runs: the environment, then serve --standby (which waits for a
+// daemon started on demand and takes over when it exits).
+func renderCmd(s Spec) string {
+	var b strings.Builder
+	b.WriteString("@echo off\r\nrem daleq daemon, started at logon by the scheduled task \"" + Task + "\"\r\n")
+	for _, kv := range env(s) {
+		b.WriteString("set \"" + kv[0] + "=" + kv[1] + "\"\r\n")
+	}
+	line := "\"" + s.Exe + "\" serve --standby"
+	if s.LogFile != "" {
+		line += " >> \"" + s.LogFile + "\" 2>&1"
+	}
+	b.WriteString(line + "\r\n")
+	return b.String()
 }
 
 // ResolveExe is the absolute, symlink-free path of the running binary; a `go run` binary is refused, since it
@@ -125,6 +152,13 @@ func (m Manager) Install(s Spec) (string, error) {
 				return file, fmt.Errorf("systemctl --user %s: %v: %s", strings.Join(args, " "), err, out)
 			}
 		}
+	case "windows":
+		if out, err := m.Run("schtasks", "/Create", "/F", "/SC", "ONLOGON", "/RL", "LIMITED", "/TN", Task, "/TR", "\""+file+"\""); err != nil {
+			return file, fmt.Errorf("schtasks /Create: %v: %s", err, out)
+		}
+		if out, err := m.Run("schtasks", "/Run", "/TN", Task); err != nil {
+			return file, fmt.Errorf("schtasks /Run: %v: %s", err, out)
+		}
 	}
 	return file, nil
 }
@@ -141,6 +175,9 @@ func (m Manager) Uninstall() (string, error) {
 		_, _ = m.Run("launchctl", "bootout", m.target())
 	case "linux":
 		_, _ = m.Run("systemctl", "--user", "disable", "--now", Unit)
+	case "windows":
+		_, _ = m.Run("schtasks", "/End", "/TN", Task)
+		_, _ = m.Run("schtasks", "/Delete", "/F", "/TN", Task)
 	}
 	if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return file, err
@@ -172,6 +209,18 @@ func (m Manager) Status() (installed bool, line string, err error) {
 			line += ", pid " + pid
 		}
 		return true, line, nil
+	case "windows":
+		out, err := m.Run("schtasks", "/Query", "/TN", Task, "/FO", "LIST")
+		if err != nil {
+			return true, "launcher at " + file + " but no scheduled task (daleq service install creates it)", nil
+		}
+		status := ""
+		for _, l := range strings.Split(out, "\n") {
+			if k, v, ok := strings.Cut(l, ":"); ok && strings.TrimSpace(k) == "Status" {
+				status = strings.TrimSpace(v)
+			}
+		}
+		return true, "scheduled task " + Task + " (at logon): " + orDash(status), nil
 	default:
 		out, _ := m.Run("systemctl", "--user", "is-active", Unit)
 		return true, "systemd user unit " + Unit + ": " + orDash(out), nil

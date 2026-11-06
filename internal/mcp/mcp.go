@@ -205,6 +205,7 @@ func tools() []any {
 				"node":      str("Run only on this node"),
 				"tags":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Node tags the job needs (set in a node's config.json)"},
 				"memory_mb": num("Memory the job needs; a node is not overbooked"),
+				"shell":     map[string]any{"type": "string", "enum": []string{"sh", "bash", "cmd", "powershell", "pwsh"}, "description": "Shell for cmd (default sh, or cmd.exe on Windows); the job goes to a node that has it"},
 				"here":      boolean("In a cluster: run on this machine only, with no snapshot of the source sent to another machine"),
 				"outputs":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Paths or globs (relative to cwd) to keep when the job succeeds, for later jobs (inputs) or daleq_fetch"},
 				"after":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Job ids/keys this one runs after; it is cancelled if one of them fails. Submit a whole chain at once."},
