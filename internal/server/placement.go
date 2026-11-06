@@ -1,0 +1,422 @@
+package server
+
+// Placement (PLAN phase 4, step 2). Every pass walks the queue in priority order and, for each job, looks at
+// every node twice:
+//
+//   - could it ever run there? (static: OS, arch, tags, pinned node, the machine its files are on, capabilities,
+//     memory, pool sizes). When no known node could, the job fails at once with the reason: impossible in this
+//     cluster, or something to install on a named node. When a node has not finished detecting its
+//     capabilities yet, or no node has joined, the job waits.
+//   - can it run there now? (dynamic: CPU budget, IO slots, memory, node- and cluster-scope locks, free pool slots).
+//
+// Among the nodes where it can run now it goes to the least loaded. Budgets, IO slots, memory, pools and
+// node-scope locks are per node; cluster-scope locks are cluster-wide. A job that has waited StarvationMin
+// reserves what it is missing on the nodes it could use, so smaller jobs stop back-filling around it.
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/mr-wheelkers/daleq/internal/capability"
+	"github.com/mr-wheelkers/daleq/internal/model"
+)
+
+// nodeLoad is a node as one scheduling pass sees it.
+type nodeLoad struct {
+	id          string
+	info        NodeInfo
+	live        bool
+	cpu, io     int
+	mem         int
+	cpuReserved bool
+}
+
+func (n *nodeLoad) budget(def int) int {
+	if n.info.CPUBudget > 0 {
+		return n.info.CPUBudget
+	}
+	return def
+}
+
+func (n *nodeLoad) ioSlots(def int) int {
+	if n.info.IOSlots > 0 {
+		return n.info.IOSlots
+	}
+	return def
+}
+
+// nodesLocked lists the known nodes: the coordinator's own (unless it runs none) and every node that synced.
+func (d *Daemon) nodesLocked() []*nodeLoad {
+	var out []*nodeLoad
+	seen := map[string]bool{}
+	if !d.Config.NoLocalNode {
+		info := d.LocalNodeInfo()
+		if n := d.nodes[d.NodeID]; n != nil {
+			info = n.info
+		}
+		out = append(out, &nodeLoad{id: d.NodeID, info: info, live: true})
+		seen[d.NodeID] = true
+	}
+	ids := make([]string, 0, len(d.nodes))
+	for id := range d.nodes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		n := d.nodes[id]
+		out = append(out, &nodeLoad{id: id, info: n.info, live: !n.lost})
+	}
+	return out
+}
+
+// lockKey is where a lock lives: per node, or cluster-wide.
+func lockKey(node string, l model.Lock) string {
+	if l.Scope == model.ScopeCluster {
+		return "cluster\x00" + l.Name
+	}
+	return node + "\x00" + l.Name
+}
+
+func locksFreeOn(node string, want []model.Lock, held map[string]*lockState, reserved map[string]bool) (free, blockedByReservation bool) {
+	for _, l := range want {
+		k := lockKey(node, l)
+		if reserved[k] {
+			return false, true
+		}
+		s := held[k]
+		if s == nil {
+			continue
+		}
+		if s.exclusive || (l.Mode != model.Shared && s.shared > 0) {
+			return false, false
+		}
+	}
+	return true, false
+}
+
+func takeLocksOn(node string, want []model.Lock, held map[string]*lockState) {
+	for _, l := range want {
+		k := lockKey(node, l)
+		s := held[k]
+		if s == nil {
+			s = &lockState{}
+			held[k] = s
+		}
+		if l.Mode == model.Shared {
+			s.shared++
+		} else {
+			s.exclusive = true
+		}
+	}
+}
+
+// fitKind says why a node could never run a job.
+type fitKind int
+
+const (
+	fits      fitKind = iota
+	elsewhere         // pinned to another node: says nothing about the job
+	filesAway         // could run there, but its files are on another machine
+	unknown           // the node has not reported enough yet: wait
+	install           // a capability, tag or pool is missing but could be added
+	never             // the node can never run it
+)
+
+// staticFit says whether a node could ever run a request, and if not, why.
+func (d *Daemon) staticFit(n *nodeLoad, r model.Request) (fitKind, string) {
+	info := n.info
+	if r.Node != "" && r.Node != n.id {
+		return elsewhere, ""
+	}
+	away := r.HealSlot == nil && r.OriginHost != "" && info.Hostname != "" && !sameHost(info.Hostname, r.OriginHost)
+	if r.OS != "" && info.OS != "" && info.OS != r.OS {
+		return never, fmt.Sprintf("%s is %s, the job needs %s", n.id, info.OS, r.OS)
+	}
+	if r.Arch != "" && info.Arch != "" && info.Arch != r.Arch {
+		return never, fmt.Sprintf("%s is %s, the job needs %s", n.id, info.Arch, r.Arch)
+	}
+	if r.MemoryMB > 0 && info.MemoryMB > 0 && r.MemoryMB > info.MemoryMB {
+		return never, fmt.Sprintf("%s has %d MB of memory, the job needs %d", n.id, info.MemoryMB, r.MemoryMB)
+	}
+	for _, need := range r.Needs {
+		nd, err := capability.ParseNeed(need)
+		if err != nil {
+			return never, err.Error()
+		}
+		if info.OS != "" && !capability.PossibleOn(nd.Name, info.OS) {
+			return never, fmt.Sprintf("%s cannot exist on %s (%s)", nd.Name, info.OS, n.id)
+		}
+		if !info.CapsKnown && n.id == d.NodeID && !d.Config.NoLocalNode && len(info.Caps) == 0 {
+			return unknown, n.id + " is still detecting its tools"
+		}
+		if !info.CapsKnown {
+			return unknown, n.id + " has not reported its tools yet"
+		}
+		if !nd.Satisfied(info.Caps) {
+			have := ""
+			if v, ok := info.Caps[nd.Name]; ok {
+				have = fmt.Sprintf(" (it has %s %s)", nd.Name, v)
+			}
+			return install, fmt.Sprintf("install %s on %s%s", nd, n.id, have)
+		}
+	}
+	for _, t := range r.Tags {
+		if !contains(info.Tags, t) {
+			return install, fmt.Sprintf("tag %s on %s (\"tags\" in its config.json)", t, n.id)
+		}
+	}
+	for name, count := range r.Resources {
+		key := d.poolKey(n.id, name)
+		if d.pools[key] == nil {
+			return install, fmt.Sprintf("%s has no %s pool", n.id, name)
+		}
+		if usable := d.usableLocked(key); count > usable {
+			return never, fmt.Sprintf("needs %d %s slot(s), %s has %d usable (daleq doctor; daleq pools reset)", count, name, n.id, usable)
+		}
+	}
+	if away {
+		return filesAway, fmt.Sprintf("%s could run it, but its files are on %s (submit it from %s)", n.id, r.OriginHost, n.id)
+	}
+	return fits, ""
+}
+
+func sameHost(a, b string) bool {
+	short := func(h string) string {
+		h = strings.ToLower(h)
+		if i := strings.IndexByte(h, '.'); i > 0 {
+			h = h[:i]
+		}
+		return h
+	}
+	return short(a) == short(b)
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// unfit explains why no node could run a request, and whether it should wait instead of failing.
+func (d *Daemon) unfit(nodes []*nodeLoad, r model.Request) (reason string, wait bool) {
+	var installs, nevers, unknowns, aways []string
+	for _, n := range nodes {
+		switch k, why := d.staticFit(n, r); k {
+		case filesAway:
+			aways = append(aways, why)
+		case unknown:
+			unknowns = append(unknowns, why)
+		case install:
+			installs = append(installs, why)
+		case never:
+			nevers = append(nevers, why)
+		}
+	}
+	switch {
+	case len(nodes) == 0:
+		return "waiting for a node to join", true
+	case len(unknowns) > 0:
+		return unknowns[0], true
+	case len(installs) > 0:
+		return "needs an install: " + strings.Join(append(installs, aways...), "; "), false
+	case len(aways) > 0:
+		return "cannot run where its files are: " + strings.Join(append(nevers, aways...), "; "), false
+	case len(nevers) > 0:
+		return "impossible in this cluster: " + strings.Join(nevers, "; "), false
+	case r.Node != "":
+		return "no node " + r.Node + " has joined", true
+	}
+	return "waiting for the machine its files are on (" + r.OriginHost + ") to run a node", true
+}
+
+// usageByNode sums what running jobs hold per node, and the locks (keyed per scope).
+func (d *Daemon) usageByNode(nodes []*nodeLoad) (map[string]*nodeLoad, map[string]*lockState) {
+	byID := map[string]*nodeLoad{}
+	for _, n := range nodes {
+		byID[n.id] = n
+	}
+	locks := map[string]*lockState{}
+	for _, j := range d.jobs {
+		if j.State != model.Running && j.State != model.Ready {
+			continue
+		}
+		if n := byID[j.Node]; n != nil {
+			if j.Request.Kind == model.IO {
+				n.io++
+			} else {
+				n.cpu += j.Request.Weight
+			}
+			n.mem += j.Request.MemoryMB
+		}
+		takeLocksOn(j.Node, j.Request.Locks, locks)
+	}
+	return byID, locks
+}
+
+// scheduleLocked starts every queued job that fits somewhere, highest effective priority first.
+func (d *Daemon) scheduleLocked() {
+	now := d.Now()
+	nodes := d.nodesLocked()
+	_, held := d.usageByNode(nodes)
+	reservedLocks := map[string]bool{} // wanted by a starving job: no new holders
+	reservedPools := map[string]bool{}
+	starving := func(j *model.Job) bool {
+		return now.Sub(j.SubmittedAt) >= time.Duration(d.Config.StarvationMin)*time.Minute
+	}
+	waiting := map[string]string{}
+	for _, j := range d.queueLocked(now) {
+		r := j.Request
+		if r.NotBefore != nil && now.Before(*r.NotBefore) {
+			waiting[j.ID] = "retry not before " + r.NotBefore.Local().Format("15:04:05")
+			continue
+		}
+		var candidates []*nodeLoad
+		for _, n := range nodes {
+			if k, _ := d.staticFit(n, r); k == fits {
+				candidates = append(candidates, n)
+			}
+		}
+		if len(candidates) == 0 {
+			reason, wait := d.unfit(nodes, r)
+			if !wait {
+				d.finishLocked(j, now, model.Failed, nil, "cannot run: "+reason)
+				continue
+			}
+			waiting[j.ID] = reason
+			continue
+		}
+		var best *nodeLoad
+		bestScore := 0.0
+		why := ""
+		for _, n := range candidates {
+			if !n.live {
+				why = n.id + " is not reporting"
+				continue
+			}
+			w := min(max(r.Weight, 1), n.budget(d.Config.CPUBudget))
+			if free, byRes := locksFreeOn(n.id, r.Locks, held, reservedLocks); !free {
+				why = "waiting for a lock"
+				if !byRes && starving(j) {
+					for _, l := range r.Locks {
+						reservedLocks[lockKey(n.id, l)] = true
+					}
+				}
+				continue
+			}
+			if len(r.Resources) > 0 && !d.resourcesFreeLocked(r, n.id, reservedPools) {
+				why = "waiting for " + poolNames(r.Resources) + " on " + n.id
+				blocked := false
+				for name := range r.Resources {
+					blocked = blocked || reservedPools[d.poolKey(n.id, name)]
+				}
+				if !blocked && d.reclaimLeasesLocked(j, n.id, now) {
+					for name := range r.Resources { // the reclaimed slots are healing for this job
+						reservedPools[d.poolKey(n.id, name)] = true
+					}
+					continue
+				}
+				if starving(j) {
+					for name := range r.Resources {
+						reservedPools[d.poolKey(n.id, name)] = true
+					}
+				}
+				continue
+			}
+			if r.MemoryMB > 0 && n.info.MemoryMB > 0 && n.mem+r.MemoryMB > n.info.MemoryMB {
+				why = fmt.Sprintf("waiting for memory on %s (%d of %d MB in use)", n.id, n.mem, n.info.MemoryMB)
+				continue
+			}
+			var score float64
+			if r.Kind == model.IO {
+				slots := n.ioSlots(d.Config.IOSlots)
+				if n.io >= slots {
+					why = fmt.Sprintf("io slots full on %s (%d)", n.id, slots)
+					continue
+				}
+				score = float64(n.io+1) / float64(slots)
+			} else {
+				budget := n.budget(d.Config.CPUBudget)
+				if n.cpuReserved {
+					why = "cpu held for a job that waited longer on " + n.id
+					continue
+				}
+				if n.cpu+w > budget {
+					why = fmt.Sprintf("cpu %d/%d on %s", n.cpu, budget, n.id)
+					if starving(j) {
+						n.cpuReserved = true // let it drain for this one
+					}
+					continue
+				}
+				score = float64(n.cpu+w) / float64(budget)
+			}
+			if best == nil || score < bestScore {
+				best, bestScore = n, score
+			}
+		}
+		if best == nil {
+			waiting[j.ID] = why
+			continue
+		}
+		if r.Kind != model.IO {
+			if w := min(max(r.Weight, 1), best.budget(d.Config.CPUBudget)); w != r.Weight {
+				j.Request.Weight = w // capped to the node's budget
+			}
+		}
+		if len(r.Resources) > 0 {
+			d.leaseLocked(j, best.id)
+		}
+		d.startLocked(j, best.id, now)
+		if r.Kind == model.IO {
+			best.io++
+		} else {
+			best.cpu += j.Request.Weight
+		}
+		best.mem += r.MemoryMB
+		takeLocksOn(best.id, r.Locks, held)
+	}
+	d.waiting = waiting
+}
+
+func poolNames(res map[string]int) string {
+	names := make([]string, 0, len(res))
+	for k, n := range res {
+		names = append(names, fmt.Sprintf("%d %s", n, k))
+	}
+	sort.Strings(names)
+	return strings.Join(names, ", ")
+}
+
+// placementCheckLocked refuses, at submit, a request no known node could ever run (and says why).
+func (d *Daemon) placementCheckLocked(r model.Request) error {
+	nodes := d.nodesLocked()
+	for _, n := range nodes {
+		if k, _ := d.staticFit(n, r); k == fits {
+			return nil
+		}
+	}
+	if reason, wait := d.unfit(nodes, r); !wait {
+		return fmt.Errorf("cannot run: %s", reason)
+	}
+	return nil
+}
+
+// originHost is the hostname of the machine a request was submitted from.
+func (d *Daemon) originHostLocked(origin string) string {
+	if origin == "" || origin == d.NodeID {
+		h, _ := os.Hostname()
+		return h
+	}
+	if n := d.nodes[origin]; n != nil {
+		return n.info.Hostname
+	}
+	return ""
+}

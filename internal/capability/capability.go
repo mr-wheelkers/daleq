@@ -1,0 +1,219 @@
+// Package capability is daleq's catalog of tools a machine may have, and the matching of a job's needs against a
+// node's capabilities.
+//
+// The catalog is written by hand, never decided at scheduling time: each entry says how to detect the tool and
+// its version, on which operating systems it can exist at all, and what else it requires. That is what lets the
+// scheduler tell a job that can never run in this cluster ("xcode" with no macOS node) from one that needs
+// something installed ("go" missing on a Linux node) from one that only has to wait.
+package capability
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Entry is one tool in the catalog.
+type Entry struct {
+	Name     string
+	Detect   []string // command and arguments that print the version
+	Version  string   // regex whose first group is the version in Detect's output ("" = presence only)
+	OS       []string // where it can exist at all (empty = everywhere)
+	Requires []string // other capabilities it needs
+	Note     string   // a gotcha worth telling the user
+}
+
+// Catalog is the built-in list. Plugins and users can add tags of their own; anything not in the catalog is
+// matched by name only.
+var Catalog = []Entry{
+	{Name: "git", Detect: []string{"git", "--version"}, Version: `git version (\d+(?:\.\d+)+)`},
+	{Name: "go", Detect: []string{"go", "version"}, Version: `go(\d+(?:\.\d+)+)`},
+	{Name: "python3", Detect: []string{"python3", "--version"}, Version: `Python (\d+(?:\.\d+)+)`},
+	{Name: "node", Detect: []string{"node", "--version"}, Version: `v(\d+(?:\.\d+)+)`},
+	{Name: "java", Detect: []string{"java", "-version"}, Version: `version "(\d+(?:\.\d+)*)`},
+	{Name: "docker", Detect: []string{"docker", "--version"}, Version: `version (\d+(?:\.\d+)+)`,
+		Note: "Docker Desktop on macOS and Windows has license terms; native on Linux"},
+	{Name: "xcode", Detect: []string{"xcodebuild", "-version"}, Version: `Xcode (\d+(?:\.\d+)+)`, OS: []string{"darwin"},
+		Note: "macOS only; installed by hand (App Store or xcodes), about 40 GB"},
+	{Name: "ios-sim", Detect: []string{"xcrun", "simctl", "help"}, OS: []string{"darwin"}, Requires: []string{"xcode"},
+		Note: "needs Xcode; simulator runtimes are downloaded per iOS version"},
+	{Name: "android-sdk", Detect: []string{"sdkmanager", "--version"}, Version: `(\d+(?:\.\d+)+)`,
+		Note: "x86 emulator images are slow on ARM; Linux needs KVM"},
+	{Name: "cuda", Detect: []string{"nvcc", "--version"}, Version: `release (\d+(?:\.\d+)+)`, OS: []string{"linux", "windows"},
+		Note: "needs an NVIDIA GPU"},
+	{Name: "directx", Detect: []string{"dxdiag", "/?"}, OS: []string{"windows"}, Note: "Windows only; depends on the GPU driver"},
+	{Name: "pwsh", Detect: []string{"pwsh", "-NoLogo", "-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"},
+		Version: `(\d+(?:\.\d+)+)`},
+	{Name: "msbuild", Detect: []string{"msbuild", "-version"}, Version: `(\d+(?:\.\d+)+)`, OS: []string{"windows"}},
+}
+
+// Lookup finds a catalog entry.
+func Lookup(name string) (Entry, bool) {
+	for _, e := range Catalog {
+		if e.Name == name {
+			return e, true
+		}
+	}
+	return Entry{}, false
+}
+
+// PossibleOn reports whether a capability can exist on an OS at all.
+func PossibleOn(name, goos string) bool {
+	e, ok := Lookup(name)
+	if !ok {
+		return true
+	}
+	if len(e.OS) > 0 && !contains(e.OS, goos) {
+		return false
+	}
+	for _, r := range e.Requires {
+		if !PossibleOn(r, goos) {
+			return false
+		}
+	}
+	return true
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// Detect runs every catalog entry that can exist on this OS and returns what is present: name → version ("" when
+// the tool has no version to report).
+func Detect() map[string]string {
+	out := map[string]string{}
+	for _, e := range Catalog {
+		if len(e.OS) > 0 && !contains(e.OS, runtime.GOOS) {
+			continue
+		}
+		if v, ok := detect(e); ok {
+			out[e.Name] = v
+		}
+	}
+	for name := range out { // a capability whose requirements are missing is not usable
+		e, _ := Lookup(name)
+		for _, r := range e.Requires {
+			if _, ok := out[r]; !ok {
+				delete(out, name)
+			}
+		}
+	}
+	return out
+}
+
+func detect(e Entry) (string, bool) {
+	if _, err := exec.LookPath(e.Detect[0]); err != nil {
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, e.Detect[0], e.Detect[1:]...).CombinedOutput()
+	if e.Version == "" {
+		return "", err == nil
+	}
+	m := regexp.MustCompile(e.Version).FindSubmatch(out)
+	if m == nil {
+		if err != nil {
+			return "", false
+		}
+		return "", true // present, version unknown
+	}
+	return string(m[1]), true
+}
+
+// Need is one parsed requirement, e.g. "go>=1.23".
+type Need struct {
+	Name string
+	Op   string // "", ">=", ">", "=", "<", "<="
+	Ver  string
+}
+
+var needRE = regexp.MustCompile(`^([A-Za-z0-9_.+-]+?)\s*(?:(>=|<=|==|=|>|<)\s*([0-9][0-9.]*))?$`)
+
+// ParseNeed parses "name", "name>=1.2", "name=3".
+func ParseNeed(s string) (Need, error) {
+	m := needRE.FindStringSubmatch(strings.TrimSpace(s))
+	if m == nil {
+		return Need{}, fmt.Errorf("need %q: use NAME or NAME>=VERSION", s)
+	}
+	op := m[2]
+	if op == "==" {
+		op = "="
+	}
+	return Need{Name: m[1], Op: op, Ver: m[3]}, nil
+}
+
+func (n Need) String() string { return n.Name + n.Op + n.Ver }
+
+// Satisfied reports whether a node's capabilities meet the need.
+func (n Need) Satisfied(caps map[string]string) bool {
+	v, ok := caps[n.Name]
+	if !ok {
+		return false
+	}
+	if n.Op == "" {
+		return true
+	}
+	if v == "" {
+		return false // a version is asked for and none is known
+	}
+	c := Compare(v, n.Ver)
+	switch n.Op {
+	case ">=":
+		return c >= 0
+	case ">":
+		return c > 0
+	case "=":
+		return c == 0 || strings.HasPrefix(v+".", n.Ver+".")
+	case "<":
+		return c < 0
+	case "<=":
+		return c <= 0
+	}
+	return false
+}
+
+// Compare compares dotted versions numerically: -1, 0 or 1.
+func Compare(a, b string) int {
+	as, bs := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(as) || i < len(bs); i++ {
+		var x, y int
+		if i < len(as) {
+			x, _ = strconv.Atoi(as[i])
+		}
+		if i < len(bs) {
+			y, _ = strconv.Atoi(bs[i])
+		}
+		if x != y {
+			if x < y {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+// Sorted lists capabilities as "name version" for display.
+func Sorted(caps map[string]string) []string {
+	out := make([]string, 0, len(caps))
+	for k, v := range caps {
+		if v != "" {
+			k += " " + v
+		}
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}

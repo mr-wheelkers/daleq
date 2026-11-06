@@ -34,8 +34,8 @@ agent to daleq.
   launches supervisors, watches them and reports back through one `node_sync` call, which also renews its lease.
   The daemon runs its own node in-process. With `"no_local_node": true` it only coordinates, and `daleq node`
   runs a node as its own process. A node that stops syncing for `lease_sec` loses its running jobs (`orphaned`),
-  and `daleq nodes` lists the nodes and when each last synced. This is the first step towards one queue across
-  several machines (PLAN.md, phase 4); today every node shares the coordinator's home on one machine.
+  and `daleq nodes` lists the nodes and when each last synced. Nodes can also be other machines: see
+  [Several machines](#several-machines).
 - **Output cap.** A job's output is capped at `max_log_mb` (default 200). `output.log` keeps the first half and
   then stops growing; the rest goes to rolling `output.<offset>.seg` files, of which the newest quarter to half of
   the cap is kept. The middle is dropped. Log offsets always count the full output, so `daleq logs --offset` and
@@ -214,6 +214,46 @@ is dirty and the plugin's heal runs before reuse. `daleq lease` exits 75 when no
 Each lease records its holder (`--holder`, default `$CLAUDE_SESSION_ID`), the time held and the time active
 (within the TTL of a holder's call); `daleq pools`, `daleq doctor` and `daleq top` show them, with the last few
 ended leases and why they ended. Leases survive daemon restarts with the rest of `pools.json`.
+
+## Several machines
+
+One queue can span several machines (a Mac, a Linux box, a Windows PC), connected over any network where they can
+reach each other: a LAN, Tailscale or WireGuard. One machine coordinates; every machine, the coordinator included,
+runs jobs as a node.
+
+```bash
+daleq cluster init --advertise mac.local        # on the coordinator: prints a one-time join command
+daleq cluster join mac.local:7787 TOKEN --ca FP # on each other machine
+daleq cluster status                            # role, coordinator, nodes and what each has
+daleq cluster token                             # another join command (each works once, for an hour)
+daleq cluster remove NODE                       # stop accepting a node's certificate
+daleq cluster leave                             # make this machine single again
+daleq cluster backup-ca DIR                     # keep the CA key safe (needed to recover the coordinator)
+```
+
+- **Security.** `cluster init` creates a small certificate authority. Joining sends a certificate request with
+  the token over TLS pinned to the CA fingerprint in the join command, so the token never reaches an impostor.
+  From then on every call is mutual TLS (TLS 1.3): the coordinator only answers certificates its CA signed, a
+  node can only sync as itself, and a removed node is refused at once. Nothing is installed or opened beyond the
+  coordinator's listening port (`--listen`, default `:7787`).
+- **Agents need no cluster knowledge.** On a joined machine, `daleq submit`, MCP and the hook talk to the
+  coordinator; the local daemon only runs that machine's node. What needs the submitter's files (the cwd check,
+  a plugin's `Prepare`, the source fingerprint) happens on the submitting machine.
+- **Placement.** Each node reports its OS, architecture, CPU budget, IO slots, memory, tags (`"tags"` in its
+  `config.json`), plugin pools and capabilities: a built-in catalog detects git, go, python3, node, java, docker,
+  xcode, ios-sim, android-sdk, cuda, directx, pwsh and msbuild with versions. A job may ask for `--os`, `--arch`,
+  `--node`, `--tag`, `--memory MB` and `--needs go>=1.23` (repeatable); plugins add their own (iOS: darwin and
+  ios-sim). Budgets, IO slots, memory, pools and node-scope locks are per node; `--lock NAME:cluster` is one holder
+  across all machines. Among the nodes that fit, the least loaded gets the job.
+- **Clear refusals.** A job no node could ever run fails at once with the reason: impossible in this cluster
+  (`xcode cannot exist on linux`), or something to install on a named node (`install go>=1.24 on linux-box (it
+  has go 1.23.2)`). A job that only has to wait says why in `status`, `wait`, MCP (`waiting`) and `daleq top`.
+- **Where files are.** For now a job runs on the machine it was submitted from (or one sharing its files), so its
+  working directory is there; snapshot checkouts that move a job's code to another machine are next (PLAN.md).
+- **Output.** A node on another machine ships output to the coordinator in chunks by offset, and the plugin
+  result with the outcome; the coordinator keeps a copy under the same log cap, so `logs`, `wait` and `status`
+  work from any machine. A node that goes quiet past `lease_sec` loses its running jobs (`orphaned`), exactly as
+  on one machine.
 
 ## Roadmap
 

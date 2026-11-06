@@ -55,6 +55,7 @@ type LeaseRequest struct {
 	TTLSec   float64 `json:"ttl_sec,omitempty"`
 	LapseSec float64 `json:"lapse_sec,omitempty"`
 	MaxSec   float64 `json:"max_sec,omitempty"`
+	Origin   string  `json:"-"` // the node asking (set by the coordinator, never by the client): leases are same-machine only
 }
 
 // ErrBusy is returned when no slot of a pool is free for a lease.
@@ -165,24 +166,39 @@ func (d *Daemon) AcquireLease(r LeaseRequest, maxWait time.Duration) (Lease, err
 	}
 	timer := time.NewTimer(maxWait)
 	defer timer.Stop()
+	origin := r.Origin
+	if origin == "" {
+		origin = d.NodeID
+	}
 	for {
 		d.mu.Lock()
-		p := d.pools[r.Pool]
+		// An agent leases a device on its own machine: the pool of that name on the asking node.
+		key := r.Pool
+		if !strings.Contains(key, "@") {
+			key = d.poolKey(origin, r.Pool)
+		}
+		p := d.pools[key]
+		if p != nil && p.Node != "" && p.Node != origin {
+			d.mu.Unlock()
+			return Lease{}, fmt.Errorf("%w: pool %s is on %s; leases are for devices on the agent's own machine (%s)", ErrBadRequest, key, p.Node, origin)
+		}
 		if p == nil {
 			names := make([]string, 0, len(d.pools))
-			for n := range d.pools {
-				names = append(names, n)
+			for n, q := range d.pools {
+				if q.Node == "" || q.Node == origin {
+					names = append(names, n)
+				}
 			}
 			sort.Strings(names)
 			d.mu.Unlock()
-			return Lease{}, fmt.Errorf("%w: no resource pool %q (pools: %s)", ErrBadRequest, r.Pool, strings.Join(names, ", "))
+			return Lease{}, fmt.Errorf("%w: no resource pool %q on %s (pools here: %s)", ErrBadRequest, r.Pool, origin, strings.Join(names, ", "))
 		}
-		if d.usableLocked(r.Pool) == 0 {
+		if d.usableLocked(key) == 0 {
 			d.mu.Unlock()
-			return Lease{}, fmt.Errorf("%w: pool %s has no usable slot (daleq doctor; daleq pools reset)", ErrBadRequest, r.Pool)
+			return Lease{}, fmt.Errorf("%w: pool %s has no usable slot (daleq doctor; daleq pools reset)", ErrBadRequest, key)
 		}
 		d.scheduleLocked() // queued jobs get first pick of what is free
-		if free := d.freeSlotsLocked(r.Pool); len(free) > 0 && !d.poolStarvedLocked(r.Pool) {
+		if free := d.freeSlotsLocked(key); len(free) > 0 && !d.poolStarvedLocked(key) {
 			l := d.leaseSlotLocked(free[0], r)
 			d.mu.Unlock()
 			return l, nil
@@ -192,15 +208,25 @@ func (d *Daemon) AcquireLease(r LeaseRequest, maxWait time.Duration) (Lease, err
 		select {
 		case <-ch:
 		case <-timer.C:
-			return Lease{}, fmt.Errorf("%w in pool %s: %s", ErrBusy, r.Pool, d.poolBusyNote(r.Pool))
+			key := r.Pool
+			if !strings.Contains(key, "@") {
+				d.mu.Lock()
+				key = d.poolKey(origin, r.Pool)
+				d.mu.Unlock()
+			}
+			return Lease{}, fmt.Errorf("%w in pool %s: %s", ErrBusy, key, d.poolBusyNote(key))
 		}
 	}
 }
 
 // poolStarvedLocked reports whether a queued job has waited past StarvationMin for slots of the pool: the
 // scheduler is gathering them for it, and a lease must not take them.
-func (d *Daemon) poolStarvedLocked(name string) bool {
+func (d *Daemon) poolStarvedLocked(key string) bool {
 	now := d.Now()
+	name := key
+	if p := d.pools[key]; p != nil && p.Name != "" {
+		name = p.Name
+	}
 	for _, j := range d.jobs {
 		if j.State == model.Queued && j.Request.Resources[name] > 0 &&
 			now.Sub(j.SubmittedAt) >= time.Duration(d.Config.StarvationMin)*time.Minute {
@@ -372,10 +398,10 @@ func (d *Daemon) lapseAgentLeasesLocked(now time.Time) {
 // reclaimLeasesLocked ends leases of the pools a blocked job needs that have been quiet past their TTL, as many
 // as the job is short of (counting slots already on their way back: dirty or healing). It reports whether it
 // reclaimed anything; the job then starts once the heals are done.
-func (d *Daemon) reclaimLeasesLocked(j *model.Job, now time.Time) bool {
+func (d *Daemon) reclaimLeasesLocked(j *model.Job, node string, now time.Time) bool {
 	reclaimed := false
 	for name, need := range j.Request.Resources {
-		p := d.pools[name]
+		p := d.pools[d.poolKey(node, name)]
 		if p == nil {
 			continue
 		}

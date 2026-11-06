@@ -4,6 +4,8 @@
 package store
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -71,6 +73,33 @@ func (p Paths) SupervisorLock(id string) string {
 }
 func (p Paths) PIDFile() string { return filepath.Join(p.Root, "daemon.pid") }
 func (p Paths) Config() string  { return filepath.Join(p.Root, "config.json") }
+
+// HomeID names this daleq home: a random id created on first use. Two processes with the same HomeID share one
+// home (the coordinator and a node on the same machine), so nothing needs copying between them.
+func (p Paths) HomeID() string {
+	f := filepath.Join(p.Root, "home.id")
+	for attempt := 0; attempt < 3; attempt++ {
+		if b, err := os.ReadFile(f); err == nil && len(strings.TrimSpace(string(b))) > 0 {
+			return strings.TrimSpace(string(b))
+		}
+		b := make([]byte, 8)
+		_, _ = rand.Read(b)
+		id := hex.EncodeToString(b)
+		_ = os.MkdirAll(p.Root, 0o755)
+		// O_EXCL: of two processes creating it at once, exactly one wins and the other reads the winner's id.
+		fh, err := os.OpenFile(f, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			continue
+		}
+		_, werr := fh.WriteString(id + "\n")
+		fh.Close()
+		if werr == nil {
+			return id
+		}
+		os.Remove(f)
+	}
+	return "unknown"
+}
 
 // Ensure creates the directories.
 func (p Paths) Ensure() error { return os.MkdirAll(p.Jobs(), 0o755) }

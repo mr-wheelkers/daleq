@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,9 +25,12 @@ type Slot struct {
 	Note     string           `json:"note,omitempty"`
 }
 
-// Pool is a plugin's set of slots.
+// Pool is a plugin's set of slots on one node. Pools are keyed by name on the coordinator's own node and by
+// name@node elsewhere ("sim", "sim@mac-mini"); jobs ask for the name and get the pool of the node they run on.
 type Pool struct {
 	Plugin string   `json:"plugin"`
+	Node   string   `json:"node,omitempty"`
+	Name   string   `json:"name,omitempty"`
 	IDs    []string `json:"ids,omitempty"` // external slot ids, when the plugin names its slots
 	Slots  []*Slot  `json:"slots"`
 	Recent []*Lease `json:"recent_leases,omitempty"` // the last few agent leases that ended
@@ -47,8 +49,20 @@ func (d *Daemon) poolsFile() string { return filepath.Join(d.Paths.Root, "pools.
 func (d *Daemon) initPools() {
 	saved := map[string]*Pool{}
 	_ = store.ReadJSON(d.poolsFile(), &saved)
+	d.savedPools = saved
 	d.pools = map[string]*Pool{}
+	for key, p := range saved { // pools of other nodes come back as those nodes report; until then, as they were
+		if p.Node != "" && p.Node != d.NodeID {
+			if p.Name == "" {
+				p.Name, _, _ = strings.Cut(key, "@")
+			}
+			d.pools[key] = p
+		}
+	}
 	for _, name := range plugin.Names() {
+		if d.Config.NoLocalNode {
+			break // no node here: the pools of this machine's plugins are nobody's
+		}
 		p, _ := plugin.Get(name)
 		specs, err := p.Pools(d.Config.Plugins[name])
 		if err != nil {
@@ -60,7 +74,7 @@ func (d *Daemon) initPools() {
 				d.Logf("plugin %s: pool %q is already provided by plugin %s; ignored", name, spec.Name, other.Plugin)
 				continue
 			}
-			pool := &Pool{Plugin: name}
+			pool := &Pool{Plugin: name, Node: d.NodeID, Name: spec.Name}
 			if len(spec.IDs) == spec.Size {
 				pool.IDs = spec.IDs
 			}
@@ -99,6 +113,62 @@ func (d *Daemon) initPools() {
 	d.savePoolsLocked()
 }
 
+// poolKey is the key of a node's pool: the bare name on the coordinator's own node, name@node elsewhere.
+func (d *Daemon) poolKey(node, name string) string {
+	if node == "" || node == d.NodeID {
+		return name
+	}
+	return name + "@" + node
+}
+
+// syncNodePoolsLocked takes the pools a node reports: new ones are created (with their saved slot states), changed
+// sizes are applied, and slots keep their state.
+func (d *Daemon) syncNodePoolsLocked(node string, pools []NodePool) {
+	if node == d.NodeID {
+		return // this machine's pools come from the daemon's own plugins
+	}
+	changed := false
+	for _, np := range pools {
+		key := d.poolKey(node, np.Name)
+		p := d.pools[key]
+		if p == nil {
+			p = d.savedPools[key]
+			if p == nil {
+				p = &Pool{}
+			}
+			p.Plugin, p.Node, p.Name = np.Plugin, node, np.Name
+			d.pools[key] = p
+			changed = true
+		}
+		if len(np.IDs) == np.Size {
+			p.IDs = np.IDs
+		}
+		for len(p.Slots) < np.Size {
+			p.Slots = append(p.Slots, &Slot{State: plugin.SlotReady})
+			changed = true
+		}
+		if len(p.Slots) > np.Size {
+			p.Slots = p.Slots[:np.Size]
+			changed = true
+		}
+	}
+	if changed {
+		d.savePoolsLocked()
+	}
+}
+
+// poolsNamed lists the keys of the pools with a name, on any node.
+func (d *Daemon) poolsNamed(name string) []string {
+	var out []string
+	for key, p := range d.pools {
+		if p.Name == name || (p.Name == "" && key == name) {
+			out = append(out, key)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (d *Daemon) savePoolsLocked() {
 	if len(d.pools) == 0 {
 		return
@@ -117,7 +187,11 @@ func (d *Daemon) slot(ref model.SlotRef) *Slot {
 }
 
 // prepare runs a plugin job's Prepare and folds its answer into the request.
-func (d *Daemon) prepare(r model.Request) (model.Request, error) {
+func (d *Daemon) prepare(r model.Request) (model.Request, error) { return PreparePlugin(r) }
+
+// PreparePlugin runs a plugin job's Prepare and folds its answer into the request. It needs no daemon: the
+// submitting machine runs it when the coordinator is elsewhere.
+func PreparePlugin(r model.Request) (model.Request, error) {
 	p, ok := plugin.Get(r.Plugin)
 	if !ok {
 		return r, fmt.Errorf("unknown plugin %q (available: %v)", r.Plugin, plugin.Names())
@@ -153,21 +227,26 @@ func (d *Daemon) prepare(r model.Request) (model.Request, error) {
 	if prep.TimeoutSec > 0 && r.TimeoutSec == 0 {
 		r.TimeoutSec = prep.TimeoutSec
 	}
+	if prep.OS != "" && r.OS == "" {
+		r.OS = prep.OS
+	}
+	for _, n := range prep.Needs {
+		if !contains(r.Needs, n) {
+			r.Needs = append(r.Needs, n)
+		}
+	}
 	return r, nil
 }
 
 // checkResources validates a request's resources against the pools.
 func (d *Daemon) checkResourcesLocked(r model.Request) error {
 	for name, n := range r.Resources {
-		if d.pools[name] == nil {
-			return fmt.Errorf("no resource pool %q (daleq pools lists them)", name)
+		if len(d.poolsNamed(name)) == 0 && r.HealSlot == nil {
+			return fmt.Errorf("no resource pool %q on any node (daleq pools lists them)", name)
 		}
 		if n < 1 {
 			return fmt.Errorf("resource %s: count must be at least 1", name)
 		}
-	}
-	if why := d.unservableLocked(r); why != "" {
-		return errors.New(why)
 	}
 	return nil
 }
@@ -183,24 +262,6 @@ func (d *Daemon) usableLocked(name string) int {
 		}
 	}
 	return n
-}
-
-// unservableLocked says why a request can never run with the pools as they are now, or "".
-func (d *Daemon) unservableLocked(r model.Request) string {
-	if r.HealSlot != nil {
-		return ""
-	}
-	names := make([]string, 0, len(r.Resources))
-	for name := range r.Resources {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		if usable := d.usableLocked(name); r.Resources[name] > usable {
-			return fmt.Sprintf("needs %d %s slot(s), the pool has %d usable (daleq doctor; daleq pools reset)", r.Resources[name], name, usable)
-		}
-	}
-	return ""
 }
 
 // slotID is a slot's external id if its plugin names slots, else its index.
@@ -220,7 +281,11 @@ func SlotEnvVar(pool string) string {
 func (d *Daemon) slotEnvLocked(refs []model.SlotRef) map[string]string {
 	env := map[string]string{}
 	for _, ref := range refs {
-		k := SlotEnvVar(ref.Pool)
+		name := ref.Pool
+		if p := d.pools[ref.Pool]; p != nil && p.Name != "" {
+			name = p.Name
+		}
+		k := SlotEnvVar(name)
 		if env[k] != "" {
 			env[k] += ","
 		}
@@ -242,17 +307,19 @@ func (d *Daemon) freeSlotsLocked(name string) []model.SlotRef {
 	return out
 }
 
-// resourcesFreeLocked reports whether the job's resources are available, ignoring reserved pools.
-func (d *Daemon) resourcesFreeLocked(r model.Request, reserved map[string]bool) bool {
+// resourcesFreeLocked reports whether the job's resources are available on a node, ignoring reserved pools.
+func (d *Daemon) resourcesFreeLocked(r model.Request, node string, reserved map[string]bool) bool {
 	for name, n := range r.Resources {
-		if reserved[name] || len(d.freeSlotsLocked(name)) < n {
+		key := d.poolKey(node, name)
+		if reserved[key] || len(d.freeSlotsLocked(key)) < n {
 			return false
 		}
 	}
 	return true
 }
 
-func (d *Daemon) leaseLocked(j *model.Job) {
+// leaseLocked gives a job the slots it needs from the pools of the node it runs on.
+func (d *Daemon) leaseLocked(j *model.Job, node string) {
 	names := make([]string, 0, len(j.Request.Resources))
 	for name := range j.Request.Resources {
 		names = append(names, name)
@@ -260,7 +327,7 @@ func (d *Daemon) leaseLocked(j *model.Job) {
 	sort.Strings(names)
 	j.Slots = nil
 	for _, name := range names {
-		free := d.freeSlotsLocked(name)
+		free := d.freeSlotsLocked(d.poolKey(node, name))
 		for _, ref := range free[:j.Request.Resources[name]] {
 			sl := d.slot(ref)
 			sl.State, sl.Job = plugin.SlotBusy, j.ID
@@ -335,6 +402,7 @@ func (d *Daemon) enqueueHealLocked(ref model.SlotRef) {
 		notBefore = &t
 	}
 	r := model.Request{Schema: model.SchemaVersion, Cmd: "[heal " + ref.String() + "]", Cwd: d.Paths.Root, Kind: model.IO,
+		Node: pool.Node, Origin: pool.Node,
 		Weight: 1, Priority: 1000, Label: "heal " + ref.String(), Plugin: pool.Plugin, HealSlot: &ref,
 		TimeoutSec: 1800, IdleTimeoutSec: &idle, NotBefore: notBefore}
 	j := &model.Job{Schema: model.SchemaVersion, ID: newID(now), Seq: d.seq, Request: r, State: model.Queued, SubmittedAt: now.UTC()}

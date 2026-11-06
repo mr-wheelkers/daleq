@@ -264,8 +264,17 @@ daleq cluster move-coordinator <node>   # hand the coordinator role to another m
    `daleq nodes` lists nodes. Placement is trivial (the local node, else the first live one); budgets and pools
    are still the coordinator's config. Tested in-process, over the socket, and as two processes (kill the node:
    its job is orphaned when the lease lapses; restart it: it rejoins).
-2. A second node over the tailnet: capability catalog and detection, placement (least loaded, the three
-   unfit reasons), log streaming, cluster locks, job history fields.
+2. ✅ A second node over the network (branch `phase4-step2`). Nodes with their own home ship output by offset
+   (the coordinator keeps a capped mirror; dropped ranges are skipped so offsets match) and results with the
+   outcome. `cluster init/join/token/status/remove/leave/backup-ca`: a stdlib-only ECDSA CA, join tokens over TLS
+   pinned to the CA fingerprint, then mutual TLS 1.3 on `POST /v1/rpc` (same Request/Response as the socket). A
+   joined machine's clients talk to the coordinator; the submit's cwd check, Prepare and fingerprint run on the
+   submitting machine. `internal/capability`: a hand-written catalog with detection and versioned needs.
+   Placement per node (static fit, dynamic fit, least loaded), fail-fast reasons (impossible / needs install /
+   files elsewhere), waiting reasons, per-node budgets/IO/memory/pools (`name@node`), lock scopes. Tested in
+   process, as two homes over HTTPS, and across a Mac coordinator and a Linux node on the WSL box over the LAN.
+   Not yet: log streaming is by sync (fine for LAN; a stream would cut latency), job history fields beyond what
+   job.json already holds.
 3. Snapshot checkouts.
 4. Pipelines: blob outputs on the coordinator, inputs, `after`.
 5. `move-coordinator`, then `--force` recovery.

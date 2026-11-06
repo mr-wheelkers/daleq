@@ -3,28 +3,69 @@ package client
 
 import (
 	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/cluster"
+	"github.com/mr-wheelkers/daleq/internal/fingerprint"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/server"
 	"github.com/mr-wheelkers/daleq/internal/store"
 )
 
-// Client sends requests to the daemon on Paths.Socket().
+// Client sends requests to the daemon on Paths.Socket(), or, on a machine that joined a cluster, to the
+// coordinator over HTTPS (Remote); the local daemon then only runs this machine's node.
 type Client struct {
 	Paths     store.Paths
 	AutoStart bool // start `daleq serve` in the background when nobody answers
+	Remote    *Remote
 	// Leases returns the agent leases this caller holds; every call carries them, which renews them. Without
 	// it, DALEQ_LEASE (lease ids, comma-separated) is carried.
 	Leases func() []string
+}
+
+// Remote is a coordinator on another machine.
+type Remote struct {
+	Addr string // host:port
+	TLS  *tls.Config
+	http *http.Client
+}
+
+// ForHome is the client for a daleq home: over the local socket, or to the coordinator when this home joined a
+// cluster as a node.
+func ForHome(p store.Paths, autoStart bool) (Client, error) {
+	c := Client{Paths: p, AutoStart: autoStart}
+	cfg, err := cluster.Load(p)
+	if errors.Is(err, cluster.ErrNoCluster) || (err == nil && cfg.Role != cluster.Node) {
+		return c, nil
+	}
+	if err != nil {
+		return c, fmt.Errorf("cluster config: %w", err)
+	}
+	tlsCfg, err := cluster.ClientTLS(p)
+	if err != nil {
+		return c, fmt.Errorf("cluster certificate: %w", err)
+	}
+	c.Remote = NewRemote(cfg.Coordinator, tlsCfg)
+	return c, nil
+}
+
+// NewRemote is a coordinator at addr reached with tlsCfg.
+func NewRemote(addr string, tlsCfg *tls.Config) *Remote {
+	return &Remote{Addr: addr, TLS: tlsCfg, http: &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg,
+		ForceAttemptHTTP2: true, DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext, MaxIdleConnsPerHost: 4}}}
 }
 
 // heldLeases is what a call carries to renew the caller's leases.
@@ -55,8 +96,19 @@ func (c Client) Call(req server.Request) (server.Response, error) {
 		j.Path = os.Getenv("PATH") // jobs run with the submitter's tools, not the daemon starter's
 		req.Job = &j
 	}
+	if c.Remote != nil && c.AutoStart && req.Op != server.OpSync {
+		c.ensureLocal() // this machine's node runs in the local daemon
+	}
+	if c.Remote != nil && req.Op == server.OpSubmit && req.Job != nil && !req.Job.Prepared {
+		// The coordinator is another machine: what needs this machine's files happens here.
+		j, err := prepareHere(*req.Job)
+		if err != nil {
+			return server.Response{}, &Error{Code: "bad_request", Msg: err.Error()}
+		}
+		req.Job = &j
+	}
 	res, err := c.send(req)
-	if err != nil && c.AutoStart && isUnreachable(err) {
+	if err != nil && c.AutoStart && isUnreachable(err) && c.Remote == nil {
 		if serr := c.startDaemon(); serr != nil {
 			return res, fmt.Errorf("%w: %v (start failed: %v)", ErrUnavailable, err, serr)
 		}
@@ -94,6 +146,42 @@ func isUnreachable(err error) bool {
 }
 
 func (c Client) send(req server.Request) (server.Response, error) {
+	if c.Remote != nil {
+		return c.sendHTTPS(req)
+	}
+	return c.sendUnix(req)
+}
+
+func (c Client) sendHTTPS(req server.Request) (server.Response, error) {
+	var res server.Response
+	r := c.Remote
+	body, _ := json.Marshal(req)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second+time.Duration(req.MaxWaitSec*float64(time.Second)))
+	defer cancel()
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+r.Addr+"/v1/rpc", bytes.NewReader(body))
+	if err != nil {
+		return res, err
+	}
+	hreq.Header.Set("Content-Type", "application/json")
+	hres, err := r.http.Do(hreq)
+	if err != nil {
+		return res, err
+	}
+	defer hres.Body.Close()
+	if err := json.NewDecoder(io.LimitReader(hres.Body, 256<<20)).Decode(&res); err != nil {
+		return res, fmt.Errorf("bad response from coordinator (%s): %w", hres.Status, err)
+	}
+	return res, nil
+}
+
+// ensureLocal starts the local daemon (this machine's node) if it is not running.
+func (c Client) ensureLocal() {
+	if _, err := c.sendUnix(server.Request{Schema: model.SchemaVersion, Op: server.OpPing}); err != nil && isUnreachable(err) {
+		_ = c.startDaemon()
+	}
+}
+
+func (c Client) sendUnix(req server.Request) (server.Response, error) {
 	var res server.Response
 	conn, err := net.DialTimeout("unix", c.Paths.Socket(), 3*time.Second)
 	if err != nil {
@@ -140,7 +228,7 @@ func (c Client) startDaemon() error {
 	go cmd.Wait() //nolint:errcheck // reap it if it exits while we are still here
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, err := c.send(server.Request{Schema: model.SchemaVersion, Op: server.OpPing}); err == nil {
+		if _, err := c.sendUnix(server.Request{Schema: model.SchemaVersion, Op: server.OpPing}); err == nil {
 			return nil
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -195,4 +283,24 @@ func (c Coordinator) Sync(r server.SyncRequest) (server.SyncResponse, error) {
 		return server.SyncResponse{}, errors.New("node_sync: empty answer")
 	}
 	return *res.Sync, nil
+}
+
+// prepareHere checks the cwd, runs a plugin job's Prepare and takes the source fingerprint on the submitting
+// machine.
+func prepareHere(j model.Request) (model.Request, error) {
+	if j.Cwd == "" {
+		return j, errors.New("cwd is required")
+	}
+	if fi, err := os.Stat(j.Cwd); err != nil || !fi.IsDir() {
+		return j, fmt.Errorf("cwd is not a directory: %s", j.Cwd)
+	}
+	if j.Plugin != "" {
+		var err error
+		if j, err = server.PreparePlugin(j); err != nil {
+			return j, err
+		}
+	}
+	j.SourceFingerprint = fingerprint.Of(j.Cwd)
+	j.Prepared = true
+	return j, nil
 }

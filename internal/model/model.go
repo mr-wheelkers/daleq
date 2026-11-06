@@ -76,9 +76,16 @@ const (
 
 // Lock is a named resource a job holds while it runs, e.g. "repo-x/node_modules".
 type Lock struct {
-	Name string   `json:"name"`
-	Mode LockMode `json:"mode,omitempty"` // default exclusive
+	Name  string   `json:"name"`
+	Mode  LockMode `json:"mode,omitempty"`  // default exclusive
+	Scope string   `json:"scope,omitempty"` // "node" (default: one machine, e.g. its node_modules) or "cluster"
 }
+
+// Lock scopes.
+const (
+	ScopeNode    = "node"
+	ScopeCluster = "cluster"
+)
 
 // Request is what a client submits.
 type Request struct {
@@ -92,6 +99,21 @@ type Request struct {
 	Label    string            `json:"label,omitempty"`
 	Session  string            `json:"session,omitempty"` // the submitting agent's session, for display and callbacks
 	Path     string            `json:"path,omitempty"`    // the client's PATH, so jobs find the same tools (not part of the key)
+	Origin   string            `json:"origin,omitempty"`  // the node the job was submitted from (set by the coordinator, not the client)
+	// Prepared says the submitting machine already checked the cwd, ran the plugin's Prepare and took the source
+	// fingerprint (SourceFingerprint): the coordinator may be another machine where none of that is visible.
+	Prepared          bool   `json:"prepared,omitempty"`
+	SourceFingerprint string `json:"source_fingerprint,omitempty"`
+	// OriginHost is the submitting machine's hostname: without a snapshot, a job runs only where its files are.
+	OriginHost string `json:"origin_host,omitempty"`
+
+	// Placement (PLAN phase 4). Plugins add their own in Prepare (iOS: darwin + ios-sim).
+	OS       string   `json:"os,omitempty"`        // e.g. darwin, linux, windows
+	Arch     string   `json:"arch,omitempty"`      // e.g. arm64, amd64
+	Tags     []string `json:"tags,omitempty"`      // node tags it needs (from the node's config)
+	Node     string   `json:"node,omitempty"`      // run only on this node
+	Needs    []string `json:"needs,omitempty"`     // capabilities, e.g. "go>=1.23", "xcode"
+	MemoryMB int      `json:"memory_mb,omitempty"` // memory it needs; nodes are not overbooked
 
 	// Key makes submits idempotent: resubmitting an active or successfully finished job with the same key (and an
 	// unchanged source tree) attaches to it instead of running again. Empty = derived from cmd + cwd + env + the
@@ -215,6 +237,7 @@ type View struct {
 	DurationSec  *float64   `json:"duration_sec,omitempty"`
 	Tail         string     `json:"tail,omitempty"`     // last lines of output, on finished jobs
 	Attached     bool       `json:"attached,omitempty"` // submit matched an existing job by key
+	Waiting      string     `json:"waiting,omitempty"`  // queued: why it has not started yet
 }
 
 // NotifyState tracks the completion callback of a finished job.
