@@ -282,7 +282,11 @@ daleq cluster move-coordinator <node>   # hand the coordinator role to another m
    ("checking out"), jobs on their own machine run in place, `--here` pins. Tested in process (a job whose
    files are on "another machine") and from the Mac repo to the Linux node on the WSL box, unpushed commits and
    an uncommitted merge included.
-4. Pipelines: blob outputs on the coordinator, inputs, `after`.
+4. ✅ Pipelines (branch `phase4-step4`): `outputs`/`inputs`/`after`, refs resolved at submit, downstream waits or
+   is cancelled with the reason, nodes pack outputs into blobs beside the sync loop and unpack inputs before
+   launch (`internal/pack`, escape-safe), `daleq fetch` / MCP `daleq_fetch`. Tested in process (a three-stage
+   chain through an own-home node; failure and missing-output cancellation) and across machines (stage A on the
+   Mac, stage B on the Linux node with A's output, B's output fetched back on the Mac).
 5. `move-coordinator`, then `--force` recovery.
 6. Windows node.
 

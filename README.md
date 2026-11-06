@@ -267,6 +267,16 @@ daleq cluster backup-ca DIR                     # keep the CA key safe (needed t
   repository cache per source, fetches only what it lacks, checks the job out in a worktree of its own and runs it
   at the same relative directory; the worktree goes when the job ends. On the machine it came from a job runs in
   place. `--here` (MCP `here`) keeps a job on its own machine; jobs outside git always stay there.
+- **Pipelines.** Submit a whole chain at once and it keeps moving while the agent sleeps:
+  ```bash
+  A=$(daleq submit --node mac --output build/app -- make app)
+  B=$(daleq submit --input $A:build/app --output report.xml -- ./run-tests build/app)
+  daleq fetch $B --to .          # unpack report.xml here, wherever B ran
+  ```
+  `--output` keeps a path or glob when the job succeeds (a missing one fails it); `--input JOB:OUTPUT[:DIR]` unpacks
+  it into the next job's directory before it starts; `--after JOB` only orders. A downstream job waits (`after
+  JOB (running)`) and is cancelled with the reason when an upstream job fails. MCP: `outputs`, `inputs`, `after`,
+  and `daleq_fetch`.
 - **Output.** A node on another machine ships output to the coordinator in chunks by offset, and the plugin
   result with the outcome; the coordinator keeps a copy under the same log cap, so `logs`, `wait` and `status`
   work from any machine. A node that goes quiet past `lease_sec` loses its running jobs (`orphaned`), exactly as
