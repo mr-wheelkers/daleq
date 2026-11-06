@@ -72,8 +72,11 @@ Exit codes: 0 succeeded, 1 failed, 3 timed out / idle-killed, 4 orphaned or daem
 
 ## Install
 
-Needs Go 1.22+. macOS and Linux are tested. Windows builds, but tree-kill uses `taskkill /T` until Job Objects
-land (see [PLAN.md](PLAN.md)).
+Needs Go 1.22+. macOS and Linux are tested. On Windows (10 1803+), commands run through `cmd.exe`, each in its
+own Job Object: a stop sends CTRL_BREAK, then terminates the job, which takes grandchildren too, and a supervisor
+that dies takes its command tree with it. The process-tree and supervisor tests, and an end-to-end
+`submit --wait --timeout`, pass on a real Windows 11 PC; the daemon and socket tests do not run there yet
+(see [PLAN.md](PLAN.md)).
 
 ```bash
 scripts/install.sh            # builds daleq into ~/.local/bin (PREFIX=… to change); re-run to update
