@@ -13,7 +13,7 @@ import (
 
 // ClaudePreset resumes the submitting Claude Code session headlessly with a one-line report. It fails (and is
 // retried) while the session is rate-limited.
-const ClaudePreset = `claude --resume "$TASKD_SESSION" -p "taskd job $TASKD_ID${TASKD_LABEL:+ ($TASKD_LABEL)} finished: $TASKD_STATE (exit $TASKD_EXIT). $TASKD_KILL_REASON Check it with taskd_status $TASKD_ID before continuing."`
+const ClaudePreset = `claude --resume "$DALEQ_SESSION" -p "daleq job $DALEQ_ID${DALEQ_LABEL:+ ($DALEQ_LABEL)} finished: $DALEQ_STATE (exit $DALEQ_EXIT). $DALEQ_KILL_REASON Check it with daleq_status $DALEQ_ID before continuing."`
 
 const (
 	notifyMaxAttempts = 10
@@ -66,9 +66,9 @@ func (d *Daemon) notifyEnv(j *model.Job) []string {
 		exit = strconv.Itoa(*j.ExitCode)
 	}
 	return append(os.Environ(),
-		"TASKD_ID="+j.ID, "TASKD_STATE="+string(j.State), "TASKD_EXIT="+exit, "TASKD_KILL_REASON="+j.KillReason,
-		"TASKD_LABEL="+j.Request.Label, "TASKD_CMD="+j.Request.Cmd, "TASKD_LOG="+d.Paths.Log(j.ID),
-		"TASKD_SESSION="+j.Request.Session, "TASKD_HOOK=off")
+		"DALEQ_ID="+j.ID, "DALEQ_STATE="+string(j.State), "DALEQ_EXIT="+exit, "DALEQ_KILL_REASON="+j.KillReason,
+		"DALEQ_LABEL="+j.Request.Label, "DALEQ_CMD="+j.Request.Cmd, "DALEQ_LOG="+d.Paths.Log(j.ID),
+		"DALEQ_SESSION="+j.Request.Session, "DALEQ_HOOK=off")
 }
 
 func (d *Daemon) runNotify(id, cmdline, dir string, env []string) {

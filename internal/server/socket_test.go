@@ -22,7 +22,7 @@ func TestOverTheSocket(t *testing.T) {
 	}
 	defer os.RemoveAll(root)
 	p := store.Paths{Root: root}
-	t.Setenv("TASKD_SOCKET", filepath.Join(root, "s.sock"))
+	t.Setenv("DALEQ_SOCKET", filepath.Join(root, "s.sock"))
 	d, err := server.New(p, server.Config{PollMillis: 30}, func(p store.Paths, id string) (int, error) {
 		go supervisor.Run(p, id, supervisor.Options{Tick: 20 * time.Millisecond, KillGrace: 200 * time.Millisecond, StatusEvery: 50 * time.Millisecond, DrainTimeout: time.Second})
 		return os.Getpid(), nil

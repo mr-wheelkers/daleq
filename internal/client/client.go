@@ -1,4 +1,4 @@
-// Package client talks to the taskd daemon, starting it when it is not running.
+// Package client talks to the daleq daemon, starting it when it is not running.
 package client
 
 import (
@@ -20,11 +20,11 @@ import (
 // Client sends requests to the daemon on Paths.Socket().
 type Client struct {
 	Paths     store.Paths
-	AutoStart bool // start `taskd serve` in the background when nobody answers
+	AutoStart bool // start `daleq serve` in the background when nobody answers
 }
 
 // ErrUnavailable means the daemon could not be reached (and could not be started).
-var ErrUnavailable = errors.New("taskd daemon unavailable")
+var ErrUnavailable = errors.New("daleq daemon unavailable")
 
 // Call sends one request and returns the response. A response with ok=false becomes an error.
 func (c Client) Call(req server.Request) (server.Response, error) {
@@ -61,7 +61,7 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Msg }
 
-// IsUsage reports whether err is the caller's mistake (unknown job, invalid request) rather than taskd's.
+// IsUsage reports whether err is the caller's mistake (unknown job, invalid request) rather than daleq's.
 func IsUsage(err error) bool {
 	var e *Error
 	return errors.As(err, &e) && (e.Code == "not_found" || e.Code == "bad_request")
@@ -95,7 +95,7 @@ func (c Client) send(req server.Request) (server.Response, error) {
 	return res, nil
 }
 
-// startDaemon runs `taskd serve` detached and waits for it to answer.
+// startDaemon runs `daleq serve` detached and waits for it to answer.
 func (c Client) startDaemon() error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -110,7 +110,7 @@ func (c Client) startDaemon() error {
 	}
 	defer logf.Close()
 	cmd := exec.Command(exe, "serve")
-	cmd.Env = append(os.Environ(), "TASKD_HOME="+c.Paths.Root)
+	cmd.Env = append(os.Environ(), "DALEQ_HOME="+c.Paths.Root)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	proc.Detach(cmd)
 	if err := cmd.Start(); err != nil {

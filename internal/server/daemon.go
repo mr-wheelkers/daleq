@@ -1,4 +1,4 @@
-// Package server is the taskd daemon: it queues jobs, schedules them on a CPU pool and an IO pool, starts a
+// Package server is the daleq daemon: it queues jobs, schedules them on a CPU pool and an IO pool, starts a
 // supervisor per job, follows the supervisors' status files, and answers clients over a unix socket.
 package server
 
@@ -26,7 +26,7 @@ import (
 	"github.com/mr-wheelkers/claude-the-dispatcher/internal/supervisor"
 )
 
-// Config of the daemon, from config.json in taskd's home; zero values take the defaults.
+// Config of the daemon, from config.json in daleq's home; zero values take the defaults.
 type Config struct {
 	CPUBudget      int `json:"cpu_budget,omitempty"`         // weight units of CPU jobs at once; default: cores
 	IOSlots        int `json:"io_slots,omitempty"`           // IO jobs at once; default 32
@@ -160,7 +160,7 @@ var (
 // normalize validates a request and fills in defaults.
 func (d *Daemon) normalize(r model.Request) (model.Request, error) {
 	if r.Schema > model.SchemaVersion {
-		return r, fmt.Errorf("request schema %d is newer than this daemon's %d; update taskd", r.Schema, model.SchemaVersion)
+		return r, fmt.Errorf("request schema %d is newer than this daemon's %d; update daleq", r.Schema, model.SchemaVersion)
 	}
 	r.Schema = model.SchemaVersion
 	if strings.TrimSpace(r.Cmd) == "" {

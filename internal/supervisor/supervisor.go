@@ -1,5 +1,5 @@
 // Package supervisor runs one job's command and owns it until it ends. It runs as its own process
-// (`taskd supervise`), detached from the daemon, so a daemon crash or restart never kills a job or loses its
+// (`daleq supervise`), detached from the daemon, so a daemon crash or restart never kills a job or loses its
 // outcome: everything the daemon needs is in the job directory (output.log, status.json).
 package supervisor
 
@@ -136,7 +136,7 @@ func (s *session) note(format string, args ...any) {
 	if !s.endsNL {
 		prefix = "\n"
 	}
-	fmt.Fprintf(s.log, "%s[taskd %s] %s\n", prefix, time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
+	fmt.Fprintf(s.log, "%s[daleq %s] %s\n", prefix, time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
 	s.endsNL = true
 }
 

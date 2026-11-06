@@ -1,28 +1,30 @@
-# taskd
+# daleq
+
+*Named in homage to the Daleks: it exterminates hung processes.*
 
 A local task runner for coding agents. Agents hand it commands and get a job id back at once. A daemon runs the
 commands under watchdogs and keeps every output and outcome on disk. An agent never blocks on a process for
 hours, and a long build started before a rate-limit pause still has its result afterwards.
 
 ```
-taskd submit --wait -- go test ./...      # foreground, hands back after 9 min at most (exit 6 = still running)
-taskd wait 20261104-102825-2af8           # pick it up again
+daleq submit --wait -- go test ./...      # foreground, hands back after 9 min at most (exit 6 = still running)
+daleq wait 20261104-102825-2af8           # pick it up again
 ```
 
-Claude Code sessions use it through MCP tools (`taskd_submit`, `taskd_wait`, `taskd_status`, `taskd_logs`,
-`taskd_cancel`, `taskd_list`). A PreToolUse hook turns away Bash commands that wait or never end and points the
-agent to taskd.
+Claude Code sessions use it through MCP tools (`daleq_submit`, `daleq_wait`, `daleq_status`, `daleq_logs`,
+`daleq_cancel`, `daleq_list`). A PreToolUse hook turns away Bash commands that wait or never end and points the
+agent to daleq.
 
 ## How it works
 
 ```
- agents ── MCP / CLI ──▶ taskd daemon ── starts ──▶ taskd supervise <id> ──▶ sh -c CMD (own process group)
+ agents ── MCP / CLI ──▶ daleq daemon ── starts ──▶ daleq supervise <id> ──▶ sh -c CMD (own process group)
             unix socket   queue, pools,             one per job, detached:      stdin=/dev/null, CI=true
                           locks, keys               watchdogs, output.log,
                                                     status.json
 ```
 
-- **The daemon** queues jobs, schedules them and answers clients over a unix socket (`taskd.sock` in taskd's
+- **The daemon** queues jobs, schedules them and answers clients over a unix socket (`daleq.sock` in daleq's
   home). Requests are schema-versioned JSON lines. The first client call starts the daemon if it isn't running.
 - **A supervisor per job** owns the command. It runs detached, so restarting or crashing the daemon never kills a
   job. Everything about the job lives in `jobs/<id>/`: `job.json` (the daemon's record and event history),
@@ -49,7 +51,7 @@ agent to taskd.
   `--key` for your own keys, `--key -` to opt out, and `--force` to rerun.
 - **Bounded waits.**
   - A server-side `wait` blocks at most 120 s.
-  - `taskd submit --wait` / `taskd wait` block at most `--max-wait`: default 540 s, under an agent's 10-minute
+  - `daleq submit --wait` / `daleq wait` block at most `--max-wait`: default 540 s, under an agent's 10-minute
     shell timeout. They exit 6 if the job is still running.
   - Every response carries the job's `submitted_at`, `started_at`, `ready_at` and `finished_at` (RFC 3339, UTC),
     exit code, kill reason, queue position, output size and, once finished, the last 30 lines.
@@ -63,41 +65,41 @@ Needs Go 1.22+. macOS and Linux are tested. Windows builds, but tree-kill uses `
 land (see [PLAN.md](PLAN.md)).
 
 ```bash
-scripts/install.sh            # builds taskd into ~/.local/bin (PREFIX=… to change); re-run to update
+scripts/install.sh            # builds daleq into ~/.local/bin (PREFIX=… to change); re-run to update
 ```
 
 As a Claude Code plugin: this repository is a plugin and a one-plugin marketplace. Run `/plugin marketplace add
-mr-wheelkers/claude-the-dispatcher`, then `/plugin install taskd@claude-the-dispatcher`, then `/taskd-setup`.
+mr-wheelkers/claude-the-dispatcher`, then `/plugin install daleq@claude-the-dispatcher`, then `/daleq-setup`.
 The plugin brings:
-- the MCP server (`taskd mcp`)
-- the PreToolUse hook (`taskd hook pretooluse`; `TASKD_HOOK=off` disables it, `# taskd:allow` in a command
+- the MCP server (`daleq mcp`)
+- the PreToolUse hook (`daleq hook pretooluse`; `DALEQ_HOOK=off` disables it, `# daleq:allow` in a command
   exempts it)
-- the `taskd` skill
-- `/taskd-status`
+- the `daleq` skill
+- `/daleq-status`
 
-Without the plugin: `claude mcp add taskd -- taskd mcp`.
+Without the plugin: `claude mcp add daleq -- daleq mcp`.
 
 ## Use
 
 ```bash
-taskd submit [flags] -- CMD...      # prints the id; --wait / --until-ready to block (bounded)
+daleq submit [flags] -- CMD...      # prints the id; --wait / --until-ready to block (bounded)
     --kind cpu|io  --weight N  --priority N  --key K  --force
     --timeout SEC  --idle-timeout SEC  --fail-on RE  --ready-on RE
     --lock NAME[:shared]  --env K=V  --cwd DIR  --label TEXT  --max-wait SEC  --json
-taskd status [REF] [--json]          # REF = id, key, or a unique part of an id
-taskd list [--all] [--limit N]
-taskd wait REF [--max-wait SEC] [--until-ready]
-taskd logs REF [--tail N | --offset N] [--follow]
-taskd cancel REF
-taskd prune
+daleq status [REF] [--json]          # REF = id, key, or a unique part of an id
+daleq list [--all] [--limit N]
+daleq wait REF [--max-wait SEC] [--until-ready]
+daleq logs REF [--tail N | --offset N] [--follow]
+daleq cancel REF
+daleq prune
 ```
 
-Configuration lives in `config.json` in taskd's home. Every key is optional: `cpu_budget`, `io_slots`,
+Configuration lives in `config.json` in daleq's home. Every key is optional: `cpu_budget`, `io_slots`,
 `aging_minutes`, `starvation_minutes`, `max_timeout_sec`, `reuse_hours`, `retain_days` (7; finished jobs and their
 logs are pruned after this), `poll_millis`, `orphan_grace_sec`.
 
-Home is `$TASKD_HOME`, else `~/Library/Application Support/taskd` (macOS), `$XDG_STATE_HOME/taskd` or
-`~/.local/state/taskd` (Linux), or `%LOCALAPPDATA%\taskd` (Windows).
+Home is `$DALEQ_HOME`, else `~/Library/Application Support/daleq` (macOS), `$XDG_STATE_HOME/daleq` or
+`~/.local/state/daleq` (Linux), or `%LOCALAPPDATA%\daleq` (Windows).
 
 ## Develop
 
@@ -125,8 +127,8 @@ supervisor and watchdogs, leases slots from its pools, and returns a structured 
 **iOS** (`--plugin ios`, simq's harness ported):
 
 ```bash
-cd MyApp && taskd submit --plugin ios --args '{"kind":"unit"}' --wait   # 0 passed, 1 failed, 2 build failed, 3 timeout, 4 infra
-taskd pools                                                             # sim/1 ready, sim/2 busy …
+cd MyApp && daleq submit --plugin ios --args '{"kind":"unit"}' --wait   # 0 passed, 1 failed, 2 build failed, 3 timeout, 4 infra
+daleq pools                                                             # sim/1 ready, sim/2 busy …
 ```
 
 It reads `.simq.toml`. Configure it in `config.json`:
@@ -137,7 +139,7 @@ It reads `.simq.toml`. Configure it in `config.json`:
 
 ## Roadmap
 
-taskd grows into a general runner with plugins (iOS simulators from
+daleq grows into a general runner with plugins (iOS simulators from
 [simq](https://github.com/mr-wheelkers/simq), Android emulators, QEMU VMs), all in Go. See [PLAN.md](PLAN.md).
 
 ## License

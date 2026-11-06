@@ -1,5 +1,5 @@
 // Package hook is a Claude Code PreToolUse hook for Bash: it turns away commands that wait or never end
-// (sleep loops, watchers, dev servers, background runs) and tells the agent to submit them to taskd instead.
+// (sleep loops, watchers, dev servers, background runs) and tells the agent to submit them to daleq instead.
 package hook
 
 import (
@@ -21,7 +21,7 @@ type input struct {
 }
 
 // segments splits a shell command at unquoted ; & && || | and newlines. Rough, but quotes and backslashes are
-// respected, which is what matters for telling `taskd submit -- 'a; b'` apart from `a; b`.
+// respected, which is what matters for telling `daleq submit -- 'a; b'` apart from `a; b`.
 func segments(cmd string) []string {
 	var out []string
 	var cur strings.Builder
@@ -116,15 +116,15 @@ func sleepSeconds(seg string) float64 {
 	return n
 }
 
-// Check returns why cmd should go through taskd, or "".
+// Check returns why cmd should go through daleq, or "".
 func Check(cmd string, background bool) string {
-	if strings.Contains(cmd, "# taskd:allow") {
+	if strings.Contains(cmd, "# daleq:allow") {
 		return ""
 	}
 	segs := segments(cmd)
-	var rest []string // segments not handed to taskd
+	var rest []string // segments not handed to daleq
 	for _, s := range segs {
-		if c := command(s); c != "taskd" && !strings.HasPrefix(c, "taskd ") {
+		if c := command(s); c != "daleq" && !strings.HasPrefix(c, "daleq ") {
 			rest = append(rest, c)
 		}
 	}
@@ -157,9 +157,9 @@ func Check(cmd string, background bool) string {
 }
 
 // PreToolUse reads the hook input and exits 2 with a reason (shown to the agent) to block, 0 to allow.
-// TASKD_HOOK=off disables it.
+// DALEQ_HOOK=off disables it.
 func PreToolUse(in io.Reader, stdout, stderr io.Writer) int {
-	if os.Getenv("TASKD_HOOK") == "off" {
+	if os.Getenv("DALEQ_HOOK") == "off" {
 		return 0
 	}
 	var h input
@@ -170,9 +170,9 @@ func PreToolUse(in io.Reader, stdout, stderr io.Writer) int {
 	if why == "" {
 		return 0
 	}
-	fmt.Fprintf(stderr, "Blocked: this command %s. Submit it to taskd instead, which runs it under watchdogs and "+
-		"never blocks you: the taskd_submit MCP tool (then taskd_wait, ≤120s per call), or "+
-		"`taskd submit --wait -- <cmd>` in the foreground (hands back after 9 min with exit 6; `taskd wait ID` resumes). "+
-		"Servers: kind=io with ready_on. If this really must run directly, append `# taskd:allow`.\n", why)
+	fmt.Fprintf(stderr, "Blocked: this command %s. Submit it to daleq instead, which runs it under watchdogs and "+
+		"never blocks you: the daleq_submit MCP tool (then daleq_wait, ≤120s per call), or "+
+		"`daleq submit --wait -- <cmd>` in the foreground (hands back after 9 min with exit 6; `daleq wait ID` resumes). "+
+		"Servers: kind=io with ready_on. If this really must run directly, append `# daleq:allow`.\n", why)
 	return 2
 }

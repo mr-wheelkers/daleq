@@ -105,8 +105,8 @@ type Request struct {
 	ReadyOn        string `json:"ready_on,omitempty"`         // regex on output: mark ready, keep running
 	Locks          []Lock `json:"locks,omitempty"`
 
-	// Notify is a shell command the daemon runs when the job ends, with TASKD_ID, TASKD_STATE, TASKD_EXIT,
-	// TASKD_KILL_REASON, TASKD_LABEL, TASKD_CMD, TASKD_LOG and TASKD_SESSION set. A failing notify is retried
+	// Notify is a shell command the daemon runs when the job ends, with DALEQ_ID, DALEQ_STATE, DALEQ_EXIT,
+	// DALEQ_KILL_REASON, DALEQ_LABEL, DALEQ_CMD, DALEQ_LOG and DALEQ_SESSION set. A failing notify is retried
 	// with backoff (rate-limited agents). "claude" is a preset: resume the submitting session headlessly.
 	Notify string `json:"notify,omitempty"`
 

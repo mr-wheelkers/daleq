@@ -38,16 +38,16 @@ func TestCheck(t *testing.T) {
 		"go test ./...",
 		"sleep 2 && ls",
 		"docker compose up -d",
-		"taskd submit --wait -- npm run dev",
-		"npm run dev # taskd:allow",
+		"daleq submit --wait -- npm run dev",
+		"npm run dev # daleq:allow",
 		"grep -r 'while' src",
 		"npm run build",
 		"ls | while read f; do wc -l $f; done",
 		"git ls-files | while IFS= read -r f; do echo $f; done",
 		"pip install uvicorn",
 		"grep -rn uvicorn .",
-		"cd /repo && taskd submit -- npm run dev",
-		"taskd submit -- 'while ! curl x; do sleep 2; done'",
+		"cd /repo && daleq submit -- npm run dev",
+		"daleq submit -- 'while ! curl x; do sleep 2; done'",
 		"vitest run --watch=false",
 		"echo 'npm run dev'",
 		"sleep 30",
@@ -58,14 +58,14 @@ func TestCheck(t *testing.T) {
 		}
 	}
 	if Check("ls", true) == "" {
-		t.Error("background runs go through taskd")
+		t.Error("background runs go through daleq")
 	}
 }
 
 func TestPreToolUse(t *testing.T) {
 	var out, errb bytes.Buffer
 	in := strings.NewReader(`{"tool_name":"Bash","tool_input":{"command":"tail -f x.log"}}`)
-	if code := PreToolUse(in, &out, &errb); code != 2 || !strings.Contains(errb.String(), "taskd") {
+	if code := PreToolUse(in, &out, &errb); code != 2 || !strings.Contains(errb.String(), "daleq") {
 		t.Fatalf("%d %q", code, errb.String())
 	}
 	in = strings.NewReader(`{"tool_name":"Read","tool_input":{}}`)

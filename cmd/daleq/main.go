@@ -1,4 +1,4 @@
-// Command taskd is a local task runner for coding agents: submit commands, get an id back at once, and read
+// Command daleq is a local task runner for coding agents: submit commands, get an id back at once, and read
 // status, output and results later, while a daemon runs them under watchdogs and keeps every outcome on disk.
 package main
 
@@ -27,9 +27,9 @@ import (
 	"github.com/mr-wheelkers/claude-the-dispatcher/internal/supervisor"
 )
 
-const usage = `taskd — run long commands for agents without blocking them
+const usage = `daleq — run long commands for agents without blocking them
 
-  taskd submit [flags] -- CMD...    queue a command; prints its id (or waits with --wait)
+  daleq submit [flags] -- CMD...    queue a command; prints its id (or waits with --wait)
       --kind cpu|io       pool: cpu (builds, tests; weighted) or io (downloads, servers, polling)
       --weight N          CPU budget units (default 1)          --priority N   higher first
       --key K             idempotency key ("-" = none; default: cmd+cwd+env, plus the source fingerprint)
@@ -38,26 +38,26 @@ const usage = `taskd — run long commands for agents without blocking them
       --fail-on RE        output regex that ends the job as failed
       --ready-on RE       output regex that marks the job ready (keeps running)
       --lock NAME[:shared]  named lock, repeatable               --env K=V   repeatable
-      --notify CMD        run when the job ends (env TASKD_ID, TASKD_STATE, TASKD_EXIT, …), retried with backoff;
+      --notify CMD        run when the job ends (env DALEQ_ID, DALEQ_STATE, DALEQ_EXIT, …), retried with backoff;
                           "claude" = resume --session headlessly with a one-line report
       --plugin NAME --args JSON   run a plugin's job type instead of CMD (e.g. --plugin ios --args '{"kind":"unit"}')
       --cwd DIR  --label TEXT  --session ID  --wait  --until-ready  --max-wait SEC  --json
-  taskd status [REF] [--json]       one job (REF = id, key, or a unique part of an id); without REF: list
-  taskd list [--all] [--limit N] [--json]
-  taskd wait REF [--max-wait SEC] [--until-ready] [--json]
-  taskd logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]
-  taskd cancel REF
-  taskd pools                        resource pools of plugins and the state of each slot
-  taskd prune                        remove finished jobs older than retain_days
-  taskd doctor                       check the install, the daemon and the Claude Code hook
-  taskd mcp                          MCP server on stdio (for Claude Code); starts the daemon when needed
-  taskd hook pretooluse              Claude Code PreToolUse hook: send long/waiting Bash commands to taskd
-  taskd serve                        run the daemon in the foreground (normally started on demand)
-  taskd version
+  daleq status [REF] [--json]       one job (REF = id, key, or a unique part of an id); without REF: list
+  daleq list [--all] [--limit N] [--json]
+  daleq wait REF [--max-wait SEC] [--until-ready] [--json]
+  daleq logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]
+  daleq cancel REF
+  daleq pools                        resource pools of plugins and the state of each slot
+  daleq prune                        remove finished jobs older than retain_days
+  daleq doctor                       check the install, the daemon and the Claude Code hook
+  daleq mcp                          MCP server on stdio (for Claude Code); starts the daemon when needed
+  daleq hook pretooluse              Claude Code PreToolUse hook: send long/waiting Bash commands to daleq
+  daleq serve                        run the daemon in the foreground (normally started on demand)
+  daleq version
 
 Exit codes of submit --wait / wait: 0 succeeded, 1 failed, 3 timed out or idle-killed, 4 orphaned / daemon
-unreachable, 5 cancelled, 6 still running when --max-wait ran out (default 540s, TASKD_MAX_WAIT; 0 = no limit).
-Home: TASKD_HOME (default: per-OS state dir); socket: TASKD_SOCKET.
+unreachable, 5 cancelled, 6 still running when --max-wait ran out (default 540s, DALEQ_MAX_WAIT; 0 = no limit).
+Home: DALEQ_HOME (default: per-OS state dir); socket: DALEQ_SOCKET.
 `
 
 func main() {
@@ -129,15 +129,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "ping":
 		var res server.Response
 		if res, err = cl.Call(server.Request{Op: server.OpPing}); err == nil {
-			fmt.Fprintf(stdout, "taskd daemon %s at %s\n", res.Version, paths.Socket())
+			fmt.Fprintf(stdout, "daleq daemon %s at %s\n", res.Version, paths.Socket())
 		}
 	case "version", "--version":
-		fmt.Fprintf(stdout, "taskd %s (schema %d)\n", server.Version, model.SchemaVersion)
+		fmt.Fprintf(stdout, "daleq %s (schema %d)\n", server.Version, model.SchemaVersion)
 	default:
 		err = usageError{"unknown command " + args[0]}
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "taskd: %v\n", err)
+		fmt.Fprintf(stderr, "daleq: %v\n", err)
 		var ue usageError
 		switch {
 		case errors.As(err, &ue):
@@ -165,7 +165,7 @@ func launchSupervisor(paths store.Paths, id string) (int, error) {
 	}
 	defer logf.Close()
 	cmd := exec.Command(exe, "supervise", id)
-	cmd.Env = append(os.Environ(), "TASKD_HOME="+paths.Root)
+	cmd.Env = append(os.Environ(), "DALEQ_HOME="+paths.Root)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	proc.Detach(cmd)
 	if err := cmd.Start(); err != nil {
@@ -178,7 +178,7 @@ func launchSupervisor(paths store.Paths, id string) (int, error) {
 func serve(paths store.Paths, stderr io.Writer) (int, error) {
 	var cfg server.Config
 	if err := store.ReadJSON(paths.Config(), &cfg); err != nil && !errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintf(stderr, "taskd: %s: %v (using defaults)\n", paths.Config(), err)
+		fmt.Fprintf(stderr, "daleq: %s: %v (using defaults)\n", paths.Config(), err)
 	}
 	d, err := server.New(paths, cfg, launchSupervisor)
 	if err != nil {
@@ -193,7 +193,7 @@ func serve(paths store.Paths, stderr io.Writer) (int, error) {
 	}
 	_ = store.WriteFileAtomic(paths.PIDFile(), []byte(strconv.Itoa(os.Getpid())+"\n"))
 	d.Start()
-	d.Logf("taskd %s serving on %s (cpu budget %d, io slots %d)", server.Version, paths.Socket(), d.Config.CPUBudget, d.Config.IOSlots)
+	d.Logf("daleq %s serving on %s (cpu budget %d, io slots %d)", server.Version, paths.Socket(), d.Config.CPUBudget, d.Config.IOSlots)
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, os.Interrupt)
 	<-sigs
@@ -213,7 +213,7 @@ func (m *multi) String() string     { return strings.Join(*m, ",") }
 func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
 
 func defaultMaxWait() int {
-	if v, err := strconv.Atoi(os.Getenv("TASKD_MAX_WAIT")); err == nil {
+	if v, err := strconv.Atoi(os.Getenv("DALEQ_MAX_WAIT")); err == nil {
 		return v
 	}
 	return 540
@@ -269,7 +269,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		return 64, err
 	}
 	if len(pos) == 0 && r.Plugin == "" {
-		return 64, usageError{"usage: taskd submit [flags] -- CMD...   (or --plugin NAME --args JSON)"}
+		return 64, usageError{"usage: daleq submit [flags] -- CMD...   (or --plugin NAME --args JSON)"}
 	}
 	if *argsJSON != "" {
 		if !json.Valid([]byte(*argsJSON)) {
@@ -319,11 +319,11 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 			note = fmt.Sprintf(" (attached to existing job, %s)", v.State)
 		}
 		fmt.Fprintln(stdout, v.ID)
-		fmt.Fprintf(stderr, "taskd: %s %s%s\n", v.ID, describeState(v), note)
+		fmt.Fprintf(stderr, "daleq: %s %s%s\n", v.ID, describeState(v), note)
 		return 0, nil
 	}
 	if v.Attached {
-		fmt.Fprintf(stderr, "taskd: attached to %s (%s)\n", v.ID, v.State)
+		fmt.Fprintf(stderr, "daleq: attached to %s (%s)\n", v.ID, v.State)
 	}
 	return finishWait(cl, v.ID, time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, stdout, stderr)
 }
@@ -332,7 +332,7 @@ func finishWait(cl client.Client, ref string, maxWait time.Duration, untilReady,
 	last := ""
 	v, err := cl.WaitFor(ref, maxWait, untilReady, func(v model.View) {
 		if s := describeState(v); s != last {
-			fmt.Fprintf(stderr, "taskd: %s %s\n", v.ID, s)
+			fmt.Fprintf(stderr, "daleq: %s %s\n", v.ID, s)
 			last = s
 		}
 	})
@@ -353,7 +353,7 @@ func finishWait(cl client.Client, ref string, maxWait time.Duration, untilReady,
 		return *v.ExitCode, nil // plugins have finer codes (e.g. 2 = build failed)
 	}
 	if !v.State.Terminal() {
-		fmt.Fprintf(stderr, "taskd: stopped waiting after %s; %s keeps running — taskd wait %s\n", maxWait, v.ID, v.ID)
+		fmt.Fprintf(stderr, "daleq: stopped waiting after %s; %s keeps running — daleq wait %s\n", maxWait, v.ID, v.ID)
 	}
 	return v.State.ExitCode(), nil
 }
@@ -365,7 +365,7 @@ func waitCmd(cl client.Client, args []string, stdout, stderr io.Writer) (int, er
 	asJSON := fs.Bool("json", false, "")
 	pos, err := parse(fs, args)
 	if err != nil || len(pos) != 1 {
-		return 64, usageError{"usage: taskd wait REF [--max-wait SEC] [--until-ready] [--json]"}
+		return 64, usageError{"usage: daleq wait REF [--max-wait SEC] [--until-ready] [--json]"}
 	}
 	return finishWait(cl, pos[0], time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, stdout, stderr)
 }
@@ -424,7 +424,7 @@ func logs(cl client.Client, args []string, stdout, stderr io.Writer) (int, error
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
 	pos, err := parse(fs, args)
 	if err != nil || len(pos) != 1 {
-		return 64, usageError{"usage: taskd logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]"}
+		return 64, usageError{"usage: daleq logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]"}
 	}
 	ref := pos[0]
 	if *tail > 0 {
@@ -457,7 +457,7 @@ func logs(cl client.Client, args []string, stdout, stderr io.Writer) (int, error
 			continue
 		}
 		if !deadline.IsZero() && time.Now().After(deadline) {
-			fmt.Fprintf(stderr, "taskd: stopped following at offset %d; still %s — taskd logs %s --offset %d --follow\n", *offset, c.State, ref, *offset)
+			fmt.Fprintf(stderr, "daleq: stopped following at offset %d; still %s — daleq logs %s --offset %d --follow\n", *offset, c.State, ref, *offset)
 			return model.StillRunning, nil
 		}
 		time.Sleep(500 * time.Millisecond)
@@ -466,7 +466,7 @@ func logs(cl client.Client, args []string, stdout, stderr io.Writer) (int, error
 
 func cancel(cl client.Client, args []string, stdout io.Writer) (int, error) {
 	if len(args) != 1 {
-		return 64, usageError{"usage: taskd cancel REF"}
+		return 64, usageError{"usage: daleq cancel REF"}
 	}
 	res, err := cl.Call(server.Request{Op: server.OpCancel, Ref: args[0]})
 	if err != nil {
@@ -580,7 +580,7 @@ func printView(w io.Writer, v model.View, withTail bool) {
 			}
 		}
 	}
-	fmt.Fprintf(w, "  output: %d bytes (taskd logs %s)\n", v.LogSize, v.ID)
+	fmt.Fprintf(w, "  output: %d bytes (daleq logs %s)\n", v.LogSize, v.ID)
 	if withTail && v.Tail != "" {
 		fmt.Fprintln(w, "  --- last lines ---")
 		for _, l := range strings.Split(v.Tail, "\n") {

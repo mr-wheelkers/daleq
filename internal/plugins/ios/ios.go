@@ -18,14 +18,14 @@ import (
 	"github.com/mr-wheelkers/claude-the-dispatcher/internal/store"
 )
 
-// Config is the plugin's section of taskd's config.json: "plugins": {"ios": {...}}.
+// Config is the plugin's section of daleq's config.json: "plugins": {"ios": {...}}.
 type Config struct {
 	Workers                   int    `json:"workers,omitempty"` // simulators in the pool; default 2
 	Model                     string `json:"model,omitempty"`   // default "iPhone 17"
 	Runtime                   string `json:"runtime,omitempty"` // default: newest installed
 	Xcodebuild                string `json:"xcodebuild,omitempty"`
 	Xcrun                     string `json:"xcrun,omitempty"`
-	Home                      string `json:"home,omitempty"` // DerivedData, locks; default <taskd home>/ios
+	Home                      string `json:"home,omitempty"` // DerivedData, locks; default <daleq home>/ios
 	MaxConcurrentBuilds       int    `json:"max_concurrent_builds,omitempty"`
 	AllowCoreSimulatorRestart bool   `json:"allow_core_simulator_restart,omitempty"`
 	FakeSimulators            bool   `json:"fake_simulators,omitempty"` // tests: no simctl at all
@@ -336,7 +336,7 @@ func (p Plugin) Run(ctx context.Context, env plugin.Env, job plugin.Job) plugin.
 		}
 	}
 	dd := filepath.Join(c.Home, "DerivedData", derivedKey(cfg))
-	stampPath := filepath.Join(dd, "taskd-stamp.json")
+	stampPath := filepath.Join(dd, "daleq-stamp.json")
 	products := filepath.Join(dd, "Build", "Products")
 	key := func(fp string) string {
 		return sha(strings.Join([]string{fp, xcodeBuild, dev.Runtime, cfg.Scheme, cfg.TestPlan, cfg.Configuration,

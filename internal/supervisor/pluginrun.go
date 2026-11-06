@@ -107,7 +107,7 @@ func stateOf(st plugin.Status) model.State {
 func (s *session) runPlugin(spec Spec, w watch, fail func(error) error) error {
 	p, ok := plugin.Get(spec.Plugin)
 	if !ok {
-		s.note("unknown plugin %q (this taskd has: %s)", spec.Plugin, strings.Join(plugin.Names(), ", "))
+		s.note("unknown plugin %q (this daleq has: %s)", spec.Plugin, strings.Join(plugin.Names(), ", "))
 		return fail(fmt.Errorf("unknown plugin %q", spec.Plugin))
 	}
 	env := &pluginEnv{s: s, spec: spec, deadline: time.Now().Add(w.Timeout), idle: w.Idle}

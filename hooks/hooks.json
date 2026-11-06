@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v taskd >/dev/null 2>&1 || exit 0; taskd hook pretooluse",
+            "command": "command -v daleq >/dev/null 2>&1 || exit 0; daleq hook pretooluse",
             "timeout": 10
           }
         ]

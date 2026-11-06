@@ -1,6 +1,6 @@
 # Plan
 
-taskd is one Go codebase: a general core plus plugins for device-bound work (iOS simulators, Android emulators,
+daleq is one Go codebase: a general core plus plugins for device-bound work (iOS simulators, Android emulators,
 QEMU VMs). The core owns everything generic: queue, scheduling, locks, watchdogs, persistence, bounded waits,
 idempotency, MCP/CLI. Plugins own domain logic and the resources they manage.
 
@@ -15,7 +15,7 @@ Mac before merging. What it adds:
 
 Its behaviour is the spec for the Go iOS plugin.
 
-## Phase 1 — taskd core ✅ v0.1 (this repo)
+## Phase 1 — daleq core ✅ v0.1 (this repo)
 
 Done:
 - daemon + detached per-job supervisor
@@ -29,7 +29,7 @@ Done:
 
 Also done:
 - completion callbacks (`--notify CMD`, preset `claude`), retried with backoff and persisted
-- `taskd doctor`
+- `daleq doctor`
 
 Still open in phase 1, in order:
 1. **Run it for real on the Mac** for a few days with the hook on, and tune the hook patterns and defaults.
@@ -54,7 +54,7 @@ Done:
   the pool. A timeout, idle kill, cancel, orphan or infrastructure error leaves the slot dirty, and a heal job
   (priority 1000) runs before reuse. After 3 failed heals the slot is broken. Slot state survives restarts:
   slots that were busy or healing become dirty.
-- **CLI and MCP.** CLI: `--plugin/--args`, `taskd pools`. MCP: `plugin`/`args`, plus `phase`/`slots`/`result`
+- **CLI and MCP.** CLI: `--plugin/--args`, `daleq pools`. MCP: `plugin`/`args`, plus `phase`/`slots`/`result`
   in summaries.
 
 Open: child jobs (`Result.Children`) for fan-out, which iOS sharding needs.
@@ -80,7 +80,7 @@ Still open:
    with simq on the same project.
 2. Sharding: needs child jobs (phase 2 open item). The planner is already ported.
 3. Snapshot mode (build a sha + patch in a plugin-owned checkout shared by worktrees).
-4. `simq` CLI alias (`simq submit` → `taskd submit --plugin ios`, same flags and exit codes) and the merged
+4. `simq` CLI alias (`simq submit` → `daleq submit --plugin ios`, same flags and exit codes) and the merged
    skill, then retire simq's broker and workers.
 
 ## Phase 4 — multi-machine queue
@@ -93,19 +93,19 @@ its requirements fit: iOS on the Mac, Android/QEMU on Linux, Windows builds on t
   results. You choose it during setup and can move it later.
 - **Node** (every machine, the coordinator included): advertises what it has and runs the jobs it is given. It
   runs them under local supervisors, exactly as today, so a node or network blip never kills a running job.
-- **Clients** (MCP, CLI, hook) always talk to the local taskd. It forwards to the coordinator, so agents need
+- **Clients** (MCP, CLI, hook) always talk to the local daleq. It forwards to the coordinator, so agents need
   no cluster knowledge.
 
 **Setup**
 ```
-taskd cluster init                      # on the machine you pick as coordinator: prints a join command + token
-taskd cluster join <addr> <token>       # on each other machine
-taskd cluster status                    # nodes, capabilities, pools, health
-taskd cluster move-coordinator <node>   # hand the coordinator role to another machine
+daleq cluster init                      # on the machine you pick as coordinator: prints a join command + token
+daleq cluster join <addr> <token>       # on each other machine
+daleq cluster status                    # nodes, capabilities, pools, health
+daleq cluster move-coordinator <node>   # hand the coordinator role to another machine
 ```
-- `cluster.json` in each taskd home holds the coordinator address, this node's id and token, and the
+- `cluster.json` in each daleq home holds the coordinator address, this node's id and token, and the
   cluster's CA fingerprint.
-- Without a cluster, taskd stays the single-machine daemon it is now.
+- Without a cluster, daleq stays the single-machine daemon it is now.
 
 **Moving the coordinator**
 1. The old coordinator stops scheduling, puts queued jobs and pools in a state snapshot, and streams it to the
@@ -114,11 +114,11 @@ taskd cluster move-coordinator <node>   # hand the coordinator role to another m
 3. Every node is told the new address (and `cluster.json` is rewritten on each). Nodes reconnect and
    re-report their running leases.
 4. Running jobs keep running throughout.
-5. If the old coordinator is gone for good, run `taskd cluster move-coordinator <node> --force` on the target.
+5. If the old coordinator is gone for good, run `daleq cluster move-coordinator <node> --force` on the target.
    It rebuilds state from the nodes' reports plus the last snapshot each node received.
 
 **Transport and auth**
-- HTTPS (HTTP/2) between taskd processes, over the tailnet.
+- HTTPS (HTTP/2) between daleq processes, over the tailnet.
 - `cluster init` creates a small CA. Joining exchanges the one-time token for a node certificate (mTLS).
 - The local unix socket stays for clients on the same machine.
 
@@ -154,9 +154,9 @@ taskd cluster move-coordinator <node>   # hand the coordinator role to another m
 **Output**
 - Logs stream to the coordinator in chunks by offset. A node keeps its local copy until the coordinator
   acknowledges it.
-- `taskd logs`, `wait` and `status` work from any machine.
+- `daleq logs`, `wait` and `status` work from any machine.
 - Artifacts (xcresult, screenshots, APKs) stay on the node by default and are listed in the result with a
-  `taskd fetch <job> <artifact>` path. With `upload: true`, the coordinator stores them.
+  `daleq fetch <job> <artifact>` path. With `upload: true`, the coordinator stores them.
 
 **Windows**
 - Before Windows can be a node: Job Objects for tree-kill, `cmd`/PowerShell shells, and tests on Windows.

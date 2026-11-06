@@ -13,7 +13,7 @@ import (
 	"github.com/mr-wheelkers/claude-the-dispatcher/internal/proc"
 )
 
-// Version of taskd, reported by ping.
+// Version of daleq, reported by ping.
 const Version = "0.1.0"
 
 // Op names a protocol operation.
@@ -122,14 +122,14 @@ func (d *Daemon) Handle(req Request) Response {
 	return fail(fmt.Errorf("%w: unknown op %q", ErrBadRequest, req.Op))
 }
 
-// Serve listens on the unix socket at path until the listener fails. The daemon lock in taskd's home makes it
+// Serve listens on the unix socket at path until the listener fails. The daemon lock in daleq's home makes it
 // the only daemon there for as long as it lives (several agents may start one at the same moment); a stale
 // socket file is then safe to replace.
 func (d *Daemon) Serve(path string) (net.Listener, error) {
 	if d.releaseLock == nil {
 		release, err := proc.HoldLock(d.Paths.DaemonLock())
 		if errors.Is(err, proc.ErrLocked) {
-			return nil, fmt.Errorf("another taskd daemon is running for %s", d.Paths.Root)
+			return nil, fmt.Errorf("another daleq daemon is running for %s", d.Paths.Root)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("daemon lock: %w", err)
@@ -139,7 +139,7 @@ func (d *Daemon) Serve(path string) (net.Listener, error) {
 	if _, err := os.Stat(path); err == nil {
 		if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
 			c.Close()
-			return nil, fmt.Errorf("another taskd daemon is listening on %s", path)
+			return nil, fmt.Errorf("another daleq daemon is listening on %s", path)
 		}
 		os.Remove(path)
 	}

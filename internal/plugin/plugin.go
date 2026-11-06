@@ -1,6 +1,6 @@
-// Package plugin defines how domain plugins (iOS simulators, Android emulators, QEMU VMs, …) plug into taskd.
+// Package plugin defines how domain plugins (iOS simulators, Android emulators, QEMU VMs, …) plug into daleq.
 //
-// A plugin is Go code compiled into the taskd binary. It provides job types and, optionally, resource pools.
+// A plugin is Go code compiled into the daleq binary. It provides job types and, optionally, resource pools.
 // A plugin job still runs under a per-job supervisor process: the supervisor calls the plugin's Run with an Env
 // whose Exec runs each step as a watched command (wall clock, idle output, process-group kill) in the job's
 // output.log, and whose Phase/Artifact calls are recorded as events. The supervisor writes the plugin's Result
@@ -59,7 +59,7 @@ const (
 	SlotBusy   SlotState = "busy"
 	SlotDirty  SlotState = "dirty" // needs Heal before reuse
 	SlotHeal   SlotState = "healing"
-	SlotBroken SlotState = "broken" // Heal failed repeatedly; needs a human (taskd doctor)
+	SlotBroken SlotState = "broken" // Heal failed repeatedly; needs a human (daleq doctor)
 )
 
 // PrepareRequest is what Prepare sees.
@@ -131,7 +131,7 @@ type Env interface {
 	Logf(format string, args ...any)
 	// Cancelled reports whether the job is being cancelled.
 	Cancelled() bool
-	// Config is the plugin's section of taskd's config.json ("plugins": {"<name>": …}); may be empty.
+	// Config is the plugin's section of daleq's config.json ("plugins": {"<name>": …}); may be empty.
 	Config() json.RawMessage
 }
 

@@ -1,14 +1,14 @@
 {
   "name": "claude-the-dispatcher",
-  "description": "taskd: a local task runner for Claude Code sessions.",
+  "description": "daleq: a local task runner for Claude Code sessions.",
   "owner": {
     "name": "Sviatoslav Kolesnyk"
   },
   "plugins": [
     {
-      "name": "taskd",
+      "name": "daleq",
       "source": "./",
-      "description": "Queue long and waiting commands through taskd: bounded waits, watchdogs, persisted output."
+      "description": "Queue long and waiting commands through daleq: bounded waits, watchdogs, persisted output."
     }
   ]
 }
