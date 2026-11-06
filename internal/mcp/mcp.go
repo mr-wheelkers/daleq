@@ -206,6 +206,11 @@ func tools() []any {
 				"tags":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Node tags the job needs (set in a node's config.json)"},
 				"memory_mb": num("Memory the job needs; a node is not overbooked"),
 				"here":      boolean("In a cluster: run on this machine only, with no snapshot of the source sent to another machine"),
+				"outputs":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Paths or globs (relative to cwd) to keep when the job succeeds, for later jobs (inputs) or daleq_fetch"},
+				"after":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Job ids/keys this one runs after; it is cancelled if one of them fails. Submit a whole chain at once."},
+				"inputs": map[string]any{"type": "array", "description": "Outputs of other jobs to unpack into the cwd before starting (implies after)",
+					"items": obj(map[string]any{"job": str("Upstream job id or key"), "name": str("The output, as the upstream job declared it"),
+						"as": str("Directory under cwd to unpack into (default .)")}, "job", "name")},
 				"resources": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "integer", "minimum": 1},
 					"description": "Slots of plugin resource pools to lease while running, e.g. {\"sim\": 1} (daleq pools lists them); plugin jobs usually fill this in themselves"},
 				"env":      map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Extra environment variables"},
@@ -235,6 +240,12 @@ func tools() []any {
 			"inputSchema": obj(map[string]any{"ref": refProp, "offset": num("Byte offset to read (or grep) from"),
 				"max_bytes": num("Default 16384, max 1048576"), "tail_lines": num("Return only the last N lines"),
 				"grep": str("Regexp (RE2; (?i) for any case), e.g. \"FAIL|panic|error:\": return only matching lines")}, "ref"),
+		},
+		map[string]any{
+			"name":        "daleq_fetch",
+			"description": "Unpack a finished job's kept outputs (declared with outputs) into a directory on this machine, wherever the job ran.",
+			"inputSchema": obj(map[string]any{"ref": refProp, "name": str("One output (default: all)"),
+				"dest": str("Absolute directory to unpack into (default: the project directory)")}, "ref"),
 		},
 		map[string]any{
 			"name":        "daleq_cancel",
@@ -272,32 +283,34 @@ func tools() []any {
 
 // summary is what tools return about a job: everything needed to act, nothing more.
 type summary struct {
-	ID           string          `json:"id"`
-	Key          string          `json:"key,omitempty"`
-	State        model.State     `json:"state"`
-	Attached     bool            `json:"attached,omitempty"`
-	Position     *int            `json:"queue_position,omitempty"`
-	Waiting      string          `json:"waiting,omitempty"` // queued: why it has not started
-	Node         string          `json:"node,omitempty"`
-	ExitCode     *int            `json:"exit_code,omitempty"`
-	KillReason   string          `json:"kill_reason,omitempty"`
-	SubmittedAt  *time.Time      `json:"submitted_at,omitempty"` // only until it starts
-	StartedAt    *time.Time      `json:"started_at,omitempty"`
-	ReadyAt      *time.Time      `json:"ready_at,omitempty"`
-	FinishedAt   *time.Time      `json:"finished_at,omitempty"`
-	DurationSec  *float64        `json:"duration_sec,omitempty"`
-	LastOutputAt *time.Time      `json:"last_output_at,omitempty"`
-	LogSize      int64           `json:"log_bytes"`
-	LogDropped   int64           `json:"log_dropped_bytes,omitempty"`
-	Cmd          string          `json:"cmd"`
-	Tail         string          `json:"tail,omitempty"`
-	Phase        string          `json:"phase,omitempty"`
-	Progress     *model.Progress `json:"progress,omitempty"` // real counts (tests done/total); total 0 = unknown
-	Slots        []model.SlotRef `json:"slots,omitempty"`
-	Result       json.RawMessage `json:"result,omitempty"`
-	Highlights   []string        `json:"highlights,omitempty"` // failed: the first failure lines above the tail, "OFFSET: line"
-	Warning      string          `json:"warning,omitempty"`    // succeeded, yet the tail reads like a failure
-	Next         string          `json:"next,omitempty"`
+	ID           string                  `json:"id"`
+	Key          string                  `json:"key,omitempty"`
+	State        model.State             `json:"state"`
+	Attached     bool                    `json:"attached,omitempty"`
+	Position     *int                    `json:"queue_position,omitempty"`
+	Waiting      string                  `json:"waiting,omitempty"` // queued: why it has not started
+	Node         string                  `json:"node,omitempty"`
+	ExitCode     *int                    `json:"exit_code,omitempty"`
+	KillReason   string                  `json:"kill_reason,omitempty"`
+	SubmittedAt  *time.Time              `json:"submitted_at,omitempty"` // only until it starts
+	StartedAt    *time.Time              `json:"started_at,omitempty"`
+	ReadyAt      *time.Time              `json:"ready_at,omitempty"`
+	FinishedAt   *time.Time              `json:"finished_at,omitempty"`
+	DurationSec  *float64                `json:"duration_sec,omitempty"`
+	LastOutputAt *time.Time              `json:"last_output_at,omitempty"`
+	LogSize      int64                   `json:"log_bytes"`
+	LogDropped   int64                   `json:"log_dropped_bytes,omitempty"`
+	Cmd          string                  `json:"cmd"`
+	Tail         string                  `json:"tail,omitempty"`
+	Phase        string                  `json:"phase,omitempty"`
+	Progress     *model.Progress         `json:"progress,omitempty"` // real counts (tests done/total); total 0 = unknown
+	Slots        []model.SlotRef         `json:"slots,omitempty"`
+	Outputs      map[string]model.Output `json:"outputs,omitempty"`
+	After        []string                `json:"after,omitempty"`
+	Result       json.RawMessage         `json:"result,omitempty"`
+	Highlights   []string                `json:"highlights,omitempty"` // failed: the first failure lines above the tail, "OFFSET: line"
+	Warning      string                  `json:"warning,omitempty"`    // succeeded, yet the tail reads like a failure
+	Next         string                  `json:"next,omitempty"`
 }
 
 // failureLine matches the lines test runners and compilers print when something failed. A succeeded job whose tail
@@ -317,7 +330,8 @@ func summarize(v model.View) summary {
 	s := summary{ID: v.ID, Key: v.Key, State: v.State, Attached: v.Attached, Position: v.Position, ExitCode: v.ExitCode,
 		KillReason: v.KillReason, StartedAt: sec(v.StartedAt), ReadyAt: sec(v.ReadyAt),
 		FinishedAt: sec(v.FinishedAt), LastOutputAt: sec(v.LastOutputAt), LogSize: v.LogSize, LogDropped: v.LogDropped, Cmd: v.Request.Cmd, Tail: v.Tail,
-		Phase: v.Phase, Progress: v.Progress, Slots: v.Slots, Result: v.Result, Waiting: v.Waiting, Node: v.Node}
+		Phase: v.Phase, Progress: v.Progress, Slots: v.Slots, Result: v.Result, Waiting: v.Waiting, Node: v.Node,
+		Outputs: v.Outputs, After: v.Request.After}
 	if v.StartedAt == nil {
 		s.SubmittedAt = sec(&v.SubmittedAt)
 	}
@@ -423,6 +437,8 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 	var a struct {
 		model.Request
 		Ref        string `json:"ref"`
+		Dest       string `json:"dest"`
+		FetchName  string `json:"name"`
 		WaitSec    int    `json:"wait_sec"`
 		MaxSeconds int    `json:"max_seconds"`
 		UntilReady bool   `json:"until_ready"`
@@ -494,6 +510,17 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 			return "", err
 		}
 		return jobText(cl, *res.Job)
+	case "daleq_fetch":
+		dest := a.Dest
+		if dest == "" {
+			dest, _ = os.Getwd()
+		}
+		got, err := cl.Fetch(a.Ref, a.FetchName, dest)
+		if err != nil {
+			return "", err
+		}
+		out, _ := json.MarshalIndent(got, "", " ")
+		return string(out), nil
 	case "daleq_cancel":
 		res, err := cl.Call(server.Request{Op: server.OpCancel, Ref: a.Ref})
 		if err != nil {

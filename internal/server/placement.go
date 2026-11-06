@@ -284,6 +284,14 @@ func (d *Daemon) scheduleLocked() {
 			waiting[j.ID] = "retry not before " + r.NotBefore.Local().Format("15:04:05")
 			continue
 		}
+		if why, cancel := d.depsLocked(j); why != "" {
+			if cancel {
+				d.finishLocked(j, now, model.Cancelled, nil, why)
+			} else {
+				waiting[j.ID] = why
+			}
+			continue
+		}
 		var candidates []*nodeLoad
 		for _, n := range nodes {
 			if k, _ := d.staticFit(n, r); k == fits {

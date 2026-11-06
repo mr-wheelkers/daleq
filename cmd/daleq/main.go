@@ -47,6 +47,9 @@ const usage = `daleq — run long commands for agents without blocking them
       --needs CAP[>=VER]  capability on the machine, repeatable (e.g. go>=1.23, docker, xcode)
       --os OS  --arch ARCH  --node NODE  --tag TAG  --memory MB    where it may run
       --here              run on this machine only (no snapshot of the source for another machine)
+      --output PATH       keep a path or glob (relative to the cwd) when the job succeeds, repeatable
+      --after REF         start only after that job succeeded (cancelled if it fails), repeatable
+      --input REF:OUTPUT[:DIR]  unpack another job's output into the cwd (or DIR) first; implies --after
       --resource POOL[:N] lease N slots of a plugin's pool (daleq pools lists them)
       --notify CMD        run when the job ends (env DALEQ_ID, DALEQ_STATE, DALEQ_EXIT, …), retried with backoff;
                           "claude" = resume --session headlessly with a one-line report
@@ -68,6 +71,7 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq release ID...                end a lease; the slot is healed before its next use
   daleq leases [--json]              live leases and recent ones: holder, time held, time active, idle
   daleq nodes [--json]               the nodes that run jobs and when each last synced
+  daleq fetch REF [OUTPUT] [--to DIR]  unpack a finished job's kept outputs here (or into DIR)
   daleq cluster init|token|join|status|remove|leave|backup-ca
                                      one queue across machines (daleq cluster for details)
   daleq top [--once] [--every SEC] [--recent N]
@@ -145,6 +149,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		code, err = leasesCmd(cl, args[1:], stdout)
 	case "nodes":
 		code, err = nodesCmd(cl, args[1:], stdout)
+	case "fetch":
+		code, err = fetchCmd(cl, args[1:], stdout)
 	case "cluster":
 		code, err = clusterCmd(paths, args[1:], stdout, stderr)
 	case "top":
@@ -363,6 +369,10 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	fs.StringVar(&r.Node, "node", "", "")
 	fs.IntVar(&r.MemoryMB, "memory", 0, "")
 	fs.BoolVar(&r.Here, "here", false, "")
+	var after, inputs, outputs multi
+	fs.Var(&after, "after", "")
+	fs.Var(&inputs, "input", "")
+	fs.Var(&outputs, "output", "")
 	wait := fs.Bool("wait", false, "")
 	untilReady := fs.Bool("until-ready", false, "")
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
@@ -421,6 +431,18 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		r.Locks = append(r.Locks, lk)
 	}
 	r.Needs, r.Tags = needs, tags
+	r.After, r.Outputs = after, outputs
+	for _, in := range inputs {
+		parts := strings.SplitN(in, ":", 3)
+		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+			return 64, usageError{"--input wants JOB:OUTPUT[:DIR], got " + in}
+		}
+		inp := model.Input{Job: parts[0], Name: parts[1]}
+		if len(parts) == 3 {
+			inp.As = parts[2]
+		}
+		r.Inputs = append(r.Inputs, inp)
+	}
 	for _, rs := range resources {
 		name, count, _ := strings.Cut(rs, ":")
 		n := 1
@@ -787,5 +809,26 @@ func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <
 	l.Close()
 	os.Remove(paths.Socket())
 	os.Remove(paths.PIDFile())
+	return 0, nil
+}
+
+func fetchCmd(cl client.Client, args []string, stdout io.Writer) (int, error) {
+	fs := flag.NewFlagSet("fetch", flag.ContinueOnError)
+	to := fs.String("to", ".", "directory to unpack into")
+	pos, err := parse(fs, args)
+	if err != nil || len(pos) < 1 || len(pos) > 2 {
+		return 64, usageError{"usage: daleq fetch REF [OUTPUT] [--to DIR]"}
+	}
+	name := ""
+	if len(pos) == 2 {
+		name = pos[1]
+	}
+	got, err := cl.Fetch(pos[0], name, *to)
+	for _, f := range got {
+		fmt.Fprintf(stdout, "%s: %d file(s) into %s\n", f.Name, f.Files, f.Dest)
+	}
+	if err != nil {
+		return 4, err
+	}
 	return 0, nil
 }

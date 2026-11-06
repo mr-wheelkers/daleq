@@ -43,7 +43,8 @@ type Spec struct {
 	// PluginConfig is the plugin's section of the daemon's config.
 	PluginConfig json.RawMessage `json:"plugin_config,omitempty"`
 	// LogCapBytes caps output.log (0 = no cap); see store.LogWriter.
-	LogCapBytes int64 `json:"log_cap_bytes,omitempty"`
+	LogCapBytes int64    `json:"log_cap_bytes,omitempty"`
+	Outputs     []string `json:"outputs,omitempty"` // read by the node when the job succeeds (pipelines)
 }
 
 // Options tune a run; tests shorten the intervals.

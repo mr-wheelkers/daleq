@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/blob"
 	"github.com/mr-wheelkers/daleq/internal/capability"
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/pack"
 	"github.com/mr-wheelkers/daleq/internal/plugin"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/snapshot"
@@ -75,6 +77,8 @@ type NodeReport struct {
 	// Own-home nodes only:
 	Log    []LogPiece      `json:"log,omitempty"`    // output from the coordinator's mirror offset on
 	Result json.RawMessage `json:"result,omitempty"` // result.json, with the outcome
+	// Outputs the job declared, packed and stored as blobs, with a successful outcome.
+	Outputs map[string]model.Output `json:"outputs,omitempty"`
 }
 
 // LogPiece is a run of a job's output at a logical offset, or (Gap > 0) a range the node's log cap dropped.
@@ -97,6 +101,7 @@ type StartOrder struct {
 	// Snapshot of the job's source; a node on another machine than OriginHost checks it out and runs there.
 	Snapshot   *model.Snapshot `json:"snapshot,omitempty"`
 	OriginHost string          `json:"origin_host,omitempty"`
+	Inputs     []StageInput    `json:"inputs,omitempty"` // other jobs' outputs, unpacked into the cwd first
 }
 
 // Held is a job a node holds a lease on.
@@ -176,6 +181,9 @@ func (d *Daemon) Sync(req SyncRequest) SyncResponse {
 		j := d.jobs[r.ID]
 		if j == nil || j.Node != id || (j.State != model.Running && j.State != model.Ready) {
 			continue // a late report for a lease this node no longer holds: information only
+		}
+		if len(r.Outputs) > 0 {
+			j.Outputs = r.Outputs
 		}
 		if own {
 			d.mirrorLocked(j.ID, r.Log)
@@ -349,8 +357,10 @@ func (d *Daemon) Nodes() []NodeView {
 // Coordinator is what a node syncs with: the daemon itself in-process, or a client over the socket or HTTPS.
 type Coordinator interface {
 	Sync(SyncRequest) (SyncResponse, error)
-	// Blob opens a blob from the coordinator's store (snapshot patches and bundles).
+	// Blob opens a blob from the coordinator's store (snapshot patches and bundles, pipeline inputs).
 	Blob(sha string) (io.ReadCloser, error)
+	// PutBlob hands the coordinator a blob from the node's store (pipeline outputs).
+	PutBlob(store blob.Store, sha string) error
 }
 
 // direct is the in-process coordinator.
@@ -359,6 +369,23 @@ type direct struct{ d *Daemon }
 func (c direct) Sync(r SyncRequest) (SyncResponse, error) { return c.d.Sync(r), nil }
 func (c direct) Blob(sha string) (io.ReadCloser, error) {
 	return blob.In(c.d.Paths.Root).Open(sha)
+}
+func (c direct) PutBlob(store blob.Store, sha string) error {
+	return CopyBlob(store, blob.In(c.d.Paths.Root), sha)
+}
+
+// CopyBlob copies a blob between stores (nothing to do when they are the same).
+func CopyBlob(from, to blob.Store, sha string) error {
+	if from.Root == to.Root || to.Has(sha) {
+		return nil
+	}
+	f, err := from.Open(sha)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, _, err = to.Put(f, sha)
+	return err
 }
 
 // NodeAgent runs jobs for a coordinator on this machine.
@@ -382,6 +409,9 @@ type NodeAgent struct {
 
 	detected   chan nodeCaps
 	lastDetect time.Time
+	packing    map[string]bool // packing declared outputs of a job that succeeded
+	packedCh   chan packDone
+	packed     map[string]packDone
 	preparing  map[string]bool            // checking out a snapshot before launch
 	prepared   chan NodeReport            // launches that finished preparing
 	worktrees  map[string]*model.Snapshot // jobs running in a snapshot checkout here
@@ -433,6 +463,7 @@ func (a *NodeAgent) SyncOnce() bool {
 	}
 	a.refreshInfo()
 	a.collectPrepared()
+	a.collectPacked()
 	reports := append(a.pending, a.observe()...)
 	a.pending = nil
 	res, err := a.Coord.Sync(SyncRequest{Node: a.Info, Reports: reports})
@@ -478,7 +509,7 @@ func (a *NodeAgent) SyncOnce() bool {
 	}
 	started := false
 	for _, o := range res.Start {
-		if a.needsCheckout(o) {
+		if a.needsCheckout(o) || len(o.Inputs) > 0 {
 			a.prepareAsync(o) // a checkout can take a while: never in the sync loop
 			continue
 		}
@@ -560,21 +591,64 @@ func (a *NodeAgent) prepareAsync(o StartOrder) {
 		a.preparing, a.prepared, a.worktrees = map[string]bool{}, make(chan NodeReport, 64), map[string]*model.Snapshot{}
 	}
 	a.preparing[o.ID] = true
-	a.worktrees[o.ID] = o.Snapshot
+	if a.needsCheckout(o) {
+		a.worktrees[o.ID] = o.Snapshot
+	}
 	_ = os.MkdirAll(a.Paths.JobDir(o.ID), 0o755)
 	go func() {
 		logf := func(format string, args ...any) { a.noteJob(o.ID, format, args...) }
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
-		cwd, err := snapshot.Checkout(ctx, a.Paths.Root, o.ID, o.Snapshot, blob.In(a.Paths.Root), a.Coord.Blob, logf)
-		if err != nil {
-			logf("checkout failed: %v", err)
-			a.prepared <- NodeReport{ID: o.ID, Launch: &Launch{Err: "checkout: " + err.Error()}}
+		if a.needsCheckout(o) {
+			cwd, err := snapshot.Checkout(ctx, a.Paths.Root, o.ID, o.Snapshot, blob.In(a.Paths.Root), a.Coord.Blob, logf)
+			if err != nil {
+				logf("checkout failed: %v", err)
+				a.prepared <- NodeReport{ID: o.ID, Launch: &Launch{Err: "checkout: " + err.Error()}}
+				return
+			}
+			o.Spec.Cwd = cwd
+		}
+		if err := a.stageInputs(o, logf); err != nil {
+			logf("inputs: %v", err)
+			a.prepared <- NodeReport{ID: o.ID, Launch: &Launch{Err: "inputs: " + err.Error()}}
 			return
 		}
-		o.Spec.Cwd = cwd
 		a.prepared <- NodeReport{ID: o.ID, Launch: a.start(o)}
 	}()
+}
+
+// stageInputs unpacks a job's inputs into its working directory.
+func (a *NodeAgent) stageInputs(o StartOrder, logf func(string, ...any)) error {
+	cwd := o.Spec.Cwd
+	if cwd == "" {
+		cwd = a.Paths.Root
+	}
+	store := blob.In(a.Paths.Root)
+	for _, in := range o.Inputs {
+		if !store.Has(in.Blob) {
+			rc, err := a.Coord.Blob(in.Blob)
+			if err != nil {
+				return fmt.Errorf("%s of %s: %w", in.Name, in.Job, err)
+			}
+			_, _, err = store.Put(rc, in.Blob)
+			rc.Close()
+			if err != nil {
+				return fmt.Errorf("%s of %s: %w", in.Name, in.Job, err)
+			}
+		}
+		f, err := store.Open(in.Blob)
+		if err != nil {
+			return err
+		}
+		dest := filepath.Join(cwd, filepath.FromSlash(in.As))
+		n, err := pack.Unpack(f, dest)
+		f.Close()
+		if err != nil {
+			return fmt.Errorf("%s of %s: %w", in.Name, in.Job, err)
+		}
+		logf("input %s of %s: %d file(s) into %s", in.Name, in.Job, n, dest)
+	}
+	return nil
 }
 
 // collectPrepared turns finished checkouts into launch reports.
@@ -667,6 +741,13 @@ func (a *NodeAgent) observe() []NodeReport {
 			}
 			r.Status = &st
 			if st.State.Terminal() {
+				if !a.keepOutputs(h.ID, &st, &r) {
+					hold := st
+					hold.State, hold.ExitCode, hold.FinishedAt, hold.Phase = model.Running, nil, nil, "keeping outputs"
+					r.Status = &hold
+					out = append(out, r)
+					continue
+				}
 				a.withResult(&r)
 				out = append(out, r)
 				a.reported[h.ID] = true
@@ -747,5 +828,88 @@ func (a *NodeAgent) prune(held map[string]bool) {
 			continue
 		}
 		os.RemoveAll(a.Paths.JobDir(id))
+	}
+}
+
+type packDone struct {
+	id      string
+	outputs map[string]model.Output
+	err     error
+}
+
+// keepOutputs packs the declared outputs of a job that succeeded and hands them to the coordinator, beside the
+// sync loop. It reports whether the outcome can go out now (outputs kept, or none declared); a missing output
+// turns the success into a failure with the reason.
+func (a *NodeAgent) keepOutputs(id string, st *model.Status, r *NodeReport) bool {
+	if st.State != model.Succeeded {
+		return true
+	}
+	if res, ok := a.packed[id]; ok {
+		delete(a.packed, id)
+		if res.err != nil {
+			st.State, st.KillReason = model.Failed, res.err.Error()
+		} else {
+			r.Outputs = res.outputs
+		}
+		return true
+	}
+	var spec supervisor.Spec
+	if err := store.ReadJSON(a.Paths.Spec(id), &spec); err != nil || len(spec.Outputs) == 0 {
+		return true
+	}
+	if a.packing == nil {
+		a.packing, a.packedCh, a.packed = map[string]bool{}, make(chan packDone, 64), map[string]packDone{}
+	}
+	if a.packing[id] {
+		return false
+	}
+	a.packing[id] = true
+	go func() {
+		outs, err := a.packOutputs(id, spec)
+		a.packedCh <- packDone{id: id, outputs: outs, err: err}
+	}()
+	return false
+}
+
+func (a *NodeAgent) packOutputs(id string, spec supervisor.Spec) (map[string]model.Output, error) {
+	st := blob.In(a.Paths.Root)
+	if err := os.MkdirAll(st.Root, 0o755); err != nil {
+		return nil, err
+	}
+	outs := map[string]model.Output{}
+	for _, pattern := range spec.Outputs {
+		tmp, err := os.CreateTemp(st.Root, ".out-*")
+		if err != nil {
+			return nil, err
+		}
+		files, err := pack.Pack(tmp, spec.Cwd, pattern)
+		tmp.Close()
+		if err != nil {
+			os.Remove(tmp.Name())
+			return nil, err
+		}
+		sha, size, err := st.PutFile(tmp.Name())
+		os.Remove(tmp.Name())
+		if err != nil {
+			return nil, err
+		}
+		if err := a.Coord.PutBlob(st, sha); err != nil {
+			return nil, fmt.Errorf("output %s: %w", pattern, err)
+		}
+		a.noteJob(id, "kept output %s: %d file(s), %d bytes", pattern, files, size)
+		outs[pattern] = model.Output{Blob: sha, Size: size, Files: files}
+	}
+	return outs, nil
+}
+
+func (a *NodeAgent) collectPacked() {
+	for a.packedCh != nil {
+		select {
+		case r := <-a.packedCh:
+			delete(a.packing, r.id)
+			a.packed[r.id] = r
+		default:
+			return
+		}
 	}
 }

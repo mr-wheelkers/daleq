@@ -289,6 +289,15 @@ func (d *Daemon) normalize(r model.Request) (model.Request, error) {
 func autoKey(r model.Request) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00", r.Cmd, r.Cwd, r.Plugin, r.Args)
+	for _, a := range r.After {
+		fmt.Fprintf(h, "after=%s\x00", a)
+	}
+	for _, in := range r.Inputs {
+		fmt.Fprintf(h, "in=%s/%s>%s\x00", in.Job, in.Name, in.As)
+	}
+	for _, o := range r.Outputs {
+		fmt.Fprintf(h, "out=%s\x00", o)
+	}
 	keys := make([]string, 0, len(r.Env))
 	for k := range r.Env {
 		keys = append(keys, k)
@@ -337,6 +346,12 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	}
 	if r.OriginHost == "" {
 		r.OriginHost = d.originHostLocked(r.Origin)
+	}
+	if err := d.resolvePipelineLocked(&r); err != nil {
+		return model.View{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
+	}
+	if r.Key == "" {
+		key = autoKey(r) // with the upstream job ids resolved: a new upstream run means a new run here
 	}
 	if err := d.checkResourcesLocked(r); err != nil {
 		return model.View{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
@@ -448,7 +463,8 @@ func (d *Daemon) startLocked(j *model.Job, node string, now time.Time) {
 	j.AddEvent(now, "assigned to node %s", node)
 	// On disk before the node gets it: a crash right after must not run the command twice (it ends orphaned).
 	d.saveLocked(j)
-	o := StartOrder{ID: j.ID, Spec: spec}
+	spec.Outputs = r.Outputs
+	o := StartOrder{ID: j.ID, Spec: spec, Inputs: d.stageInputsLocked(j)}
 	if r.Snapshot != nil && !r.Here {
 		o.Snapshot, o.OriginHost = r.Snapshot, r.OriginHost
 	}
@@ -711,6 +727,9 @@ func (d *Daemon) Prune() []string {
 		for _, j := range d.jobs {
 			for _, sha := range j.Request.Snapshot.Blobs() {
 				keep[sha] = true
+			}
+			for _, o := range j.Outputs {
+				keep[o.Blob] = true
 			}
 		}
 		blob.In(d.Paths.Root).GC(keep, time.Hour)
