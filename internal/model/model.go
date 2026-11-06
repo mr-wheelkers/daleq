@@ -105,8 +105,9 @@ type Request struct {
 	Locks          []Lock `json:"locks,omitempty"`
 
 	// Notify is a shell command the daemon runs when the job ends, with TASKD_ID, TASKD_STATE, TASKD_EXIT,
-	// TASKD_KILL_REASON, TASKD_LABEL, TASKD_CMD, TASKD_LOG and TASKD_SESSION set. A failing notify is retried
-	// with backoff (rate-limited agents). "claude" is a preset: resume the submitting session headlessly.
+	// TASKD_KILL_REASON, TASKD_LABEL, TASKD_CMD, TASKD_LOG and TASKD_SESSION set (TASKD_LOG is output.log, which
+	// holds only the head once the output hit the log cap). A failing notify is retried with backoff
+	// (rate-limited agents). "claude" is a preset: resume the submitting session headlessly.
 	Notify string `json:"notify,omitempty"`
 }
 
@@ -169,6 +170,7 @@ type View struct {
 	Job
 	Position     *int       `json:"position,omitempty"` // in the queue, 0 = next
 	LogSize      int64      `json:"log_size"`
+	LogDropped   int64      `json:"log_dropped,omitempty"` // bytes cut out of the middle by the log cap
 	LastOutputAt *time.Time `json:"last_output_at,omitempty"`
 	DurationSec  *float64   `json:"duration_sec,omitempty"`
 	Tail         string     `json:"tail,omitempty"`     // last lines of output, on finished jobs

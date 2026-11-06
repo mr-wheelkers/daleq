@@ -35,6 +35,7 @@ type Config struct {
 	RetainDays     int `json:"retain_days,omitempty"`        // finished jobs and logs are pruned after; default 7
 	PollMillis     int `json:"poll_millis,omitempty"`        // how often supervisors' status is read; default 500
 	OrphanGraceSec int `json:"orphan_grace_sec,omitempty"`   // a started job without a live supervisor after this is orphaned; default 10
+	MaxLogMB       int `json:"max_log_mb,omitempty"`         // per-job output cap, keeping head and tail; default 200, -1 = no cap
 }
 
 func (c Config) withDefaults() Config {
@@ -52,6 +53,9 @@ func (c Config) withDefaults() Config {
 	def(&c.RetainDays, 7)
 	def(&c.PollMillis, 500)
 	def(&c.OrphanGraceSec, 10)
+	if c.MaxLogMB == 0 {
+		c.MaxLogMB = 200
+	}
 	return c
 }
 
@@ -441,6 +445,9 @@ func (d *Daemon) startLocked(j *model.Job, now time.Time) bool {
 	r := j.Request
 	spec := supervisor.Spec{Cmd: r.Cmd, Cwd: r.Cwd, Env: r.Env, TimeoutSec: r.TimeoutSec, IdleTimeoutSec: *r.IdleTimeoutSec,
 		FailOn: r.FailOn, ReadyOn: r.ReadyOn, Path: r.Path}
+	if d.Config.MaxLogMB > 0 {
+		spec.LogCapBytes = int64(d.Config.MaxLogMB) << 20
+	}
 	os.Remove(d.Paths.Status(j.ID))
 	os.Remove(d.Paths.Cancel(j.ID))
 	if err := store.WriteJSON(d.Paths.Spec(j.ID), spec); err != nil {
@@ -605,6 +612,7 @@ func (d *Daemon) viewLocked(j *model.Job) model.View {
 	v := model.View{Job: *j}
 	v.Events = append([]model.Event(nil), j.Events...)
 	v.LogSize = d.Paths.LogSize(j.ID)
+	v.LogDropped = d.Paths.LogDropped(j.ID)
 	if j.State == model.Queued {
 		for i, q := range d.queueLocked(d.Now()) {
 			if q.ID == j.ID {

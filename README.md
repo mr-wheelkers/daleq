@@ -28,6 +28,11 @@ agent to taskd.
   job. Everything about the job lives in `jobs/<id>/`: `job.json` (the daemon's record and event history),
   `status.json` (the supervisor's), `output.log`. A restarted daemon reads them and carries on. A job whose
   supervisor vanished without an outcome becomes `orphaned`, and its leftover processes are killed.
+- **Output cap.** A job's output is capped at `max_log_mb` (default 200). `output.log` keeps the first half and
+  then stops growing; the rest goes to rolling `output.<offset>.seg` files, of which the newest quarter to half of
+  the cap is kept. The middle is dropped. Log offsets always count the full output, so `taskd logs --offset` and
+  `--follow` keep working, and they print a `[taskd] N bytes of output dropped` line where the gap is. Status
+  shows the dropped byte count.
 - **Scheduling.** There are two pools, as in .NET's CPU-bound vs. async-I/O split:
   - `cpu` jobs share a weight budget (default: core count). A full build might be `weight 4`, lint `1`.
   - `io` jobs (downloads, servers, polling) take one of 32 slots.
@@ -94,7 +99,8 @@ taskd prune
 
 Configuration lives in `config.json` in taskd's home. Every key is optional: `cpu_budget`, `io_slots`,
 `aging_minutes`, `starvation_minutes`, `max_timeout_sec`, `reuse_hours`, `retain_days` (7; finished jobs and their
-logs are pruned after this), `poll_millis`, `orphan_grace_sec`.
+logs are pruned after this), `poll_millis`, `orphan_grace_sec`, `max_log_mb` (200 per job, keeping head and
+tail; `-1` = no cap).
 
 Home is `$TASKD_HOME`, else `~/Library/Application Support/taskd` (macOS), `$XDG_STATE_HOME/taskd` or
 `~/.local/state/taskd` (Linux), or `%LOCALAPPDATA%\taskd` (Windows).

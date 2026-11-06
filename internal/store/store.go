@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -151,67 +150,4 @@ func (p Paths) LoadAll() ([]*model.Job, []string) {
 	}
 	sort.Slice(jobs, func(a, b int) bool { return jobs[a].Seq < jobs[b].Seq })
 	return jobs, problems
-}
-
-// LogSize is the size of a job's output so far.
-func (p Paths) LogSize(id string) int64 {
-	fi, err := os.Stat(p.Log(id))
-	if err != nil {
-		return 0
-	}
-	return fi.Size()
-}
-
-// ReadLog returns up to max bytes of output starting at offset, and the offset after them.
-func (p Paths) ReadLog(id string, offset, max int64) ([]byte, int64, error) {
-	f, err := os.Open(p.Log(id))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, 0, nil
-	}
-	if err != nil {
-		return nil, offset, err
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, offset, err
-	}
-	if offset < 0 {
-		offset = 0
-	}
-	if offset > fi.Size() {
-		offset = fi.Size()
-	}
-	n := fi.Size() - offset
-	if max > 0 && n > max {
-		n = max
-	}
-	buf := make([]byte, n)
-	read, err := f.ReadAt(buf, offset)
-	if err != nil && read < int(n) && !errors.Is(err, io.EOF) {
-		return nil, offset, err
-	}
-	return buf[:read], offset + int64(read), nil
-}
-
-// TailLines returns the last n lines of a job's output (reading at most the last 256 KiB).
-func (p Paths) TailLines(id string, n int) string {
-	size := p.LogSize(id)
-	start := size - 256*1024
-	if start < 0 {
-		start = 0
-	}
-	data, _, _ := p.ReadLog(id, start, 0)
-	text := strings.TrimRight(string(data), "\n")
-	if text == "" {
-		return ""
-	}
-	lines := strings.Split(text, "\n")
-	if start > 0 && len(lines) > 1 {
-		lines = lines[1:] // the first one is probably cut
-	}
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	return strings.Join(lines, "\n")
 }

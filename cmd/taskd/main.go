@@ -522,7 +522,11 @@ func printView(w io.Writer, v model.View, withTail bool) {
 	if v.KillReason != "" {
 		fmt.Fprintf(w, "  reason: %s\n", v.KillReason)
 	}
-	fmt.Fprintf(w, "  output: %d bytes (taskd logs %s)\n", v.LogSize, v.ID)
+	if v.LogDropped > 0 {
+		fmt.Fprintf(w, "  output: %d bytes, %d dropped from the middle by the log cap (taskd logs %s)\n", v.LogSize, v.LogDropped, v.ID)
+	} else {
+		fmt.Fprintf(w, "  output: %d bytes (taskd logs %s)\n", v.LogSize, v.ID)
+	}
 	if withTail && v.Tail != "" {
 		fmt.Fprintln(w, "  --- last lines ---")
 		for _, l := range strings.Split(v.Tail, "\n") {
