@@ -20,3 +20,11 @@ Status: `fixed in <commit>` · `recorded in IDEAS.md / PLAN.md` · `won't fix (w
 | 11 | Resubmitting after an edit reruns (fingerprint changed) with nothing saying so: submit results now carry `previous: "ID (succeeded 4m ago; the source changed since)"` and the other reasons | Phase 4 session | fixed in ef25e59 |
 | 12 | `gofmt -l .` (and grep -r, find) walk into nested `.claude/worktrees/*` checkouts. Not daleq's to fix (Go's `./...` already skips dot-dirs); skill now mentions it | Phase 4 session | documented in ef25e59 |
 | 13 | Pipefail was off on Ubuntu (dash has no pipefail, so the probe fell back to plain sh): now falls back to `bash -o pipefail`; verified on Ubuntu 24.04 | Phase 4 session (WSL box) | fixed in 8a4b315 |
+
+## v2 (main with the multi-machine queue)
+
+| # | Item | Source | Status |
+|---|------|--------|--------|
+| 14 | `daleq submit -- echo -n hi` rejected `-n` as a daleq flag: flag.Parse swallowed the `--` and the command's args were parsed as flags | GodotPilot session | fixed in 9a35fdb |
+| 15 | Several args after `--` were joined unquoted (`-- grep "a b" f` ran `grep a b f`): now shell-quoted as typed; one arg stays a shell command | inbox, while fixing 14 | fixed in 9a35fdb |
+| 16 | `submit --wait` prints a long summary (cmd, absolute cwd, key, timestamps) on every call: `--quiet`/`-q` prints the state line and last lines only | GodotPilot session | fixed in 9a35fdb |
