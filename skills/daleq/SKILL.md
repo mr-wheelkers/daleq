@@ -34,6 +34,11 @@ Pipelines run with pipefail: `cmd | tail -30` fails when `cmd` does. You rarely 
 the last 30 lines and `daleq_logs` (with `grep`) reads the rest. Avoid `| head` and `| grep -q`: a reader that
 quits early kills the writer (exit 141). A `warning` on a succeeded job means its output looks like a failure.
 
+Repositories with nested checkouts (agent worktrees under `.claude/worktrees/`) catch tools that walk the tree:
+`gofmt -l .`, `grep -r`, `find .`, `prettier .` report the other checkouts' files too. Go's `./...` skips
+dot-directories, so `go vet ./...` and `go test ./...` are fine. Use `gofmt -l $(git ls-files '*.go')` or the
+tool's ignore option.
+
 ## Choosing options
 
 | situation | options |
@@ -60,7 +65,8 @@ are done; the device is reset before anyone else gets it. From the shell: `daleq
 
 Resubmit the same command: if it is still running, or succeeded and the source tree is unchanged, daleq attaches
 to that job (`"attached": true`) instead of running it again. Or `daleq_list` and `daleq_status` by id. Pass
-`force: true` to rerun a success on purpose. Failed jobs always rerun.
+`force: true` to rerun a success on purpose. Failed jobs always rerun. When a submit runs the command again, the
+result's `previous` names the last run and why it was not reused (`the source changed since`, a failure, …).
 
 ## From the shell (no MCP)
 
