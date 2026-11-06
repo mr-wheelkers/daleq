@@ -38,8 +38,9 @@ type Plugin interface {
 
 // PoolSpec describes a resource pool.
 type PoolSpec struct {
-	Name string `json:"name"` // e.g. "sim"
-	Size int    `json:"size"` // number of slots, named "<name>/1" … "<name>/<size>"
+	Name string   `json:"name"`          // e.g. "sim"
+	Size int      `json:"size"`          // number of slots, named "<name>/1" … "<name>/<size>"
+	IDs  []string `json:"ids,omitempty"` // optional external ids of the slots (e.g. simulator UDIDs), Size of them
 }
 
 // Slot is one leased resource.

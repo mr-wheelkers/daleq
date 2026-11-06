@@ -71,7 +71,7 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 		for name, p := range pr.Pools {
 			for i, sl := range p.Slots {
 				if sl.State == plugin.SlotBroken {
-					bad("pool slot %s/%d is broken after %d failed heals: %s", name, i+1, sl.Failures, sl.Note)
+					bad("pool slot %s/%d is broken after %d failed heals: %s (fix it, then: daleq pools reset %s/%d)", name, i+1, sl.Failures, sl.Note, name, i+1)
 				}
 			}
 		}

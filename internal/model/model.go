@@ -116,7 +116,8 @@ type Request struct {
 	Plugin    string          `json:"plugin,omitempty"`
 	Args      json.RawMessage `json:"args,omitempty"`
 	Resources map[string]int  `json:"resources,omitempty"`
-	HealSlot  *SlotRef        `json:"heal_slot,omitempty"` // internal: this job heals a dirty slot
+	HealSlot  *SlotRef        `json:"heal_slot,omitempty"`  // internal: this job heals a dirty slot
+	NotBefore *time.Time      `json:"not_before,omitempty"` // internal: not started before this (heal retry backoff)
 }
 
 // SlotRef names one slot of a resource pool.

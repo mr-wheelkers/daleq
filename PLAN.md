@@ -62,10 +62,14 @@ Done:
 
 Open: child jobs (`Result.Children`) for fan-out, which iOS sharding needs.
 
-Worth porting from a parallel pools implementation that was merged to main and then replaced by this one (see
-c7ced2a): a backoff between failed heals (30 s × failures), failing a queued job with a reason once its pool has
-too few usable slots (instead of waiting forever), `daleq pools reset POOL/SLOT` to heal a broken slot again after a
-fix, and pools defined in config.json (slot ids plus a heal shell command) for devices without a plugin.
+Also done (ported from a parallel pools implementation, c7ced2a):
+- a failed heal is retried after 30 s × failures (`Request.NotBefore` on the heal job)
+- broken slots don't count as usable: a submit that needs more is refused, and a queued job fails with the reason
+  instead of waiting forever
+- `daleq pools reset POOL/SLOT` (index or id) heals a slot again, e.g. a broken one after a fix; doctor names it
+- commands that lease slots get their ids in `DALEQ_SLOT_<POOL>`; plugins may name slots (`PoolSpec.IDs`)
+- the `shell` plugin: pools from config.json (`plugins.shell`: slot ids plus a heal shell command) for devices
+  without a plugin of their own
 
 ## Phase 3 — iOS plugin (port of simq to Go) ✅ first cut (branch `phase2-plugins`)
 

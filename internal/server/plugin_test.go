@@ -203,7 +203,7 @@ func TestPluginRequestValidation(t *testing.T) {
 	}
 	r := pluginReq(t, `{"mode":"pass"}`)
 	r.Resources = map[string]int{"dev": 3}
-	if _, err := d.Submit(r); err == nil || !strings.Contains(err.Error(), "2 slot") {
+	if _, err := d.Submit(r); err == nil || !strings.Contains(err.Error(), "2 usable") {
 		t.Fatal(err)
 	}
 }

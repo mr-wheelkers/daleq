@@ -416,6 +416,13 @@ func (d *Daemon) scheduleLocked() {
 	}
 	for _, j := range d.queueLocked(now) {
 		r := j.Request
+		if r.NotBefore != nil && now.Before(*r.NotBefore) {
+			continue
+		}
+		if why := d.unservableLocked(r); why != "" { // its pool's slots went broken while it waited
+			d.finishLocked(j, now, model.Failed, nil, "cannot run: "+why)
+			continue
+		}
 		if r.Weight > d.Config.CPUBudget { // the budget may have shrunk since it was queued
 			r.Weight = d.Config.CPUBudget
 			j.Request.Weight = r.Weight
@@ -483,6 +490,15 @@ func (d *Daemon) startLocked(j *model.Job, now time.Time) bool {
 	}
 	for _, sl := range j.Slots {
 		spec.Slots = append(spec.Slots, plugin.Slot{Pool: sl.Pool, Index: sl.Index})
+	}
+	if env := d.slotEnvLocked(j.Slots); len(env) > 0 {
+		spec.Env = map[string]string{}
+		for k, v := range r.Env {
+			spec.Env[k] = v
+		}
+		for k, v := range env {
+			spec.Env[k] = v
+		}
 	}
 	if r.HealSlot != nil {
 		spec.Heal = &plugin.Slot{Pool: r.HealSlot.Pool, Index: r.HealSlot.Index}

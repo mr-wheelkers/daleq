@@ -3,10 +3,13 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/model"
@@ -24,12 +27,16 @@ type Slot struct {
 
 // Pool is a plugin's set of slots.
 type Pool struct {
-	Plugin string  `json:"plugin"`
-	Slots  []*Slot `json:"slots"`
+	Plugin string   `json:"plugin"`
+	IDs    []string `json:"ids,omitempty"` // external slot ids, when the plugin names its slots
+	Slots  []*Slot  `json:"slots"`
 }
 
 // HealAttempts before a slot is marked broken.
 const HealAttempts = 3
+
+// HealBackoff is the wait before a failed heal is retried, times the failures so far (a variable for tests).
+var HealBackoff = 30 * time.Second
 
 func (d *Daemon) poolsFile() string { return filepath.Join(d.Paths.Root, "pools.json") }
 
@@ -47,7 +54,14 @@ func (d *Daemon) initPools() {
 			continue
 		}
 		for _, spec := range specs {
+			if other := d.pools[spec.Name]; other != nil {
+				d.Logf("plugin %s: pool %q is already provided by plugin %s; ignored", name, spec.Name, other.Plugin)
+				continue
+			}
 			pool := &Pool{Plugin: name}
+			if len(spec.IDs) == spec.Size {
+				pool.IDs = spec.IDs
+			}
 			old := saved[spec.Name]
 			for i := 0; i < spec.Size; i++ {
 				sl := &Slot{State: plugin.SlotReady}
@@ -136,15 +150,74 @@ func (d *Daemon) prepare(r model.Request) (model.Request, error) {
 // checkResources validates a request's resources against the pools.
 func (d *Daemon) checkResourcesLocked(r model.Request) error {
 	for name, n := range r.Resources {
-		p := d.pools[name]
-		if p == nil {
-			return fmt.Errorf("no resource pool %q", name)
+		if d.pools[name] == nil {
+			return fmt.Errorf("no resource pool %q (daleq pools lists them)", name)
 		}
-		if n > len(p.Slots) {
-			return fmt.Errorf("pool %s has %d slot(s), the job wants %d", name, len(p.Slots), n)
+		if n < 1 {
+			return fmt.Errorf("resource %s: count must be at least 1", name)
 		}
 	}
+	if why := d.unservableLocked(r); why != "" {
+		return errors.New(why)
+	}
 	return nil
+}
+
+// usableLocked counts the slots of a pool that can still serve a job: all but broken ones.
+func (d *Daemon) usableLocked(name string) int {
+	n := 0
+	if p := d.pools[name]; p != nil {
+		for _, sl := range p.Slots {
+			if sl.State != plugin.SlotBroken {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// unservableLocked says why a request can never run with the pools as they are now, or "".
+func (d *Daemon) unservableLocked(r model.Request) string {
+	if r.HealSlot != nil {
+		return ""
+	}
+	names := make([]string, 0, len(r.Resources))
+	for name := range r.Resources {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if usable := d.usableLocked(name); r.Resources[name] > usable {
+			return fmt.Sprintf("needs %d %s slot(s), the pool has %d usable (daleq doctor; daleq pools reset)", r.Resources[name], name, usable)
+		}
+	}
+	return ""
+}
+
+// slotID is a slot's external id if its plugin names slots, else its index.
+func (d *Daemon) slotID(ref model.SlotRef) string {
+	if p := d.pools[ref.Pool]; p != nil && ref.Index >= 1 && ref.Index <= len(p.IDs) {
+		return p.IDs[ref.Index-1]
+	}
+	return strconv.Itoa(ref.Index)
+}
+
+// SlotEnvVar is the variable a job finds its slots of a pool in, e.g. DALEQ_SLOT_SIM.
+func SlotEnvVar(pool string) string {
+	return "DALEQ_SLOT_" + strings.ToUpper(strings.NewReplacer("-", "_", ".", "_").Replace(pool))
+}
+
+// slotEnvLocked names a job's leased slots per pool, comma-separated: DALEQ_SLOT_SIM=4F1C…,9A02….
+func (d *Daemon) slotEnvLocked(refs []model.SlotRef) map[string]string {
+	env := map[string]string{}
+	for _, ref := range refs {
+		k := SlotEnvVar(ref.Pool)
+		if env[k] != "" {
+			env[k] += ","
+		}
+		env[k] += d.slotID(ref)
+	}
+	return env
 }
 
 // freeSlotsLocked returns the ready slots of a pool, lowest first.
@@ -247,11 +320,20 @@ func (d *Daemon) enqueueHealLocked(ref model.SlotRef) {
 	now := d.Now()
 	d.seq++
 	idle := model.DefaultIdleTimeoutSec
+	var notBefore *time.Time
+	if sl.Failures > 0 { // a retry: give whatever broke a moment to clear
+		t := now.UTC().Add(time.Duration(sl.Failures) * HealBackoff)
+		notBefore = &t
+	}
 	r := model.Request{Schema: model.SchemaVersion, Cmd: "[heal " + ref.String() + "]", Cwd: d.Paths.Root, Kind: model.IO,
 		Weight: 1, Priority: 1000, Label: "heal " + ref.String(), Plugin: pool.Plugin, HealSlot: &ref,
-		TimeoutSec: 1800, IdleTimeoutSec: &idle}
+		TimeoutSec: 1800, IdleTimeoutSec: &idle, NotBefore: notBefore}
 	j := &model.Job{Schema: model.SchemaVersion, ID: newID(now), Seq: d.seq, Request: r, State: model.Queued, SubmittedAt: now.UTC()}
-	j.AddEvent(now, "heal %s queued", ref)
+	if notBefore != nil {
+		j.AddEvent(now, "heal %s queued, retry %d not before %s", ref, sl.Failures, notBefore.Format(time.RFC3339))
+	} else {
+		j.AddEvent(now, "heal %s queued", ref)
+	}
 	if err := os.MkdirAll(d.Paths.JobDir(j.ID), 0o755); err != nil {
 		d.Logf("heal %s: %v", ref, err)
 		return
@@ -267,7 +349,7 @@ func (d *Daemon) Pools() map[string]Pool {
 	defer d.mu.Unlock()
 	out := map[string]Pool{}
 	for name, p := range d.pools {
-		cp := Pool{Plugin: p.Plugin}
+		cp := Pool{Plugin: p.Plugin, IDs: p.IDs}
 		for _, s := range p.Slots {
 			c := *s
 			cp.Slots = append(cp.Slots, &c)
@@ -275,4 +357,40 @@ func (d *Daemon) Pools() map[string]Pool {
 		out[name] = cp
 	}
 	return out
+}
+
+// ResetSlot sends a slot back to healing, e.g. a broken one after someone fixed what broke it. ref is POOL/N or
+// POOL/ID.
+func (d *Daemon) ResetSlot(ref string) (map[string]Pool, error) {
+	name, id, ok := strings.Cut(ref, "/")
+	d.mu.Lock()
+	p := d.pools[name]
+	if !ok || p == nil {
+		d.mu.Unlock()
+		return nil, fmt.Errorf("%w: no slot %q (POOL/N or POOL/ID; daleq pools lists them)", ErrBadRequest, ref)
+	}
+	idx := 0
+	for i := range p.Slots {
+		if strconv.Itoa(i+1) == id || (i < len(p.IDs) && p.IDs[i] == id) {
+			idx = i + 1
+		}
+	}
+	if idx == 0 {
+		d.mu.Unlock()
+		return nil, fmt.Errorf("%w: pool %s has no slot %q", ErrBadRequest, name, id)
+	}
+	sref := model.SlotRef{Pool: name, Index: idx}
+	sl := d.slot(sref)
+	switch sl.State {
+	case plugin.SlotBusy, plugin.SlotHeal:
+		d.mu.Unlock()
+		return nil, fmt.Errorf("%w: slot %s is %s (job %s)", ErrBadRequest, sref, sl.State, sl.Job)
+	}
+	sl.State, sl.Job, sl.Failures, sl.Note = plugin.SlotDirty, "", 0, "reset"
+	d.enqueueHealLocked(sref)
+	d.savePoolsLocked()
+	d.scheduleLocked()
+	d.notifyLocked()
+	d.mu.Unlock()
+	return d.Pools(), nil
 }

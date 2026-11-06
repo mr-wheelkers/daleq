@@ -48,7 +48,8 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq wait REF [--max-wait SEC] [--until-ready] [--json]
   daleq logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]
   daleq cancel REF
-  daleq pools                        resource pools of plugins and the state of each slot
+  daleq pools [--json]               resource pools of plugins and the state of each slot
+  daleq pools reset POOL/SLOT        heal a slot again (e.g. a broken one after you fixed it)
   daleq prune                        remove finished jobs older than retain_days
   daleq doctor                       check the install, the daemon and the Claude Code hook
   daleq mcp                          MCP server on stdio (for Claude Code); starts the daemon when needed
@@ -108,17 +109,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "cancel":
 		code, err = cancel(cl, args[1:], stdout)
 	case "pools":
-		var res server.Response
-		if res, err = cl.Call(server.Request{Op: server.OpPools}); err == nil {
-			if len(res.Pools) == 0 {
-				fmt.Fprintln(stdout, "no resource pools (no plugin provides any)")
-			}
-			for name, p := range res.Pools {
-				for i, sl := range p.Slots {
-					fmt.Fprintf(stdout, "%s/%d  %-8s %s %s\n", name, i+1, sl.State, sl.Job, sl.Note)
-				}
-			}
-		}
+		code, err = poolsCmd(cl, args[1:], stdout)
 	case "prune":
 		var res server.Response
 		if res, err = cl.Call(server.Request{Op: server.OpPrune}); err == nil {

@@ -143,6 +143,7 @@ supervisor and watchdogs, leases slots from its pools, and returns a structured 
 ```bash
 cd MyApp && daleq submit --plugin ios --args '{"kind":"unit"}' --wait   # 0 passed, 1 failed, 2 build failed, 3 timeout, 4 infra
 daleq pools                                                             # sim/1 ready, sim/2 busy …
+daleq pools reset sim/2                                                 # heal a slot again after fixing it
 ```
 
 It reads `.simq.toml`. Configure it in `config.json`:
@@ -150,6 +151,20 @@ It reads `.simq.toml`. Configure it in `config.json`:
 ```json
 {"plugins": {"ios": {"workers": 2, "model": "iPhone 17", "runtime": "26.5"}}}
 ```
+
+**Your own devices.** The `shell` plugin turns any list of devices into a pool, with an optional heal command
+that gets `DALEQ_POOL` and `DALEQ_SLOT`:
+
+```json
+{"plugins": {"shell": {"phones": {"slots": ["R5CT01", "R5CT02"], "heal": "adb -s $DALEQ_SLOT reboot", "heal_timeout_sec": 300}}}}
+```
+
+`daleq submit --resource phones -- ./ui-tests.sh` waits for a free phone and passes its id in
+`DALEQ_SLOT_PHONES` (`phones:2` leases two, comma-separated). A run that times out, goes silent, is cancelled or
+loses its supervisor leaves its slot dirty, and the heal runs before anyone else gets it. A failed heal is retried
+after 30 s × failures, and three failures in a row mark the slot broken: `daleq doctor` reports it, queued jobs
+that can no longer be served fail with the reason, and `daleq pools reset phones/R5CT02` heals it again once you
+have fixed it.
 
 ## Roadmap
 
