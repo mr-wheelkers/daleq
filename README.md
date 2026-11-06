@@ -118,7 +118,7 @@ Home is `$DALEQ_HOME`, else `~/Library/Application Support/daleq` (macOS), `$XDG
 `/tmp/daleq-<uid>/<hash>.sock` in a directory only you can open.
 
 **Watching.** `daleq top` redraws a panel in place every second: each node's CPU and IO use, running jobs with
-their phase, slots and how long they have been quiet, the queue in order, pool health (free, busy, healing,
+their phase, progress counts, slots and how long they have been quiet, the queue in order, pool health (free, busy, healing,
 broken) and the last finished jobs. Ctrl-C quits. With `--once`, or when stdout is not a terminal, it prints one
 frame, for scripts and agents. It never starts a daemon; if none is running it says so and keeps retrying.
 `NO_COLOR` turns colour off.
@@ -162,6 +162,12 @@ cd MyApp && daleq submit --plugin ios --args '{"kind":"unit"}' --wait   # 0 pass
 daleq pools                                                             # sim/1 ready, sim/2 busy …
 daleq pools reset sim/2                                                 # heal a slot again after fixing it
 ```
+
+While it runs, `daleq status`, `wait`, `top` and the MCP summaries show real counts read from xcodebuild's
+output: `running (building, targets 2/3)`, then `running (testing, tests 37)`. Targets are those the build has
+reached out of its dependency graph; xcodebuild prints no test total up front, so tests count without one.
+Counts only, never percentages: a percentage sits at 99% for minutes and says nothing. Plugins report them with
+`env.Progress(label, done, total)` (total 0 = unknown), usually from an `ExecOptions.OnLine` callback.
 
 It reads `.simq.toml`. Configure it in `config.json`:
 

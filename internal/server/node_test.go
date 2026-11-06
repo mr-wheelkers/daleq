@@ -3,6 +3,7 @@
 package server
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -43,6 +44,33 @@ func TestJobWaitsForANodeThenRunsOnIt(t *testing.T) {
 	}
 	if ns := d.Nodes(); len(ns) != 1 || ns[0].ID != "n1" || ns[0].Lost {
 		t.Fatalf("%+v", ns)
+	}
+}
+
+// A plugin's progress counts travel from the supervisor's status.json through the node's sync to the view.
+func TestProgressTravelsWithTheNodeSync(t *testing.T) {
+	d, a := coordinatorOnly(t, Config{})
+	stop := make(chan struct{})
+	defer close(stop)
+	a.Every = 30 * time.Millisecond
+	go a.Run(stop)
+	v, err := d.Submit(model.Request{Plugin: "fake", Args: json.RawMessage(`{"mode":"count","sleep":"1.5"}`), Cwd: t.TempDir(), Key: "-"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := model.Progress{Label: "steps", Done: 2, Total: 3}
+	waitFor(t, "progress", func() bool {
+		s, _ := d.Status(v.ID)
+		return s.Progress != nil && *s.Progress == want && s.Phase == "counting" && s.Node == "n1"
+	})
+	if v = waitDone(t, d, v.ID); v.State != model.Succeeded || v.Progress != nil {
+		t.Fatalf("%s, progress after the end: %+v", v.State, v.Progress)
+	}
+	if got := want.String(); got != "steps 2/3" {
+		t.Fatal(got)
+	}
+	if got := (model.Progress{Label: "tests", Done: 7}).String(); got != "tests 7" {
+		t.Fatal(got)
 	}
 }
 

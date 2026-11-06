@@ -33,7 +33,7 @@ func (e *pluginEnv) Exec(ctx context.Context, argv []string, opt plugin.ExecOpti
 	if remaining <= 0 {
 		return plugin.ExecResult{ExitCode: -1, TimedOut: true}
 	}
-	w := watch{Timeout: remaining, Idle: e.idle, Capture: opt.Capture, Quiet: opt.Quiet}
+	w := watch{Timeout: remaining, Idle: e.idle, Capture: opt.Capture, Quiet: opt.Quiet, OnLine: opt.OnLine}
 	if opt.Timeout > 0 && opt.Timeout < remaining {
 		w.Timeout = opt.Timeout
 	}
@@ -80,9 +80,31 @@ func (e *pluginEnv) Exec(ctx context.Context, argv []string, opt plugin.ExecOpti
 
 func (e *pluginEnv) Phase(name string) {
 	e.s.touch() // a new phase is progress
+	e.s.mu.Lock()
+	e.s.progress = nil // counts belong to the phase they were made in
+	e.s.mu.Unlock()
 	e.s.st.Phase = name
 	e.s.note("phase: %s", name)
 	e.s.writeStatus()
+}
+
+func (e *pluginEnv) Progress(label string, done, total int) {
+	var p *model.Progress
+	if label != "" {
+		p = &model.Progress{Label: label, Done: max(done, 0), Total: max(total, 0)}
+	}
+	e.s.mu.Lock()
+	changed := (p == nil) != (e.s.progress == nil) || (p != nil && *p != *e.s.progress)
+	e.s.progress = p
+	if changed {
+		e.s.lastOutput = time.Now() // counted work is activity for the idle watchdog
+	}
+	e.s.mu.Unlock()
+	// While a step runs (and OnLine callbacks fire on its reader), its watchdog loop persists the status every
+	// StatusEvery; otherwise we are on the plugin's own goroutine and write it now.
+	if changed && !e.s.inExec.Load() {
+		e.s.writeStatus()
+	}
 }
 
 func (e *pluginEnv) Logf(format string, args ...any) { e.s.note(format, args...) }

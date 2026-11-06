@@ -41,7 +41,7 @@ func TestRenderTop(t *testing.T) {
 		"running 2   queued 2   nodes 2 (1 lost)",
 		"mac    darwin/arm64  cpu 3/8    io 1",
 		"LOST, lease expired 1m00s ago",
-		"j-run  testing          3m00s  mac    ios tests  sim/2  quiet 2m00s",
+		"j-run  testing          3m00s  mac    ios tests  sim/2  quiet 2m00s", // no progress anywhere: no column
 		"j-io  running",
 		"curl -O big.zip",
 		"sim          1 free, 1 busy, 1 healing, 1 broken",
@@ -58,6 +58,34 @@ func TestRenderTop(t *testing.T) {
 	}
 	if strings.Contains(out, "\x1b[") {
 		t.Errorf("colour codes without colour:\n%q", out)
+	}
+}
+
+func TestRenderTopProgressColumn(t *testing.T) {
+	now := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	at := func(ago time.Duration) *time.Time { t := now.Add(-ago); return &t }
+	zero := 0
+	s := topSnapshot{
+		Nodes: []server.NodeView{{NodeInfo: server.NodeInfo{ID: "mac"}, LastSync: now}},
+		Jobs: []model.View{
+			{Job: model.Job{ID: "j-ios", State: model.Running, StartedAt: at(3 * time.Minute), Request: model.Request{Label: "ios"}},
+				Phase: "testing", Progress: &model.Progress{Label: "tests", Done: 37, Total: 120}},
+			{Job: model.Job{ID: "j-bld", State: model.Running, StartedAt: at(time.Minute), Request: model.Request{Label: "build"}},
+				Phase: "building", Progress: &model.Progress{Label: "targets", Done: 3}},
+			{Job: model.Job{ID: "j-sh", State: model.Running, StartedAt: at(5 * time.Second), Request: model.Request{Cmd: "make"}}},
+			{Job: model.Job{ID: "j-q", State: model.Queued, SubmittedAt: now.Add(-time.Minute), Request: model.Request{Cmd: "next"}}, Position: &zero},
+		},
+	}
+	out := renderTop(s, now, 0, topStyle{})
+	for _, want := range []string{
+		"j-ios  testing        tests 37/120   3m00s  ios",
+		"j-bld  building       targets 3      1m00s  build",
+		"j-sh  running                          5s  make", // no progress: a blank column keeps the rows aligned
+		"j-q  #1                            1m00s  next",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("frame lacks %q:\n%s", want, out)
+		}
 	}
 }
 

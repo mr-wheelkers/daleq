@@ -191,6 +191,38 @@ func TestTwoSimulatorsShareOneBuild(t *testing.T) {
 	}
 }
 
+// Build and test progress are counted from xcodebuild's output while each step runs.
+func TestProgressCountsFromXcodebuildOutput(t *testing.T) {
+	h := newHarness(t, 1)
+	h.set("build-seconds", "2")
+	h.set("test-seconds", "2")
+	v, err := h.d.Submit(model.Request{Plugin: "ios", Args: json.RawMessage(`{}`), Cwd: h.project, Key: "-"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		s, _ := h.d.Status(v.ID)
+		if s.State.Terminal() {
+			break
+		}
+		if s.Progress != nil {
+			seen[s.Phase+": "+s.Progress.String()] = true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// The fake build reaches 2 of its 3 targets; the fake run finishes 4 tests (one skipped) and prints no total.
+	for _, want := range []string{"building: targets 2/3", "testing: tests 4"} {
+		if !seen[want] {
+			t.Errorf("never saw %q; saw %v", want, seen)
+		}
+	}
+	if v, _ = h.d.Wait(v.ID, 30*time.Second, false); v.State != model.Succeeded || v.Progress != nil {
+		t.Fatalf("%s, progress after the end: %+v", v.State, v.Progress)
+	}
+}
+
 func TestBadArguments(t *testing.T) {
 	h := newHarness(t, 1)
 	if _, err := h.d.Submit(model.Request{Plugin: "ios", Args: json.RawMessage(`{"kind":"perf"}`), Cwd: h.project}); err == nil {

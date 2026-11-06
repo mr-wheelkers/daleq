@@ -101,6 +101,7 @@ type Daemon struct {
 type liveInfo struct {
 	lastOutput *time.Time
 	phase      string
+	progress   *model.Progress
 }
 
 // New loads the jobs on disk and returns a daemon ready to Start.
@@ -637,7 +638,7 @@ func (d *Daemon) viewLocked(j *model.Job) model.View {
 		}
 	}
 	if l := d.live[j.ID]; l != nil && j.State.Active() {
-		v.LastOutputAt, v.Phase = l.lastOutput, l.phase
+		v.LastOutputAt, v.Phase, v.Progress = l.lastOutput, l.phase, l.progress
 	}
 	if j.StartedAt != nil {
 		end := d.Now()

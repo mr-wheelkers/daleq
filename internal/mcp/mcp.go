@@ -215,6 +215,7 @@ type summary struct {
 	Cmd          string          `json:"cmd"`
 	Tail         string          `json:"tail,omitempty"`
 	Phase        string          `json:"phase,omitempty"`
+	Progress     *model.Progress `json:"progress,omitempty"` // real counts (tests done/total); total 0 = unknown
 	Slots        []model.SlotRef `json:"slots,omitempty"`
 	Result       json.RawMessage `json:"result,omitempty"`
 	Next         string          `json:"next,omitempty"`
@@ -224,7 +225,7 @@ func summarize(v model.View) summary {
 	s := summary{ID: v.ID, Key: v.Key, State: v.State, Attached: v.Attached, Position: v.Position, ExitCode: v.ExitCode,
 		KillReason: v.KillReason, SubmittedAt: v.SubmittedAt, StartedAt: v.StartedAt, ReadyAt: v.ReadyAt,
 		FinishedAt: v.FinishedAt, LastOutputAt: v.LastOutputAt, LogSize: v.LogSize, LogDropped: v.LogDropped, Cmd: v.Request.Cmd, Tail: v.Tail,
-		Phase: v.Phase, Slots: v.Slots, Result: v.Result}
+		Phase: v.Phase, Progress: v.Progress, Slots: v.Slots, Result: v.Result}
 	if v.DurationSec != nil {
 		d := float64(int(*v.DurationSec*10)) / 10
 		s.DurationSec = &d

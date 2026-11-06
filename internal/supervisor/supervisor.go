@@ -11,7 +11,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"regexp"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -115,6 +117,36 @@ func indexByte(b []byte, c byte) int {
 	return -1
 }
 
+// lineSplitter cuts a stream into lines for a watch's OnLine.
+type lineSplitter struct{ partial []byte }
+
+// feed returns the complete lines in chunk (and any huge unterminated line), keeping the rest for later.
+func (l *lineSplitter) feed(chunk []byte) []string {
+	var out []string
+	l.partial = append(l.partial, chunk...)
+	for {
+		i := indexByte(l.partial, '\n')
+		if i < 0 {
+			if len(l.partial) > maxLine {
+				out = append(out, string(l.partial))
+				l.partial = l.partial[:0]
+			}
+			return out
+		}
+		out = append(out, strings.TrimSuffix(string(l.partial[:i]), "\r"))
+		l.partial = l.partial[i+1:]
+	}
+}
+
+func (l *lineSplitter) flush() []string {
+	if len(l.partial) == 0 {
+		return nil
+	}
+	out := []string{strings.TrimSuffix(string(l.partial), "\r")}
+	l.partial = nil
+	return out
+}
+
 // session is one supervisor's state: the job's log, its last output, its status record, cancellation.
 type session struct {
 	paths store.Paths
@@ -123,9 +155,11 @@ type session struct {
 	log   *store.LogWriter
 	sigs  chan os.Signal
 
-	mu         sync.Mutex // guards the log, endsNL, lastOutput
+	mu         sync.Mutex // guards the log, endsNL, lastOutput, progress
 	endsNL     bool
 	lastOutput time.Time
+	progress   *model.Progress // a plugin's latest count; copied into st on each status write
+	inExec     atomic.Bool     // a step runs: its watchdog loop persists status, Progress must not write it itself
 
 	st         model.Status // written by the supervisor's main goroutine only
 	lastStatus time.Time
@@ -152,6 +186,12 @@ func (s *session) touch() {
 func (s *session) writeStatus() {
 	s.mu.Lock()
 	s.st.LastOutputAt = ptrTime(s.lastOutput.UTC())
+	if s.progress != nil {
+		p := *s.progress
+		s.st.Progress = &p
+	} else {
+		s.st.Progress = nil
+	}
 	s.mu.Unlock()
 	_ = store.WriteJSON(s.paths.Status(s.id), s.st)
 	s.lastStatus = time.Now()
@@ -180,7 +220,8 @@ type watch struct {
 	FailOn  *regexp.Regexp
 	ReadyOn *regexp.Regexp
 	Capture bool
-	Quiet   bool // output is not written to the job's log
+	Quiet   bool              // output is not written to the job's log
+	OnLine  func(line string) // sees each output line as it arrives (plugins counting progress)
 }
 
 // stepResult is how a step ended.
@@ -224,14 +265,22 @@ func (s *session) exec(cmd *exec.Cmd, w watch) stepResult {
 	s.st.ChildPID, s.st.ChildStartedAt = pid, ptrTime(time.Now().UTC())
 	s.touch()
 	s.writeStatus()
+	s.inExec.Store(true)
+	defer s.inExec.Store(false)
 
 	var captured []byte
+	var lines lineSplitter
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
 		buf := make([]byte, 32*1024)
 		for {
 			n, err := pr.Read(buf)
+			if n > 0 && w.OnLine != nil { // outside s.mu: the callback may report progress
+				for _, l := range lines.feed(buf[:n]) {
+					w.OnLine(l)
+				}
+			}
 			if n > 0 {
 				s.mu.Lock()
 				if !w.Quiet {
@@ -246,6 +295,11 @@ func (s *session) exec(cmd *exec.Cmd, w watch) stepResult {
 				s.mu.Unlock()
 			}
 			if err != nil {
+				if w.OnLine != nil {
+					for _, l := range lines.flush() {
+						w.OnLine(l)
+					}
+				}
 				s.mu.Lock()
 				m.flush()
 				s.mu.Unlock()
@@ -319,7 +373,8 @@ loop:
 		select {
 		case <-readDone:
 		case <-time.After(2 * time.Second):
-			pr.Close()
+			pr.Close() // unblocks the reader, so no OnLine call outlives the step
+			<-readDone
 		}
 	}
 	if proc.GroupAlive(pid) { // leftovers of a finished command are not allowed to linger

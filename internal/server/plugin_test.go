@@ -26,7 +26,7 @@ type fakePlugin struct {
 }
 
 type fakeArgs struct {
-	Mode  string `json:"mode"` // pass, fail, infra, silent
+	Mode  string `json:"mode"` // pass, fail, infra, silent, count
 	Sleep string `json:"sleep"`
 }
 
@@ -56,6 +56,20 @@ func (f *fakePlugin) Run(ctx context.Context, env plugin.Env, job plugin.Job) pl
 		}
 	case "infra":
 		return plugin.Result{Status: plugin.Infra, Summary: "device died"}
+	case "count": // reports "step N/M" lines as progress while the step runs
+		env.Progress("setup", 1, 0) // outside a step: written at once, then cleared by the next phase
+		env.Phase("counting")
+		r := env.Exec(ctx, []string{"sh", "-c", "echo step 1/3; echo step 2/3; sleep " + a.Sleep}, plugin.ExecOptions{
+			OnLine: func(l string) {
+				var done, total int
+				if _, err := fmt.Sscanf(l, "step %d/%d", &done, &total); err == nil {
+					env.Progress("steps", done, total)
+				}
+			}})
+		if !r.OK() {
+			return plugin.Result{Status: plugin.Infra, Summary: fmt.Sprintf("step exit %d", r.ExitCode)}
+		}
+		return plugin.Result{Status: plugin.Passed, Summary: "counted"}
 	}
 	sleep := a.Sleep
 	if sleep == "" {

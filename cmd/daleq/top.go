@@ -228,6 +228,24 @@ func renderTop(s topSnapshot, now time.Time, width int, st topStyle) string {
 		}
 	}
 
+	// The progress column (real counts a plugin reported, e.g. "tests 37/120") appears once any job has one.
+	progWidth := 0
+	for _, v := range running {
+		if v.Progress != nil {
+			progWidth = max(progWidth, min(utf8.RuneCountInString(v.Progress.String()), 18))
+		}
+	}
+	progCol := func(p *model.Progress) string {
+		if progWidth == 0 {
+			return ""
+		}
+		text := ""
+		if p != nil {
+			text = short(p.String(), progWidth)
+		}
+		return padRight(text, progWidth) + " "
+	}
+
 	add("")
 	add(st.bold("RUNNING"))
 	if len(running) == 0 {
@@ -262,7 +280,7 @@ func renderTop(s topSnapshot, now time.Time, width int, st topStyle) string {
 				extra += "  " + st.paint("33", "quiet "+compactDur(quiet))
 			}
 		}
-		add("  %s  %s %7s  %s%s%s", v.ID, st.state(v.State, padRight(short(what, 14), 14)),
+		add("  %s  %s %s%7s  %s%s%s", v.ID, st.state(v.State, padRight(short(what, 14), 14)), progCol(v.Progress),
 			elapsed, nodeCol(v.Node), short(jobName(v), 60), extra)
 	}
 
@@ -276,7 +294,7 @@ func renderTop(s topSnapshot, now time.Time, width int, st topStyle) string {
 		if v.Position != nil {
 			where = fmt.Sprintf("#%d", *v.Position+1)
 		}
-		add("  %s  %s %7s  %s%s", v.ID, st.state(v.State, padRight(where, 14)),
+		add("  %s  %s %s%7s  %s%s", v.ID, st.state(v.State, padRight(where, 14)), progCol(nil),
 			compactDur(now.Sub(v.SubmittedAt)), nodeCol(""), short(jobName(v), 60))
 	}
 

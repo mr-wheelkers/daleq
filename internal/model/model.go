@@ -180,10 +180,27 @@ type Status struct {
 	LastOutputAt   *time.Time `json:"last_output_at,omitempty"`
 	FinishedAt     *time.Time `json:"finished_at,omitempty"`
 	ExitCode       *int       `json:"exit_code,omitempty"`
-	State          State      `json:"state"`           // running, ready, or a terminal state
-	Phase          string     `json:"phase,omitempty"` // plugin jobs: what they are doing now
+	State          State      `json:"state"`              // running, ready, or a terminal state
+	Phase          string     `json:"phase,omitempty"`    // plugin jobs: what they are doing now
+	Progress       *Progress  `json:"progress,omitempty"` // plugin jobs: counted work in the current phase
 	KillReason     string     `json:"kill_reason,omitempty"`
 	Error          string     `json:"error,omitempty"` // could not start the command
+}
+
+// Progress is a real count of work a running job has done, e.g. tests 37/120 or targets 3/5. It is only ever
+// reported from things that were actually counted, never estimated: a percentage would sit at 99% for minutes.
+type Progress struct {
+	Label string `json:"label"`           // what is counted: "tests", "targets"
+	Done  int    `json:"done"`            // finished so far
+	Total int    `json:"total,omitempty"` // 0 = not known (yet)
+}
+
+// String is "tests 37/120", or "tests 37" while the total is unknown.
+func (p Progress) String() string {
+	if p.Total > 0 {
+		return fmt.Sprintf("%s %d/%d", p.Label, p.Done, p.Total)
+	}
+	return fmt.Sprintf("%s %d", p.Label, p.Done)
 }
 
 // View is a job as clients see it: the job plus live, derived fields.
@@ -194,6 +211,7 @@ type View struct {
 	LogDropped   int64      `json:"log_dropped,omitempty"` // bytes cut out of the middle by the log cap
 	LastOutputAt *time.Time `json:"last_output_at,omitempty"`
 	Phase        string     `json:"phase,omitempty"`
+	Progress     *Progress  `json:"progress,omitempty"` // counted work, while running and only if the job reports it
 	DurationSec  *float64   `json:"duration_sec,omitempty"`
 	Tail         string     `json:"tail,omitempty"`     // last lines of output, on finished jobs
 	Attached     bool       `json:"attached,omitempty"` // submit matched an existing job by key

@@ -197,7 +197,12 @@ daleq cluster move-coordinator <node>   # hand the coordinator role to another m
 - A node pulls work and holds a lease for each running job, renewed by heartbeat.
 - Heartbeats carry state, phase, last output time, log offset and progress counts when the job reports them
   (plugins: tests done/total, targets compiled/total). Real counts, not guessed percentages; they are shown by
-  `status` and `wait`.
+  `status` and `wait`. ✅ Progress counts: `plugin.Env.Progress(label, done, total)` (total 0 = unknown; a new
+  phase clears it), fed live by `ExecOptions.OnLine`; the supervisor writes it into `status.json`, the node sync
+  carries it, `model.View.Progress` exposes it to `status`/`wait`, the MCP summaries and `top`. The iOS plugin
+  counts targets reached out of the build's dependency graph and finished tests (distinct, so retries count
+  once). Tests have no total yet: xcodebuild prints none up front; the enumeration that sharding needs will
+  supply it.
 - When a lease lapses (node gone), the job becomes orphaned on that node. It is re-queued elsewhere only if it
   is marked idempotent (plugin jobs: if the plugin says so, e.g. tests). Shell jobs are re-queued only with
   `retry: true`.
@@ -241,11 +246,11 @@ daleq cluster move-coordinator <node>   # hand the coordinator role to another m
 5. `move-coordinator`, then `--force` recovery.
 6. Windows node.
 
-Independent of the order above: agent-held pool leases, and progress counts in heartbeats.
+Independent of the order above: agent-held pool leases, and progress counts in heartbeats (✅).
 
 **Status panel (`daleq top`)** ✅ first cut: a zero-dependency live panel over the existing `list`, `pools` and
 `nodes` ops (nodes with CPU/IO use, running jobs with phase, slots and quiet time, the queue, pool health, recent
-outcomes; `--once` for one frame). It grows with the plan: progress counts, the unfit reason of queued jobs
+outcomes; `--once` for one frame). It grows with the plan: progress counts (✅, a column that appears when a running job reports them), the unfit reason of queued jobs
 (busy / needs install / after), agent leases and pipeline links become columns as they land. Later, keys to
 filter and to follow a job's log.
 

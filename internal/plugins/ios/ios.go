@@ -300,11 +300,14 @@ func (p Plugin) Run(ctx context.Context, env plugin.Env, job plugin.Job) plugin.
 		}
 		return plugin.Result{Status: st, Summary: summary, Timings: timings, Artifacts: artifacts}
 	}
-	run := func(phase string, argv []string, timeout time.Duration, capture bool) plugin.ExecResult {
+	runCounted := func(phase string, argv []string, timeout time.Duration, capture bool, onLine func(string)) plugin.ExecResult {
 		if phase != "" {
 			env.Phase(phase)
 		}
-		return env.Exec(ctx, argv, plugin.ExecOptions{Dir: cfg.Workdir, Timeout: timeout, IdleTimeout: a.idle(), Capture: capture})
+		return env.Exec(ctx, argv, plugin.ExecOptions{Dir: cfg.Workdir, Timeout: timeout, IdleTimeout: a.idle(), Capture: capture, OnLine: onLine})
+	}
+	run := func(phase string, argv []string, timeout time.Duration, capture bool) plugin.ExecResult {
+		return runCounted(phase, argv, timeout, capture, nil)
 	}
 	stopped := func(r plugin.ExecResult, what string) (plugin.Result, bool) {
 		switch {
@@ -422,7 +425,12 @@ func (p Plugin) Run(ctx context.Context, env plugin.Env, job plugin.Job) plugin.
 			args = append(args, "-destination", "platform=iOS Simulator,id="+dev.UDID, "-derivedDataPath", dd)
 			args = append(args, cfg.BuildArgs...)
 			t1 := time.Now()
-			r := run("building", args, time.Duration(a.BuildTimeout)*time.Second, true)
+			var targets TargetCounter
+			r := runCounted("building", args, time.Duration(a.BuildTimeout)*time.Second, true, func(l string) {
+				if targets.Line(l) {
+					env.Progress("targets", targets.Done(), targets.Total())
+				}
+			})
 			timings["build"] = time.Since(t1).Seconds()
 			slot.unlock()
 			if out, stop := stopped(r, "the build"); stop {
@@ -475,7 +483,13 @@ func (p Plugin) Run(ctx context.Context, env plugin.Env, job plugin.Job) plugin.
 		}
 		os.RemoveAll(bundle)
 		t1 := time.Now()
-		r := run("testing", testArgs, time.Duration(a.TimeoutSec)*time.Second, false)
+		// xcodebuild prints no test total up front, so the count runs without one (shown as "tests 37").
+		var tests TestCounter
+		r := runCounted("testing", testArgs, time.Duration(a.TimeoutSec)*time.Second, false, func(l string) {
+			if tests.Line(l) {
+				env.Progress("tests", tests.Done(), 0)
+			}
+		})
 		timings["test"] += time.Since(t1).Seconds()
 		if out, stop := stopped(r, "the test run"); stop {
 			if s, ok := p.summary(ctx, env, c, bundle); ok {

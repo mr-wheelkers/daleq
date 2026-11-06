@@ -30,6 +30,10 @@ case "$action" in
     echo "$(date +%s) $args" >> "$S/builds"
     src() { find . -name '*.swift' -type f -exec cat {} + 2>/dev/null | (shasum 2>/dev/null || sha1sum); }
     before="$(src)"
+    printf 'note: Building targets in dependency order\nnote: Target dependency graph (3 targets)\n'
+    echo "CompileSwift normal arm64 /src/App.swift (in target 'Fake' from project 'Fake')"
+    echo "CompileSwift normal arm64 /src/AppTests.swift (in target 'FakeTests' from project 'Fake')"
+    echo "Ld /dd/FakeTests (in target 'FakeTests' from project 'Fake')"
     sleep "$(num build-seconds)"
     # The sources must not change while a build reads them.
     [ "$(src)" = "$before" ] || echo "$PWD" >> "$S/source-changed-during-build"
@@ -64,6 +68,12 @@ PLIST
     # fail-class: fail only the runs that select that class.
     if [ -f "$S/fail-class" ] && grep -q -- "-only-testing:$(cat "$S/fail-class")" <<<"$args"; then mode=fail; fi
     if [ "$mode" = hang ]; then sleep 1000; fi
+    echo "Test Suite 'All tests' started at 2026-11-06 12:00:00.000."
+    echo "Test Case '-[FakeTests.A test1]' started."
+    echo "Test Case '-[FakeTests.A test1]' passed (0.001 seconds)."
+    echo "Test Case '-[FakeTests.A test2]' passed (0.002 seconds)."
+    echo "Test case 'B.test1()' skipped on 'Clone 1 of iPhone 16' (0.000 seconds)"
+    [ "$mode" = fail ] && echo "Test Case '-[FakeTests testBad]' failed (0.010 seconds)." || echo "Test Case '-[FakeTests.C test1]' passed (0.001 seconds)."
     sleep "$(num test-seconds)"
     [ "$mode" = noresult ] && { echo "Testing failed: (ipc/mig) server died"; exit 70; }
     mkdir -p "$bundle"

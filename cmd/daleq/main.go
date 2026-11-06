@@ -557,8 +557,13 @@ func describeState(v model.View) string {
 		return "queued"
 	case model.Running, model.Ready:
 		s := string(v.State)
-		if v.Phase != "" {
+		switch {
+		case v.Phase != "" && v.Progress != nil:
+			s += " (" + v.Phase + ", " + v.Progress.String() + ")"
+		case v.Phase != "":
 			s += " (" + v.Phase + ")"
+		case v.Progress != nil:
+			s += " (" + v.Progress.String() + ")"
 		}
 		if v.DurationSec != nil {
 			s += " " + dur(*v.DurationSec)

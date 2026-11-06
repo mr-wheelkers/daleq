@@ -190,7 +190,7 @@ func (d *Daemon) applyReportLocked(j *model.Job, r NodeReport, now time.Time) {
 		d.notifyLocked()
 	}
 	if st := r.Status; st != nil {
-		d.live[j.ID] = &liveInfo{lastOutput: st.LastOutputAt, phase: st.Phase}
+		d.live[j.ID] = &liveInfo{lastOutput: st.LastOutputAt, phase: st.Phase, progress: st.Progress}
 		if st.State.Terminal() {
 			reason := st.KillReason
 			if st.Error != "" {

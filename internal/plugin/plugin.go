@@ -103,6 +103,9 @@ type ExecOptions struct {
 	FailOn      string
 	Capture     bool // also return the output
 	Quiet       bool // keep the output out of output.log (e.g. machine-readable output that is parsed)
+	// OnLine, if set, sees each line of output (without its newline) as it arrives, e.g. to count finished tests
+	// for Env.Progress. It runs on the step's output reader, so it must be quick and must not call Exec.
+	OnLine func(line string)
 }
 
 // ExecResult is the outcome of one step.
@@ -128,6 +131,10 @@ type Env interface {
 	// Phase records what the job is doing now ("building", "testing"); it shows in status and counts as
 	// activity for the idle watchdog.
 	Phase(name string)
+	// Progress reports a real count of work done in the current phase ("tests", 37, 120); total 0 means not
+	// known. It shows in status, wait and top. Counts only, never estimates. A new Phase clears it, as does an
+	// empty label. Safe to call from an ExecOptions.OnLine callback.
+	Progress(label string, done, total int)
 	// Logf writes a line to output.log.
 	Logf(format string, args ...any)
 	// Cancelled reports whether the job is being cancelled.
