@@ -275,7 +275,13 @@ daleq cluster move-coordinator <node>   # hand the coordinator role to another m
    process, as two homes over HTTPS, and across a Mac coordinator and a Linux node on the WSL box over the LAN.
    Not yet: log streaming is by sync (fine for LAN; a stream would cut latency), job history fields beyond what
    job.json already holds.
-3. Snapshot checkouts.
+3. ✅ Snapshot checkouts (branch `phase4-step3`). `internal/blob` (content-addressed store, HTTPS HEAD/GET/PUT
+   checked against the hash), `internal/snapshot` (Take: commit + bundle of commits not on the remote + binary
+   patch of the work tree incl. untracked, through a temporary index; Checkout: bare repo cache per source, fetch
+   only what is missing, detached worktree per job, patch applied). Nodes check out beside the sync loop
+   ("checking out"), jobs on their own machine run in place, `--here` pins. Tested in process (a job whose
+   files are on "another machine") and from the Mac repo to the Linux node on the WSL box, unpushed commits and
+   an uncommitted merge included.
 4. Pipelines: blob outputs on the coordinator, inputs, `after`.
 5. `move-coordinator`, then `--force` recovery.
 6. Windows node.

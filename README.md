@@ -260,8 +260,13 @@ daleq cluster backup-ca DIR                     # keep the CA key safe (needed t
 - **Clear refusals.** A job no node could ever run fails at once with the reason: impossible in this cluster
   (`xcode cannot exist on linux`), or something to install on a named node (`install go>=1.24 on linux-box (it
   has go 1.23.2)`). A job that only has to wait says why in `status`, `wait`, MCP (`waiting`) and `daleq top`.
-- **Where files are.** For now a job runs on the machine it was submitted from (or one sharing its files), so its
-  working directory is there; snapshot checkouts that move a job's code to another machine are next (PLAN.md).
+- **Snapshots: code travels with the job.** In a cluster, a job submitted from a git work tree carries a snapshot
+  of it, so any node can run it: the commit, a git bundle of the commits the remote does not have yet, and a
+  binary patch of everything uncommitted, untracked files included (ignored ones are not). It is built in a
+  throwaway index, so your repository, index and stash are never touched. A node on another machine keeps one
+  repository cache per source, fetches only what it lacks, checks the job out in a worktree of its own and runs it
+  at the same relative directory; the worktree goes when the job ends. On the machine it came from a job runs in
+  place. `--here` (MCP `here`) keeps a job on its own machine; jobs outside git always stay there.
 - **Output.** A node on another machine ships output to the coordinator in chunks by offset, and the plugin
   result with the outcome; the coordinator keeps a copy under the same log cap, so `logs`, `wait` and `status`
   work from any machine. A node that goes quiet past `lease_sec` loses its running jobs (`orphaned`), exactly as
