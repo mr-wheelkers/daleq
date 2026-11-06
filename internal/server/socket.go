@@ -51,6 +51,7 @@ type Request struct {
 	Offset     int64          `json:"offset,omitempty"`
 	MaxBytes   int64          `json:"max_bytes,omitempty"`
 	TailLines  int            `json:"tail_lines,omitempty"`
+	Grep       string         `json:"grep,omitempty"` // logs: only the lines matching this regexp (RE2)
 	Limit      int            `json:"limit,omitempty"`
 	All        bool           `json:"all,omitempty"`
 	Sync       *SyncRequest   `json:"sync,omitempty"`
@@ -67,6 +68,7 @@ type Response struct {
 	Job     *model.View     `json:"job,omitempty"`
 	Jobs    []model.View    `json:"jobs,omitempty"`
 	Logs    *LogChunk       `json:"logs,omitempty"`
+	Grep    *GrepChunk      `json:"grep,omitempty"`
 	Pruned  []string        `json:"pruned,omitempty"`
 	Pools   map[string]Pool `json:"pools,omitempty"`
 	Version string          `json:"version,omitempty"`
@@ -129,6 +131,14 @@ func (d *Daemon) Handle(req Request) Response {
 		res.Jobs = d.List(limit, req.All)
 		return res
 	case OpLogs:
+		if req.Grep != "" {
+			g, err := d.GrepLogs(req.Ref, req.Grep, req.Offset, req.MaxBytes)
+			if err != nil {
+				return fail(err)
+			}
+			res.Grep = &g
+			return res
+		}
 		c, err := d.Logs(req.Ref, req.Offset, req.MaxBytes, req.TailLines)
 		if err != nil {
 			return fail(err)

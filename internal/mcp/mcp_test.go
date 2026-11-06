@@ -133,6 +133,13 @@ func TestMCPFlow(t *testing.T) {
 	if done["state"] != "succeeded" || done["tail"] != "one\ntwo" || done["finished_at"] == nil || done["exit_code"].(float64) != 0 {
 		t.Fatalf("%v", done)
 	}
+	g, _ := s.tool("daleq_logs", map[string]any{"ref": done["id"], "grep": "^tw"})
+	if g["text"] != "4: two\n" || g["matches"].(float64) != 1 || g["more"] != false {
+		t.Fatalf("grep: %v", g)
+	}
+	if bad, isErr := s.tool("daleq_logs", map[string]any{"ref": done["id"], "grep": "("}); !isErr || !strings.Contains(bad["error"].(string), "grep") {
+		t.Fatalf("a bad regexp should be an error: %v", bad)
+	}
 	again, _ := s.tool("daleq_submit", map[string]any{"cmd": "echo one; echo two", "cwd": dir})
 	if again["attached"] != true || again["id"] != done["id"] || !strings.Contains(again["next"].(string), "earlier run") {
 		t.Fatalf("resubmit should attach: %v", again)

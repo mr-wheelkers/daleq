@@ -489,11 +489,31 @@ func logs(cl client.Client, args []string, stdout, stderr io.Writer) (int, error
 	follow := fs.Bool("follow", false, "")
 	fs.BoolVar(follow, "f", false, "")
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
+	grep := fs.String("grep", "", "")
 	pos, err := parse(fs, args)
-	if err != nil || len(pos) != 1 {
-		return 64, usageError{"usage: daleq logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]"}
+	if err != nil || len(pos) != 1 || (*grep != "" && (*tail > 0 || *follow)) {
+		return 64, usageError{"usage: daleq logs REF [--tail N | --offset N | --grep RE [--offset N]] [--follow [--max-wait SEC]]"}
 	}
 	ref := pos[0]
+	if *grep != "" {
+		for {
+			res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, Offset: *offset, MaxBytes: 1 << 20, Grep: *grep})
+			if err != nil {
+				return 4, err
+			}
+			if res.Grep == nil {
+				return 4, fmt.Errorf("the daemon is older than --grep: restart it (daleq doctor says how)")
+			}
+			io.WriteString(stdout, res.Grep.Text)
+			if !res.Grep.More {
+				if res.Grep.Matches == 0 {
+					return 1, nil // like grep: nothing matched
+				}
+				return 0, nil
+			}
+			*offset = res.Grep.NextOffset
+		}
+	}
 	if *tail > 0 {
 		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, TailLines: *tail})
 		if err != nil {

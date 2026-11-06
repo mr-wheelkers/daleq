@@ -108,7 +108,7 @@ daleq submit [flags] -- CMD...      # prints the id; --wait / --until-ready to b
 daleq status [REF] [--json]          # REF = id, key, or a unique part of an id
 daleq list [--all] [--limit N]
 daleq wait REF [--max-wait SEC] [--until-ready]
-daleq logs REF [--tail N | --offset N] [--follow]
+daleq logs REF [--tail N | --offset N] [--follow]   # --grep RE: only matching lines, as OFFSET: line
 daleq cancel REF
 daleq top [--once] [--every SEC] [--recent N]   # live panel: nodes, running/queued jobs, pools, recent outcomes
 daleq lease POOL [--wait SEC]        # take a device for yourself (below); daleq release ID gives it back

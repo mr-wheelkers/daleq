@@ -217,10 +217,12 @@ func tools() []any {
 			"inputSchema": obj(map[string]any{"ref": refProp}, "ref"),
 		},
 		map[string]any{
-			"name":        "daleq_logs",
-			"description": "Read a job's output: tail_lines for the end, or offset (+max_bytes) to read incrementally; pass next_offset back to continue.",
-			"inputSchema": obj(map[string]any{"ref": refProp, "offset": num("Byte offset to read from"),
-				"max_bytes": num("Default 16384, max 1048576"), "tail_lines": num("Return only the last N lines")}, "ref"),
+			"name": "daleq_logs",
+			"description": "Read a job's output: tail_lines for the end, offset (+max_bytes) to read incrementally (pass next_offset back to continue), " +
+				"or grep to get only the matching lines, each prefixed with its byte offset (read around one with offset).",
+			"inputSchema": obj(map[string]any{"ref": refProp, "offset": num("Byte offset to read (or grep) from"),
+				"max_bytes": num("Default 16384, max 1048576"), "tail_lines": num("Return only the last N lines"),
+				"grep": str("Regexp (RE2; (?i) for any case), e.g. \"FAIL|panic|error:\": return only matching lines")}, "ref"),
 		},
 		map[string]any{
 			"name":        "daleq_cancel",
@@ -298,7 +300,7 @@ func summarize(v model.View) summary {
 		s.Next = "ready and still running; daleq_cancel when done with it"
 	case model.Succeeded:
 	default:
-		s.Next = "see tail / kill_reason; daleq_logs for the full output"
+		s.Next = "see tail / kill_reason; daleq_logs with grep (e.g. \"FAIL|panic|error\") finds errors further up"
 	}
 	if v.Attached {
 		// The command did not run now: say so, so a stale result is never mistaken for a fresh one.
@@ -348,6 +350,7 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		Offset     int64  `json:"offset"`
 		MaxBytes   int64  `json:"max_bytes"`
 		TailLines  int    `json:"tail_lines"`
+		Grep       string `json:"grep"`
 		All        bool   `json:"all"`
 		Limit      int    `json:"limit"`
 		server.LeaseRequest
@@ -414,9 +417,15 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		if a.MaxBytes <= 0 {
 			a.MaxBytes = 16 * 1024
 		}
-		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: a.Ref, Offset: a.Offset, MaxBytes: a.MaxBytes, TailLines: a.TailLines})
+		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: a.Ref, Offset: a.Offset, MaxBytes: a.MaxBytes, TailLines: a.TailLines, Grep: a.Grep})
 		if err != nil {
 			return "", err
+		}
+		if a.Grep != "" {
+			if res.Grep == nil {
+				return "", fmt.Errorf("the daemon is older than grep: restart it (daleq doctor says how)")
+			}
+			return asText(res.Grep)
 		}
 		return asText(res.Logs)
 	case "daleq_lease":

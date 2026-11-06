@@ -21,6 +21,8 @@ Bash `run_in_background` for them either. A hook turns most of these away and po
    While `state` is `queued` or `running`, do other work or call it again. Never loop faster than that.
 3. Done: `exit_code`, `finished_at`, `kill_reason` and the last 30 lines (`tail`) are in the result.
    `daleq_logs {"ref": id, "tail_lines": 200}` or `{"offset": N}` (continue from `next_offset`) for more.
+   `{"grep": "FAIL|panic|error:"}` returns only the matching lines, each as `OFFSET: line`, to find a failure
+   far above the tail; then read around it with `{"offset": OFFSET}`.
 4. `daleq_cancel {"ref": id}` stops the whole process tree.
 
 States: `queued`, `running`, `ready` (ready_on matched, still running), `succeeded`, `failed`, `timed_out`,

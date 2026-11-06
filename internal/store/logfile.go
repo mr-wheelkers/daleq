@@ -9,12 +9,14 @@ package store
 // segment. Nothing is ever rewritten, so readers in other processes never see offsets shift.
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -254,4 +256,90 @@ func (p Paths) TailLines(id string, n int) string {
 		lines = lines[len(lines)-n:]
 	}
 	return strings.Join(lines, "\n")
+}
+
+// GrepResult is the outcome of GrepLog.
+type GrepResult struct {
+	Text    string // one "OFFSET: line" per match; OFFSET is the logical offset of the line's first byte
+	Matches int
+	Next    int64 // where the scan stopped: pass it back as the offset to find more
+	More    bool  // stopped early because the output reached maxBytes
+}
+
+// GrepLog scans a job's output from the logical offset for lines matching re, returning at most about maxBytes of
+// matches. Lines longer than 64 KiB are matched in 64 KiB pieces; a printed match is cut at 500 bytes.
+func (p Paths) GrepLog(id string, re *regexp.Regexp, offset, maxBytes int64) GrepResult {
+	const chunk = 64 * 1024
+	var out strings.Builder
+	res := GrepResult{Next: max(offset, 0)}
+	pos := res.Next
+	var carry []byte
+	carryStart := pos
+	// emit reports whether the scan may go on.
+	emit := func(line []byte, at int64) bool {
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if !re.Match(line) {
+			return true
+		}
+		if len(line) > 500 {
+			line = append(line[:500:500], "…"...)
+		}
+		entry := strconv.FormatInt(at, 10) + ": " + string(line) + "\n"
+		if res.Matches > 0 && int64(out.Len()+len(entry)) > maxBytes {
+			res.More, res.Next = true, at
+			return false
+		}
+		out.WriteString(entry)
+		res.Matches++
+		return true
+	}
+	size := p.LogSize(id)
+	for pos < size {
+		data, next, err := p.ReadLog(id, pos, chunk)
+		if err != nil || next <= pos {
+			break
+		}
+		if next-pos != int64(len(data)) { // the dropped-output marker: the line before it ended at the gap
+			if len(carry) > 0 && !emit(carry, carryStart) {
+				return res.done(&out)
+			}
+			for _, l := range bytes.Split(bytes.Trim(data, "\n"), []byte("\n")) {
+				if !emit(l, pos) {
+					return res.done(&out)
+				}
+			}
+			carry, carryStart, pos = nil, next, next
+			continue
+		}
+		buf := append(carry, data...)
+		start := carryStart
+		for {
+			i := bytes.IndexByte(buf, '\n')
+			if i < 0 {
+				break
+			}
+			if !emit(buf[:i], start) {
+				return res.done(&out)
+			}
+			start += int64(i) + 1
+			buf = buf[i+1:]
+		}
+		carry, carryStart, pos = append([]byte(nil), buf...), start, next
+		if len(carry) >= chunk {
+			if !emit(carry, carryStart) {
+				return res.done(&out)
+			}
+			carry, carryStart = nil, pos
+		}
+	}
+	if len(carry) > 0 && !emit(carry, carryStart) {
+		return res.done(&out)
+	}
+	res.Next = pos
+	return res.done(&out)
+}
+
+func (r GrepResult) done(out *strings.Builder) GrepResult {
+	r.Text = out.String()
+	return r
 }
