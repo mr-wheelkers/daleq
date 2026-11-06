@@ -95,6 +95,7 @@ taskd wait REF [--max-wait SEC] [--until-ready]
 taskd logs REF [--tail N | --offset N] [--follow]
 taskd cancel REF
 taskd prune
+taskd service install|uninstall|status   # optional: keep the daemon always on (launchd agent / systemd user unit)
 ```
 
 Configuration lives in `config.json` in taskd's home. Every key is optional: `cpu_budget`, `io_slots`,
@@ -103,7 +104,14 @@ logs are pruned after this), `poll_millis`, `orphan_grace_sec`, `max_log_mb` (20
 tail; `-1` = no cap).
 
 Home is `$TASKD_HOME`, else `~/Library/Application Support/taskd` (macOS), `$XDG_STATE_HOME/taskd` or
-`~/.local/state/taskd` (Linux), or `%LOCALAPPDATA%\taskd` (Windows).
+`~/.local/state/taskd` (Linux), or `%LOCALAPPDATA%\taskd` (Windows). The socket is `taskd.sock` there, or
+`$TASKD_SOCKET`; when the home path is too long for a unix socket (~104 bytes), taskd uses
+`/tmp/taskd-<uid>/<hash>.sock` in a directory only you can open.
+
+**Always on (optional).** `taskd service install` registers the daemon as a launchd agent (macOS) or a systemd user
+unit (Linux) that runs `taskd serve --standby`: if a daemon started on demand is already running, the service waits
+and takes over when it exits. It keeps the `PATH` and `TASKD_HOME` of the shell you install from, so re-run it after
+changing those. `taskd service uninstall` stops and removes it; running jobs are never affected.
 
 ## Develop
 
