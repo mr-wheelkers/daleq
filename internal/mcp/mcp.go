@@ -286,6 +286,7 @@ type summary struct {
 	Progress     *model.Progress `json:"progress,omitempty"` // real counts (tests done/total); total 0 = unknown
 	Slots        []model.SlotRef `json:"slots,omitempty"`
 	Result       json.RawMessage `json:"result,omitempty"`
+	Previous     string          `json:"previous,omitempty"`   // submit ran it again: the last run of the same key, and why it was not reused
 	Highlights   []string        `json:"highlights,omitempty"` // failed: the first failure lines above the tail, "OFFSET: line"
 	Warning      string          `json:"warning,omitempty"`    // succeeded, yet the tail reads like a failure
 	Next         string          `json:"next,omitempty"`
@@ -365,8 +366,13 @@ const runningTail = 5
 
 // jobText renders one job for wait/status/submit/cancel. A running job gets its last few output lines as tail,
 // so an agent can see how far it got without a daleq_logs call.
-func jobText(cl client.Client, v model.View) (string, error) {
+func jobText(cl client.Client, v model.View) (string, error) { return jobTextWith(cl, v, nil) }
+
+func jobTextWith(cl client.Client, v model.View, extra func(*summary)) (string, error) {
 	s := summarize(v)
+	if extra != nil {
+		extra(&s)
+	}
 	if v.State.Active() && v.State != model.Queued && s.Tail == "" && v.LogSize > 0 {
 		if res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: v.ID, TailLines: runningTail}); err == nil && res.Logs != nil {
 			s.Tail = strings.TrimRight(res.Logs.Text, "\n")
@@ -376,6 +382,48 @@ func jobText(cl client.Client, v model.View) (string, error) {
 		s.Highlights = highlights(cl, v)
 	}
 	return asText(s)
+}
+
+// previousRun names the latest earlier job with the same key as v, which submit just started, and why submit did not
+// attach to it, so an agent can tell a rerun from a first run: "ID (succeeded 4m ago; the source changed since)".
+func previousRun(cl client.Client, v model.View, force bool) string {
+	if v.Key == "" || v.Key == "-" {
+		return ""
+	}
+	res, err := cl.Call(server.Request{Op: server.OpList, All: true})
+	if err != nil {
+		return ""
+	}
+	var prev *model.View
+	for i := range res.Jobs {
+		j := &res.Jobs[i]
+		if j.Key == v.Key && j.ID != v.ID && j.Seq < v.Seq && (prev == nil || j.Seq > prev.Seq) {
+			prev = j
+		}
+	}
+	if prev == nil {
+		return ""
+	}
+	when := string(prev.State)
+	if prev.FinishedAt != nil {
+		when += " " + time.Since(*prev.FinishedAt).Round(time.Second).String() + " ago"
+	}
+	var why string
+	switch {
+	case prev.State == model.Cancelled || prev.CancelRequested:
+		why = "it was cancelled"
+	case prev.State != model.Succeeded:
+		why = "only successes are reused"
+	case force:
+		why = "force"
+	case v.Fingerprint == "":
+		why = "cwd is not a git tree, so its source can't be compared"
+	case prev.Fingerprint != v.Fingerprint:
+		why = "the source changed since"
+	default:
+		why = "it is older than reuse_hours"
+	}
+	return prev.ID + " (" + when + "; " + why + ")"
 }
 
 // highlightLines are the lines test runners, compilers and package managers print where something went wrong.
@@ -471,6 +519,9 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 			attached := v.Attached
 			v = *w.Job
 			v.Attached = attached
+		}
+		if !v.Attached {
+			return jobTextWith(cl, v, func(s *summary) { s.Previous = previousRun(cl, v, r.Force) })
 		}
 		return jobText(cl, v)
 	case "daleq_wait":

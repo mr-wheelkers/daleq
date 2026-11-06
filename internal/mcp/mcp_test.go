@@ -204,6 +204,15 @@ func TestMCPFlow(t *testing.T) {
 	if again["attached"] != true || again["id"] != done["id"] || !strings.Contains(again["next"].(string), "earlier run") {
 		t.Fatalf("resubmit should attach: %v", again)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "edited.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rerun, _ := s.tool("daleq_submit", map[string]any{"cmd": "echo one; echo two", "cwd": dir, "wait_sec": 10})
+	if rerun["id"] == done["id"] || rerun["previous"] == nil ||
+		!strings.HasPrefix(rerun["previous"].(string), done["id"].(string)+" (succeeded") ||
+		!strings.Contains(rerun["previous"].(string), "source changed") {
+		t.Fatalf("a rerun after an edit names the previous run and why: %v", rerun)
+	}
 
 	long, _ := s.tool("daleq_submit", map[string]any{"cmd": "echo started; sleep 30", "cwd": dir})
 	w, _ := s.tool("daleq_wait", map[string]any{"ref": long["id"], "max_seconds": 1})
