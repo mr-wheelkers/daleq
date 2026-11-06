@@ -56,6 +56,9 @@ func (d *Daemon) notifyDueLocked(now time.Time) {
 		env := d.notifyEnv(j)
 		cmdline := notifyCommand(j.Request)
 		dir := j.Request.Cwd
+		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+			dir = d.Paths.Root // submitted from another machine: its directory is not here
+		}
 		go d.runNotify(j.ID, cmdline, dir, env)
 	}
 }

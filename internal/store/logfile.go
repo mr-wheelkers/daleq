@@ -72,7 +72,8 @@ func OpenLog(p Paths, id string, capBytes int64) (*LogWriter, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &LogWriter{paths: p, id: id, head: f, written: fileSize(p.Log(id))}
+	// Reopening (a log mirror after a restart) continues at the logical end, segments included.
+	w := &LogWriter{paths: p, id: id, head: f, written: p.LogSize(id)}
 	if capBytes > 0 {
 		w.headCap = max(capBytes/2, 1)
 		w.segCap = max(capBytes/4, 1)
@@ -112,6 +113,22 @@ func (w *LogWriter) Write(b []byte) (int, error) {
 		b = b[n:]
 	}
 	return total, nil
+}
+
+// Size is the logical size of the stream written so far.
+func (w *LogWriter) Size() int64 { return w.written }
+
+// Skip advances the logical offset by n bytes that will never be written: a mirror of a log whose source already
+// dropped them. Readers see the skipped range as dropped, exactly as in the source.
+func (w *LogWriter) Skip(n int64) {
+	if n <= 0 {
+		return
+	}
+	if w.seg != nil {
+		w.seg.Close()
+		w.seg = nil
+	}
+	w.written += n
 }
 
 // rotate starts a new segment at the current logical offset and drops all but the newest two.
@@ -196,6 +213,26 @@ func (p Paths) readLogOnce(id string, offset, max int64) ([]byte, int64, error) 
 		}
 	}
 	return nil, offset, nil // unreachable
+}
+
+// ReadLogChunk is ReadLog for copying a log elsewhere: instead of a marker, a read that falls in the dropped part
+// returns gap = true, no data, and next = the offset of the oldest kept byte, so the copy can skip the same range.
+func (p Paths) ReadLogChunk(id string, offset, max int64) (data []byte, next int64, gap bool, err error) {
+	for attempt := 0; ; attempt++ {
+		if offset < 0 {
+			offset = 0
+		}
+		headSize := fileSize(p.Log(id))
+		segs := p.segments(id)
+		if offset >= headSize && len(segs) > 0 && offset < segs[0].start {
+			return nil, segs[0].start, true, nil
+		}
+		data, next, err = p.ReadLog(id, offset, max)
+		if errors.Is(err, fs.ErrNotExist) && attempt < 3 {
+			continue
+		}
+		return data, next, false, err
+	}
 }
 
 // readFileAt reads up to max bytes (0 = all) of path from offset, clamped to the file's size.

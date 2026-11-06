@@ -7,11 +7,14 @@ package server
 // what to cancel and which jobs it holds. Every Sync renews the node's lease; a node that stops syncing for
 // LeaseSec loses its running jobs (orphaned), exactly as a vanished supervisor does today.
 //
-// Today every node is on the coordinator's machine and shares its home: the daemon runs a local node in-process
-// (calling Sync directly), and `daleq node` runs one as its own process over the socket protocol. A node on
-// another machine (step 2) uses the same call over the network, with its own home.
+// A node either shares the coordinator's home (the daemon's in-process node, `daleq node` on the same machine) or
+// has its own (a node on another machine). Each home has an id (store.Paths.HomeID); when they differ, the node
+// ships what the coordinator would otherwise read from disk: output in chunks by logical offset (the coordinator
+// keeps a mirror of each log under the same cap, so offsets stay identical), and the plugin result with the
+// outcome. The outcome is reported only once the coordinator's mirror has caught up with the whole log.
 
 import (
+	"encoding/json"
 	"os"
 	"runtime"
 	"sort"
@@ -33,6 +36,7 @@ type NodeInfo struct {
 	CPUBudget int    `json:"cpu_budget,omitempty"`
 	IOSlots   int    `json:"io_slots,omitempty"`
 	Version   string `json:"version,omitempty"`
+	Home      string `json:"home,omitempty"` // the node's home id: equal to the coordinator's = shared files
 }
 
 // Launch is a node's answer to a start order.
@@ -47,6 +51,16 @@ type NodeReport struct {
 	Launch   *Launch       `json:"launch,omitempty"`   // the supervisor was started (or could not be)
 	Status   *model.Status `json:"status,omitempty"`   // the supervisor's status file
 	Orphaned bool          `json:"orphaned,omitempty"` // the supervisor died without an outcome; leftovers killed
+	// Own-home nodes only:
+	Log    []LogPiece      `json:"log,omitempty"`    // output from the coordinator's mirror offset on
+	Result json.RawMessage `json:"result,omitempty"` // result.json, with the outcome
+}
+
+// LogPiece is a run of a job's output at a logical offset, or (Gap > 0) a range the node's log cap dropped.
+type LogPiece struct {
+	Offset int64  `json:"offset"`
+	Data   []byte `json:"data,omitempty"`
+	Gap    int64  `json:"gap,omitempty"`
 }
 
 // SyncRequest is one node sync.
@@ -65,6 +79,7 @@ type StartOrder struct {
 type Held struct {
 	ID        string    `json:"id"`
 	StartedAt time.Time `json:"started_at"`
+	LogOffset int64     `json:"log_offset,omitempty"` // own-home nodes: the size of the coordinator's mirror
 }
 
 // SyncResponse is the coordinator's answer.
@@ -74,6 +89,8 @@ type SyncResponse struct {
 	Held           []Held       `json:"held,omitempty"`
 	LeaseSec       int          `json:"lease_sec"`
 	OrphanGraceSec int          `json:"orphan_grace_sec"`
+	Home           string       `json:"home,omitempty"`        // the coordinator's home id
+	RetainDays     int          `json:"retain_days,omitempty"` // own-home nodes prune finished job dirs after this
 }
 
 // NodeView is a node as `daleq nodes` shows it.
@@ -107,7 +124,7 @@ func LocalNodeID() string {
 func (d *Daemon) LocalNodeInfo() NodeInfo {
 	host, _ := os.Hostname()
 	return NodeInfo{ID: d.NodeID, Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH,
-		CPUBudget: d.Config.CPUBudget, IOSlots: d.Config.IOSlots, Version: Version}
+		CPUBudget: d.Config.CPUBudget, IOSlots: d.Config.IOSlots, Version: Version, Home: d.homeID}
 }
 
 // pickNodeLocked chooses where a job runs. With one node per cluster today this is the local node, or the only
@@ -146,16 +163,26 @@ func (d *Daemon) Sync(req SyncRequest) SyncResponse {
 	// Leases run on the wall clock: they measure whether a node is still there, not scheduling time.
 	n.info, n.lastSync, n.lost = req.Node, time.Now(), false
 
+	own := req.Node.Home != "" && req.Node.Home != d.homeID // no id: a node from before homes had ids, sharing ours
 	for _, r := range req.Reports {
 		j := d.jobs[r.ID]
 		if j == nil || j.Node != id || (j.State != model.Running && j.State != model.Ready) {
 			continue // a late report for a lease this node no longer holds: information only
 		}
+		if own {
+			d.mirrorLocked(j.ID, r.Log)
+			if len(r.Result) > 0 {
+				if err := store.WriteFileAtomic(d.Paths.Result(j.ID), r.Result); err != nil {
+					d.Logf("job %s: keep result: %v", j.ID, err)
+				}
+			}
+		}
 		d.applyReportLocked(j, r, now)
 	}
 	d.scheduleLocked()
 
-	res := SyncResponse{LeaseSec: d.Config.LeaseSec, OrphanGraceSec: d.Config.OrphanGraceSec}
+	res := SyncResponse{LeaseSec: d.Config.LeaseSec, OrphanGraceSec: d.Config.OrphanGraceSec, Home: d.homeID,
+		RetainDays: d.Config.RetainDays}
 	for jid, o := range d.starts {
 		if j := d.jobs[jid]; j != nil && j.Node == id {
 			res.Start = append(res.Start, o)
@@ -166,7 +193,11 @@ func (d *Daemon) Sync(req SyncRequest) SyncResponse {
 		if j.Node != id || (j.State != model.Running && j.State != model.Ready) {
 			continue
 		}
-		res.Held = append(res.Held, Held{ID: j.ID, StartedAt: *j.StartedAt})
+		h := Held{ID: j.ID, StartedAt: *j.StartedAt}
+		if own {
+			h.LogOffset = d.mirrorSizeLocked(j.ID)
+		}
+		res.Held = append(res.Held, h)
 		if j.CancelRequested && !d.cancelSent[j.ID] {
 			res.Cancel = append(res.Cancel, j.ID)
 			d.cancelSent[j.ID] = true
@@ -217,6 +248,56 @@ func (d *Daemon) applyReportLocked(j *model.Job, r NodeReport, now time.Time) {
 	if r.Orphaned {
 		d.finishLocked(j, now, model.Orphaned, nil, "supervisor gone without an outcome")
 		delete(d.live, j.ID)
+	}
+}
+
+// mirrorLocked appends an own-home node's output to the coordinator's copy of the log. Pieces must continue
+// exactly where the mirror ends; anything else (a resend after a lost answer) is ignored, and the node resends
+// from the offset it gets back in Held.
+func (d *Daemon) mirrorLocked(id string, pieces []LogPiece) {
+	if len(pieces) == 0 {
+		return
+	}
+	w := d.mirrors[id]
+	if w == nil {
+		var capBytes int64
+		if d.Config.MaxLogMB > 0 {
+			capBytes = int64(d.Config.MaxLogMB) << 20
+		}
+		var err error
+		if w, err = store.OpenLog(d.Paths, id, capBytes); err != nil {
+			d.Logf("job %s: open log mirror: %v", id, err)
+			return
+		}
+		d.mirrors[id] = w
+	}
+	for _, p := range pieces {
+		if p.Offset != w.Size() {
+			return
+		}
+		if p.Gap > 0 {
+			w.Skip(p.Gap)
+			continue
+		}
+		if _, err := w.Write(p.Data); err != nil {
+			d.Logf("job %s: write log mirror: %v", id, err)
+			return
+		}
+	}
+}
+
+func (d *Daemon) mirrorSizeLocked(id string) int64 {
+	if w := d.mirrors[id]; w != nil {
+		return w.Size()
+	}
+	return d.Paths.LogSize(id)
+}
+
+// closeMirrorLocked closes a finished job's log mirror.
+func (d *Daemon) closeMirrorLocked(id string) {
+	if w := d.mirrors[id]; w != nil {
+		w.Close()
+		delete(d.mirrors, id)
 	}
 }
 
@@ -280,11 +361,15 @@ type NodeAgent struct {
 	Wake func() <-chan struct{}
 	Logf func(format string, args ...any)
 
-	held     []Held
-	pending  []NodeReport // launch results not yet reported
-	pids     map[string]int
-	grace    time.Duration
-	reported map[string]bool // terminal or orphaned outcome sent
+	held      []Held
+	own       bool // this node has its own home: ship output and results
+	more      bool // output is still waiting to be shipped: sync again right away
+	lastPrune time.Time
+	retain    time.Duration
+	pending   []NodeReport // launch results not yet reported
+	pids      map[string]int
+	grace     time.Duration
+	reported  map[string]bool // terminal or orphaned outcome sent
 }
 
 // Run syncs until stop is closed.
@@ -297,7 +382,7 @@ func (a *NodeAgent) Run(stop <-chan struct{}) {
 	}
 	for {
 		started := a.SyncOnce()
-		if started { // tell the coordinator about the launches right away
+		if started || a.more { // tell the coordinator about launches, and ship pending output, right away
 			continue
 		}
 		var wake <-chan struct{}
@@ -318,6 +403,9 @@ func (a *NodeAgent) SyncOnce() bool {
 	if a.pids == nil {
 		a.pids, a.reported = map[string]int{}, map[string]bool{}
 	}
+	if a.Info.Home == "" {
+		a.Info.Home = a.Paths.HomeID()
+	}
 	reports := append(a.pending, a.observe()...)
 	a.pending = nil
 	res, err := a.Coord.Sync(SyncRequest{Node: a.Info, Reports: reports})
@@ -333,6 +421,12 @@ func (a *NodeAgent) SyncOnce() bool {
 	}
 	a.held = res.Held
 	a.grace = time.Duration(res.OrphanGraceSec) * time.Second
+	a.own = res.Home != "" && res.Home != a.Info.Home
+	a.retain = time.Duration(res.RetainDays) * 24 * time.Hour
+	if a.own && a.retain > 0 && time.Since(a.lastPrune) > time.Hour {
+		a.lastPrune = time.Now()
+		a.prune(keepIDs(res.Held))
+	}
 	keep := map[string]bool{}
 	for _, h := range res.Held {
 		keep[h.ID] = true
@@ -355,7 +449,18 @@ func (a *NodeAgent) SyncOnce() bool {
 	return len(res.Start) > 0
 }
 
+func keepIDs(held []Held) map[string]bool {
+	m := map[string]bool{}
+	for _, h := range held {
+		m[h.ID] = true
+	}
+	return m
+}
+
 func (a *NodeAgent) start(o StartOrder) *Launch {
+	if o.Spec.Cwd == "" {
+		o.Spec.Cwd = a.Paths.Root // jobs with no directory of their own (heals) run in the node's home
+	}
 	if err := os.MkdirAll(a.Paths.JobDir(o.ID), 0o755); err != nil {
 		return &Launch{Err: err.Error()}
 	}
@@ -372,28 +477,53 @@ func (a *NodeAgent) start(o StartOrder) *Launch {
 	return &Launch{PID: pid}
 }
 
-// observe reads the supervisors of the held jobs.
+// chunkMax bounds the output shipped per job per sync; syncs repeat at once while more is waiting.
+const chunkMax = 1 << 20
+
+// observe reads the supervisors of the held jobs. An own-home node also ships output from the coordinator's
+// mirror offset, and holds back a job's outcome until the mirror has all of its output.
 func (a *NodeAgent) observe() []NodeReport {
 	var out []NodeReport
 	now := time.Now()
+	a.more = false
 	for _, h := range a.held {
 		if a.reported[h.ID] {
 			continue
 		}
+		r := NodeReport{ID: h.ID}
+		caughtUp := true
+		if a.own {
+			r.Log, caughtUp = a.shipLog(h)
+			if !caughtUp {
+				a.more = true
+			}
+		}
 		st, ok, _ := a.Paths.ReadStatus(h.ID)
 		if ok {
-			out = append(out, NodeReport{ID: h.ID, Status: &st})
+			if st.State.Terminal() && !caughtUp {
+				st.State, st.ExitCode, st.FinishedAt = model.Running, nil, nil // the outcome waits for the output
+				r.Status = &st
+				out = append(out, r)
+				continue
+			}
+			r.Status = &st
 			if st.State.Terminal() {
+				a.withResult(&r)
+				out = append(out, r)
 				a.reported[h.ID] = true
 				continue
 			}
 		}
-		if proc.LockHeld(a.Paths.SupervisorLock(h.ID)) || now.Sub(h.StartedAt) <= a.grace {
+		if proc.LockHeld(a.Paths.SupervisorLock(h.ID)) || now.Sub(h.StartedAt) <= a.grace || !caughtUp {
+			if r.Status != nil || len(r.Log) > 0 {
+				out = append(out, r)
+			}
 			continue
 		}
 		// The supervisor is gone. One last look: it may have written its outcome just before exiting.
 		if st, ok, _ := a.Paths.ReadStatus(h.ID); ok && st.State.Terminal() {
-			out = append(out, NodeReport{ID: h.ID, Status: &st})
+			r.Status = &st
+			a.withResult(&r)
 		} else {
 			if ok && st.ChildPID > 0 && st.ChildStartedAt != nil && proc.GroupAlive(st.ChildPID) {
 				// Nobody watches it any more; kill it only if that pid is still the process we started.
@@ -401,9 +531,62 @@ func (a *NodeAgent) observe() []NodeReport {
 					proc.Kill(st.ChildPID)
 				}
 			}
-			out = append(out, NodeReport{ID: h.ID, Orphaned: true})
+			r.Status, r.Orphaned = nil, true
 		}
+		out = append(out, r)
 		a.reported[h.ID] = true
 	}
 	return out
+}
+
+// shipLog reads output from the coordinator's mirror offset, up to chunkMax; caughtUp says nothing is left.
+func (a *NodeAgent) shipLog(h Held) (pieces []LogPiece, caughtUp bool) {
+	off, budget := h.LogOffset, int64(chunkMax)
+	for budget > 0 {
+		data, next, gap, err := a.Paths.ReadLogChunk(h.ID, off, budget)
+		if err != nil || next <= off {
+			break
+		}
+		if gap {
+			pieces = append(pieces, LogPiece{Offset: off, Gap: next - off})
+		} else {
+			pieces = append(pieces, LogPiece{Offset: off, Data: data})
+			budget -= int64(len(data))
+		}
+		off = next
+	}
+	return pieces, off >= a.Paths.LogSize(h.ID)
+}
+
+func (a *NodeAgent) withResult(r *NodeReport) {
+	if !a.own {
+		return
+	}
+	if data, err := os.ReadFile(a.Paths.Result(r.ID)); err == nil && json.Valid(data) {
+		r.Result = data
+	}
+}
+
+// prune removes the job directories of an own-home node whose jobs finished more than RetainDays ago and that
+// the coordinator no longer holds here. (On a shared home the coordinator prunes.)
+func (a *NodeAgent) prune(held map[string]bool) {
+	entries, err := os.ReadDir(a.Paths.Jobs())
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-a.retain)
+	for _, e := range entries {
+		id := e.Name()
+		if !e.IsDir() || held[id] {
+			continue
+		}
+		st, ok, _ := a.Paths.ReadStatus(id)
+		if !ok || !st.State.Terminal() || st.FinishedAt == nil || st.FinishedAt.After(cutoff) {
+			continue
+		}
+		if proc.LockHeld(a.Paths.SupervisorLock(id)) {
+			continue
+		}
+		os.RemoveAll(a.Paths.JobDir(id))
+	}
 }

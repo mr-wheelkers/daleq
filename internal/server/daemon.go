@@ -104,6 +104,8 @@ type Daemon struct {
 	starts     map[string]StartOrder // assigned to a node, not yet handed to it
 	cancelSent map[string]bool
 	pools      map[string]*Pool
+	homeID     string                      // this home's id; nodes with another id have their own files
+	mirrors    map[string]*store.LogWriter // open log mirrors of jobs running on own-home nodes
 }
 
 type liveInfo struct {
@@ -120,7 +122,8 @@ func New(paths store.Paths, cfg Config, launch Launcher) (*Daemon, error) {
 	d := &Daemon{Paths: paths, Config: cfg.withDefaults(), Launch: launch, Now: time.Now,
 		Logf: func(string, ...any) {}, jobs: map[string]*model.Job{}, changed: make(chan struct{}),
 		live: map[string]*liveInfo{}, stop: make(chan struct{}), notifying: map[string]bool{},
-		NodeID: LocalNodeID(), nodes: map[string]*nodeState{}, starts: map[string]StartOrder{}, cancelSent: map[string]bool{}}
+		NodeID: LocalNodeID(), nodes: map[string]*nodeState{}, starts: map[string]StartOrder{}, cancelSent: map[string]bool{},
+		homeID: paths.HomeID(), mirrors: map[string]*store.LogWriter{}}
 	jobs, problems := paths.LoadAll()
 	for _, p := range problems {
 		d.Logf("unreadable job record moved aside: %s", p)
@@ -546,6 +549,7 @@ func (d *Daemon) startLocked(j *model.Job, now time.Time) bool {
 	}
 	if r.HealSlot != nil {
 		spec.Heal = &plugin.Slot{Pool: r.HealSlot.Pool, Index: r.HealSlot.Index}
+		spec.Cwd = "" // the node runs heals in its own home
 	}
 	node := d.pickNodeLocked()
 	if node == "" {
@@ -564,6 +568,7 @@ func (d *Daemon) startLocked(j *model.Job, now time.Time) bool {
 func (d *Daemon) finishLocked(j *model.Job, now time.Time, s model.State, code *int, reason string) {
 	delete(d.starts, j.ID)
 	delete(d.cancelSent, j.ID)
+	d.closeMirrorLocked(j.ID)
 	t := now.UTC()
 	j.State, j.FinishedAt, j.ExitCode, j.KillReason = s, &t, code, reason
 	what := "finished: " + string(s)
