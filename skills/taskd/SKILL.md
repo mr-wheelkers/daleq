@@ -36,6 +36,7 @@ States: `queued`, `running`, `ready` (ready_on matched, still running), `succeed
 | fail fast on a known fatal line | `fail_on: "FATAL|npm ERR!|error: linker"` |
 | legitimately silent for long (big link step, model download without progress) | `idle_timeout_sec: 1800` (0 = off) |
 | two jobs must not touch the same thing at once | `locks: [{"name": "repo/node_modules"}]` (`mode: shared` for readers) |
+| the job needs a device from a pool (simulator, emulator, VM) | `resources: {"sim": 1}`; the slot id is in `$TASKD_SLOT_SIM` (`taskd pools` lists slots) |
 | urgent | `priority: 10` (waiting jobs gain priority over time anyway) |
 
 ## After a cooldown or in a new session

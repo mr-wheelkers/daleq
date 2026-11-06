@@ -88,19 +88,33 @@ Without the plugin: `claude mcp add taskd -- taskd mcp`.
 taskd submit [flags] -- CMD...      # prints the id; --wait / --until-ready to block (bounded)
     --kind cpu|io  --weight N  --priority N  --key K  --force
     --timeout SEC  --idle-timeout SEC  --fail-on RE  --ready-on RE
-    --lock NAME[:shared]  --env K=V  --cwd DIR  --label TEXT  --max-wait SEC  --json
+    --lock NAME[:shared]  --resource POOL[:N]  --env K=V  --cwd DIR  --label TEXT  --max-wait SEC  --json
 taskd status [REF] [--json]          # REF = id, key, or a unique part of an id
 taskd list [--all] [--limit N]
 taskd wait REF [--max-wait SEC] [--until-ready]
 taskd logs REF [--tail N | --offset N] [--follow]
 taskd cancel REF
 taskd prune
+taskd pools [--json]  |  taskd pools reset POOL/SLOT
 taskd service install|uninstall|status   # optional: keep the daemon always on (launchd agent / systemd user unit)
 ```
 
+**Resource pools.** Devices that one job at a time may use (simulators, emulators, VMs) go in pools. Describe them
+in `config.json` with their slot ids and an optional heal command, which gets `TASKD_POOL` and `TASKD_SLOT`:
+
+```json
+{"pools": {"sim": {"slots": ["4F1C…", "9A02…"], "heal": "xcrun simctl shutdown $TASKD_SLOT; xcrun simctl erase $TASKD_SLOT", "heal_timeout_sec": 300}}}
+```
+
+`taskd submit --resource sim -- ./run-ui-tests.sh` waits for a free slot and hands its id to the command in
+`TASKD_SLOT_SIM` (`sim:2` leases two, comma-separated). A run that timed out, was idle-killed, cancelled or orphaned
+leaves its slot dirty, and the heal runs before anyone else gets it. Three failed heals in a row mark a slot broken:
+`taskd doctor` reports it, and `taskd pools reset sim/<id>` heals it again after you fix it. `taskd pools` lists
+every slot. Heal logs are in `pools/` in taskd's home.
+
 Configuration lives in `config.json` in taskd's home. Every key is optional: `cpu_budget`, `io_slots`,
 `aging_minutes`, `starvation_minutes`, `max_timeout_sec`, `reuse_hours`, `retain_days` (7; finished jobs and their
-logs are pruned after this), `poll_millis`, `orphan_grace_sec`, `max_log_mb` (200 per job, keeping head and
+logs are pruned after this), `poll_millis`, `orphan_grace_sec`, `pools` (above), `max_log_mb` (200 per job, keeping head and
 tail; `-1` = no cap).
 
 Home is `$TASKD_HOME`, else `~/Library/Application Support/taskd` (macOS), `$XDG_STATE_HOME/taskd` or

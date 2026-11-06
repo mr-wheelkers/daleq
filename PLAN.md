@@ -45,6 +45,23 @@ Still open in phase 1, in order:
 
 ## Phase 2 — plugin protocol and resource pools
 
+Progress:
+- ✅ **Resource pools** in the core (`internal/pool`, scheduler, `pools.json`): slots `ready | busy | dirty | healing |
+  broken`; `--resource sim[:N]` / MCP `resources`, leased alongside CPU/IO and locks, with the same starvation
+  reservation; ids in `TASKD_SLOT_<POOL>`. Timed out, idle-killed, cancelled and orphaned runs leave their slots
+  dirty; a plain failure (the command's own exit code) does not. Heals back off (30 s × failures) and three in a row
+  mark a slot broken; a queued job that can no longer be served fails with the reason; `taskd pools reset` after a
+  fix; `doctor` fails on broken slots. A daemon restart re-heals slots that were mid-heal or leased by a job that is
+  gone.
+- ✅ **`pool.Provider`** (`Provision`, `Heal`, `HealTimeout`, `Doctor`) and a `CommandProvider` for pools described
+  in `config.json` (`slots` + a `heal` shell command), so pools are usable before any plugin exists.
+- Open: job types and `Run(job, lease) → events`, `events.jsonl`, the normalised result, `Prune()`, and a registry
+  for compiled-in plugins (today they would set `Daemon.Providers` between `New` and `Start`). These are best shaped
+  by the iOS plugin in phase 3. Infrastructure failures inside a run can only dirty a slot once plugins report them
+  as events.
+
+Design:
+
 - **A plugin** is a Go package compiled into `taskd`. One binary keeps install and versioning simple. It
   registers:
   - a name and the job types it runs (`ios.test`, `android.test`, `qemu.run`)

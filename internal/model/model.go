@@ -103,6 +103,9 @@ type Request struct {
 	FailOn         string `json:"fail_on,omitempty"`          // regex on output: end the job early as failed
 	ReadyOn        string `json:"ready_on,omitempty"`         // regex on output: mark ready, keep running
 	Locks          []Lock `json:"locks,omitempty"`
+	// Resources are slots leased from pools while the job runs, e.g. {"sim": 1}. The job finds their ids in
+	// TASKD_SLOT_<POOL> (comma-separated).
+	Resources map[string]int `json:"resources,omitempty"`
 
 	// Notify is a shell command the daemon runs when the job ends, with TASKD_ID, TASKD_STATE, TASKD_EXIT,
 	// TASKD_KILL_REASON, TASKD_LABEL, TASKD_CMD, TASKD_LOG and TASKD_SESSION set (TASKD_LOG is output.log, which
@@ -126,23 +129,24 @@ type Event struct {
 
 // Job is a request plus everything that happened to it.
 type Job struct {
-	Schema          int          `json:"schema"`
-	ID              string       `json:"id"`
-	Seq             int64        `json:"seq"`
-	Key             string       `json:"key"`
-	Fingerprint     string       `json:"fingerprint,omitempty"`
-	Request         Request      `json:"request"`
-	State           State        `json:"state"`
-	SubmittedAt     time.Time    `json:"submitted_at"`
-	StartedAt       *time.Time   `json:"started_at,omitempty"`
-	ReadyAt         *time.Time   `json:"ready_at,omitempty"`
-	FinishedAt      *time.Time   `json:"finished_at,omitempty"`
-	ExitCode        *int         `json:"exit_code,omitempty"`
-	KillReason      string       `json:"kill_reason,omitempty"`
-	SupervisorPID   int          `json:"supervisor_pid,omitempty"`
-	CancelRequested bool         `json:"cancel_requested,omitempty"`
-	Notify          *NotifyState `json:"notify,omitempty"`
-	Events          []Event      `json:"events"`
+	Schema          int                 `json:"schema"`
+	ID              string              `json:"id"`
+	Seq             int64               `json:"seq"`
+	Key             string              `json:"key"`
+	Fingerprint     string              `json:"fingerprint,omitempty"`
+	Request         Request             `json:"request"`
+	State           State               `json:"state"`
+	SubmittedAt     time.Time           `json:"submitted_at"`
+	StartedAt       *time.Time          `json:"started_at,omitempty"`
+	ReadyAt         *time.Time          `json:"ready_at,omitempty"`
+	FinishedAt      *time.Time          `json:"finished_at,omitempty"`
+	ExitCode        *int                `json:"exit_code,omitempty"`
+	KillReason      string              `json:"kill_reason,omitempty"`
+	SupervisorPID   int                 `json:"supervisor_pid,omitempty"`
+	Slots           map[string][]string `json:"slots,omitempty"` // leased pool slots, while it runs and after
+	CancelRequested bool                `json:"cancel_requested,omitempty"`
+	Notify          *NotifyState        `json:"notify,omitempty"`
+	Events          []Event             `json:"events"`
 }
 
 // AddEvent appends a timestamped history line.

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/pool"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 )
 
@@ -28,6 +29,8 @@ const (
 	OpLogs   Op = "logs"
 	OpCancel Op = "cancel"
 	OpPrune  Op = "prune"
+	OpPools  Op = "pools"      // every pool slot
+	OpReset  Op = "pool_reset" // Ref = POOL/SLOT: back to healing (after fixing a broken slot)
 )
 
 // Request is one JSON line from a client; one request per connection.
@@ -56,6 +59,7 @@ type Response struct {
 	Logs    *LogChunk    `json:"logs,omitempty"`
 	Pruned  []string     `json:"pruned,omitempty"`
 	Version string       `json:"version,omitempty"`
+	Slots   []pool.Slot  `json:"slots,omitempty"`
 }
 
 // Handle answers one request.
@@ -112,6 +116,16 @@ func (d *Daemon) Handle(req Request) Response {
 		return res
 	case OpPrune:
 		res.Pruned = d.Prune()
+		return res
+	case OpPools:
+		res.Slots = d.Pools()
+		return res
+	case OpReset:
+		slots, err := d.ResetSlot(req.Ref)
+		if err != nil {
+			return fail(err)
+		}
+		res.Slots = slots
 		return res
 	}
 	return fail(fmt.Errorf("%w: unknown op %q", ErrBadRequest, req.Op))

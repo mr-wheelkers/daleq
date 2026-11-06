@@ -38,6 +38,7 @@ const usage = `taskd — run long commands for agents without blocking them
       --fail-on RE        output regex that ends the job as failed
       --ready-on RE       output regex that marks the job ready (keeps running)
       --lock NAME[:shared]  named lock, repeatable               --env K=V   repeatable
+      --resource POOL[:N] lease N slots of a pool (config.json pools); ids in TASKD_SLOT_<POOL>
       --notify CMD        run when the job ends (env TASKD_ID, TASKD_STATE, TASKD_EXIT, …), retried with backoff;
                           "claude" = resume --session headlessly with a one-line report
       --cwd DIR  --label TEXT  --session ID  --wait  --until-ready  --max-wait SEC  --json
@@ -47,6 +48,8 @@ const usage = `taskd — run long commands for agents without blocking them
   taskd logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]
   taskd cancel REF
   taskd prune                        remove finished jobs older than retain_days
+  taskd pools [--json]               resource pool slots: ready, busy, dirty, healing, broken
+  taskd pools reset POOL/SLOT        heal a slot again (e.g. a broken one you fixed)
   taskd doctor                       check the install, the daemon and the Claude Code hook
   taskd mcp                          MCP server on stdio (for Claude Code); starts the daemon when needed
   taskd hook pretooluse              Claude Code PreToolUse hook: send long/waiting Bash commands to taskd
@@ -104,6 +107,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		code, err = logs(cl, args[1:], stdout, stderr)
 	case "cancel":
 		code, err = cancel(cl, args[1:], stdout)
+	case "pools":
+		code, err = poolsCmd(cl, args[1:], stdout)
 	case "prune":
 		var res server.Response
 		if res, err = cl.Call(server.Request{Op: server.OpPrune}); err == nil {
@@ -261,7 +266,7 @@ func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, error) {
 	fs := flag.NewFlagSet("submit", flag.ContinueOnError)
 	var r model.Request
-	var envs, locks multi
+	var envs, locks, resources multi
 	kind := fs.String("kind", "cpu", "")
 	fs.IntVar(&r.Weight, "weight", 1, "")
 	fs.IntVar(&r.Priority, "priority", 0, "")
@@ -277,6 +282,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	fs.StringVar(&r.Session, "session", "", "")
 	fs.Var(&envs, "env", "")
 	fs.Var(&locks, "lock", "")
+	fs.Var(&resources, "resource", "")
 	wait := fs.Bool("wait", false, "")
 	untilReady := fs.Bool("until-ready", false, "")
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
@@ -312,6 +318,19 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	for _, l := range locks {
 		name, mode, _ := strings.Cut(l, ":")
 		r.Locks = append(r.Locks, model.Lock{Name: name, Mode: model.LockMode(mode)})
+	}
+	for _, rs := range resources {
+		name, count, _ := strings.Cut(rs, ":")
+		n := 1
+		if count != "" {
+			if n, err = strconv.Atoi(count); err != nil || n < 1 {
+				return 64, usageError{"--resource wants POOL or POOL:N, got " + rs}
+			}
+		}
+		if r.Resources == nil {
+			r.Resources = map[string]int{}
+		}
+		r.Resources[name] += n
 	}
 	if r.Session == "" {
 		r.Session = os.Getenv("CLAUDE_SESSION_ID")
@@ -554,6 +573,9 @@ func printView(w io.Writer, v model.View, withTail bool) {
 	ts("finished", v.FinishedAt)
 	if v.KillReason != "" {
 		fmt.Fprintf(w, "  reason: %s\n", v.KillReason)
+	}
+	for _, name := range sortedNames(v.Slots) {
+		fmt.Fprintf(w, "  %s: %s\n", name, strings.Join(v.Slots[name], ", "))
 	}
 	if v.LogDropped > 0 {
 		fmt.Fprintf(w, "  output: %d bytes, %d dropped from the middle by the log cap (taskd logs %s)\n", v.LogSize, v.LogDropped, v.ID)
