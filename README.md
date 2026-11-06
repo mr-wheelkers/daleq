@@ -82,6 +82,11 @@ that dies takes its command tree with it. The process-tree and supervisor tests,
 scripts/install.sh            # builds daleq into ~/.local/bin (PREFIX=… to change); re-run to update
 ```
 
+`daleq version` prints the version, the protocol schema and the build: the git revision the binary was built
+from, with `-dirty` for uncommitted changes (`unknown` under `go run`). `daleq ping` shows the same for the
+running daemon, and `daleq doctor` warns when the daemon is a different build than the CLI. Two dirty builds of
+the same revision look alike; re-run `scripts/install.sh`, which restarts the daemon, when in doubt.
+
 As a Claude Code plugin: this repository is a plugin and a one-plugin marketplace. Run `/plugin marketplace add
 mr-wheelkers/daleq`, then `/plugin install daleq@daleq`, then `/daleq-setup`.
 The plugin brings:

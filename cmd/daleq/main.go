@@ -153,10 +153,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "ping":
 		var res server.Response
 		if res, err = cl.Call(server.Request{Op: server.OpPing}); err == nil {
-			fmt.Fprintf(stdout, voice.Say("daleq daemon %s at %s\n", "DAEMON %s IS ACTIVE AT %s.\n"), res.Version, paths.Socket())
+			fmt.Fprintf(stdout, voice.Say("daleq daemon %s at %s\n", "DAEMON %s IS ACTIVE AT %s.\n"),
+				server.VersionLine(res.Version, res.Schema, res.Build), paths.Socket())
 		}
 	case "version", "--version":
-		fmt.Fprintf(stdout, "daleq %s (schema %d)\n", server.Version, model.SchemaVersion)
+		fmt.Fprintf(stdout, "daleq %s\n", server.VersionLine(server.Version, model.SchemaVersion, server.Build()))
 	default:
 		err = usageError{fmt.Sprintf(voice.Say("unknown command %s", "COMMAND %s IS UNKNOWN."), args[0])}
 	}
@@ -246,7 +247,8 @@ func serve(paths store.Paths, args []string, stderr io.Writer) (int, error) {
 	}
 	_ = store.WriteFileAtomic(paths.PIDFile(), []byte(strconv.Itoa(os.Getpid())+"\n"))
 	d.Start()
-	d.Logf("daleq %s serving on %s (cpu budget %d, io slots %d)", server.Version, paths.Socket(), d.Config.CPUBudget, d.Config.IOSlots)
+	d.Logf("daleq %s serving on %s (cpu budget %d, io slots %d)", server.VersionLine(server.Version, model.SchemaVersion, server.Build()),
+		paths.Socket(), d.Config.CPUBudget, d.Config.IOSlots)
 	<-sigs
 	d.Logf("stopping (running jobs keep going under their supervisors)")
 	l.Close()

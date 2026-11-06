@@ -70,6 +70,7 @@ type Response struct {
 	Pruned  []string        `json:"pruned,omitempty"`
 	Pools   map[string]Pool `json:"pools,omitempty"`
 	Version string          `json:"version,omitempty"`
+	Build   string          `json:"build,omitempty"` // ping: Build() of the daemon binary
 	Sync    *SyncResponse   `json:"sync,omitempty"`
 	Nodes   []NodeView      `json:"nodes,omitempty"`
 	Lease   *Lease          `json:"lease,omitempty"`
@@ -107,6 +108,7 @@ func (d *Daemon) Handle(req Request) Response {
 	switch req.Op {
 	case OpPing:
 		res.Version = Version
+		res.Build = Build()
 		return res
 	case OpSubmit:
 		if req.Job == nil {

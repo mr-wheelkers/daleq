@@ -425,3 +425,11 @@ func TestOneDaemonPerHome(t *testing.T) {
 		t.Fatal("a second daemon on the same home must be refused, whatever its socket")
 	}
 }
+
+func TestPingReportsBuild(t *testing.T) {
+	d := newDaemon(t, Config{})
+	res := d.Handle(Request{Schema: model.SchemaVersion, Op: OpPing})
+	if !res.OK || res.Version != Version || res.Build != Build() || res.Schema != model.SchemaVersion {
+		t.Fatalf("ping = %+v", res)
+	}
+}
