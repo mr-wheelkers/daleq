@@ -1,4 +1,4 @@
-// Package server is the taskd daemon: it queues jobs, schedules them on a CPU pool and an IO pool, starts a
+// Package server is the daleq daemon: it queues jobs, schedules them on a CPU pool and an IO pool, starts a
 // supervisor per job, follows the supervisors' status files, and answers clients over a unix socket.
 package server
 
@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -19,13 +20,13 @@ import (
 
 	"github.com/mr-wheelkers/daleq/internal/fingerprint"
 	"github.com/mr-wheelkers/daleq/internal/model"
-	"github.com/mr-wheelkers/daleq/internal/pool"
+	"github.com/mr-wheelkers/daleq/internal/plugin"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
 )
 
-// Config of the daemon, from config.json in taskd's home; zero values take the defaults.
+// Config of the daemon, from config.json in daleq's home; zero values take the defaults.
 type Config struct {
 	CPUBudget      int `json:"cpu_budget,omitempty"`         // weight units of CPU jobs at once; default: cores
 	IOSlots        int `json:"io_slots,omitempty"`           // IO jobs at once; default 32
@@ -38,7 +39,7 @@ type Config struct {
 	OrphanGraceSec int `json:"orphan_grace_sec,omitempty"`   // a started job without a live supervisor after this is orphaned; default 10
 	MaxLogMB       int `json:"max_log_mb,omitempty"`         // per-job output cap, keeping head and tail; default 200, -1 = no cap
 
-	Pools map[string]pool.CommandConfig `json:"pools,omitempty"` // resource pools described by slot list + heal command
+	Plugins map[string]json.RawMessage `json:"plugins,omitempty"` // per-plugin configuration, by plugin name
 }
 
 func (c Config) withDefaults() Config {
@@ -75,9 +76,6 @@ type Daemon struct {
 	SignalSupervisor func(pid int)
 	Now              func() time.Time
 	Logf             func(format string, args ...any)
-	// Providers own the resource pools, by name: config.json's pools, plus any compiled-in plugin's, added
-	// between New and Start.
-	Providers map[string]pool.Provider
 
 	mu      sync.Mutex
 	jobs    map[string]*model.Job
@@ -86,13 +84,14 @@ type Daemon struct {
 	live    map[string]*liveInfo
 	stop    chan struct{}
 
-	pools       pool.Set        // the slots of every pool; pools.json
 	notifying   map[string]bool // callbacks in flight
 	releaseLock func()          // the daemon lock, once serving
+	pools       map[string]*Pool
 }
 
 type liveInfo struct {
 	lastOutput *time.Time
+	phase      string
 }
 
 // New loads the jobs on disk and returns a daemon ready to Start.
@@ -113,14 +112,13 @@ func New(paths store.Paths, cfg Config, launch Launcher) (*Daemon, error) {
 			d.seq = j.Seq
 		}
 	}
-	d.loadPools()
+	d.initPools()
 	return d, nil
 }
 
 // Start begins scheduling and following supervisors. Jobs that were running when the daemon stopped are
 // picked up again: their supervisors kept going on their own.
 func (d *Daemon) Start() {
-	d.provisionPools()
 	d.mu.Lock()
 	d.scheduleLocked()
 	d.mu.Unlock()
@@ -166,11 +164,14 @@ var (
 // normalize validates a request and fills in defaults.
 func (d *Daemon) normalize(r model.Request) (model.Request, error) {
 	if r.Schema > model.SchemaVersion {
-		return r, fmt.Errorf("request schema %d is newer than this daemon's %d; update taskd", r.Schema, model.SchemaVersion)
+		return r, fmt.Errorf("request schema %d is newer than this daemon's %d; update daleq", r.Schema, model.SchemaVersion)
 	}
 	r.Schema = model.SchemaVersion
 	if strings.TrimSpace(r.Cmd) == "" {
-		return r, errors.New("cmd is empty")
+		if r.Plugin == "" {
+			return r, errors.New("cmd is empty")
+		}
+		r.Cmd = "[" + r.Plugin + "]"
 	}
 	if r.Cwd == "" {
 		return r, errors.New("cwd is required")
@@ -235,7 +236,7 @@ func (d *Daemon) normalize(r model.Request) (model.Request, error) {
 // autoKey derives an idempotency key from what makes two submits "the same task".
 func autoKey(r model.Request) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s\x00%s\x00", r.Cmd, r.Cwd)
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00", r.Cmd, r.Cwd, r.Plugin, r.Args)
 	keys := make([]string, 0, len(r.Env))
 	for k := range r.Env {
 		keys = append(keys, k)
@@ -257,8 +258,10 @@ func newID(at time.Time) string {
 // active or finished successfully (unless Force).
 func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	r, err := d.normalize(r)
-	if err == nil {
-		err = d.checkResources(r)
+	if err == nil && r.Plugin != "" {
+		if r, err = d.prepare(r); err == nil { // outside the lock: it may read the project
+			r, err = d.normalize(r)
+		}
 	}
 	if err != nil {
 		return model.View{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
@@ -274,6 +277,9 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if err := d.checkResourcesLocked(r); err != nil {
+		return model.View{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
+	}
 	now := d.Now()
 	if key != "" {
 		var match *model.Job
@@ -298,9 +304,6 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 			v.Attached = true
 			return v, nil
 		}
-	}
-	if why := d.unservableLocked(r); why != "" {
-		return model.View{}, fmt.Errorf("%w: %s", ErrBadRequest, why)
 	}
 	d.seq++
 	j := &model.Job{Schema: model.SchemaVersion, ID: newID(now), Seq: d.seq, Key: key, Fingerprint: fp, Request: r,
@@ -407,8 +410,7 @@ func (d *Daemon) scheduleLocked() {
 	cpu, io, held := d.usageLocked()
 	cpuReserved := false
 	reservedLocks := map[string]bool{} // wanted by a job that has waited too long: no new holders
-	free := d.pools.Free()
-	reservedPools := map[string]bool{} // likewise for pool slots: freed ones wait for the starving job
+	reservedPools := map[string]bool{}
 	starving := func(j *model.Job) bool {
 		return now.Sub(j.SubmittedAt) >= time.Duration(d.Config.StarvationMin)*time.Minute
 	}
@@ -432,17 +434,7 @@ func (d *Daemon) scheduleLocked() {
 			}
 			continue
 		}
-		if why := d.unservableLocked(r); why != "" { // slots went broken while it was queued
-			d.finishLocked(j, now, model.Failed, nil, "cannot run: "+why)
-			continue
-		}
-		poolsFit := true
-		for name, n := range r.Resources {
-			if reservedPools[name] || free[name] < n {
-				poolsFit = false
-			}
-		}
-		if !poolsFit {
+		if len(r.Resources) > 0 && !d.resourcesFreeLocked(r, reservedPools) {
 			if starving(j) {
 				for name := range r.Resources {
 					reservedPools[name] = true
@@ -465,6 +457,9 @@ func (d *Daemon) scheduleLocked() {
 				continue
 			}
 		}
+		if len(r.Resources) > 0 {
+			d.leaseLocked(j)
+		}
 		if d.startLocked(j, now) {
 			if r.Kind == model.IO {
 				io++
@@ -472,9 +467,6 @@ func (d *Daemon) scheduleLocked() {
 				cpu += r.Weight
 			}
 			takeLocks(r.Locks, held)
-			for name, n := range r.Resources {
-				free[name] -= n
-			}
 		}
 	}
 }
@@ -482,26 +474,18 @@ func (d *Daemon) scheduleLocked() {
 func (d *Daemon) startLocked(j *model.Job, now time.Time) bool {
 	r := j.Request
 	spec := supervisor.Spec{Cmd: r.Cmd, Cwd: r.Cwd, Env: r.Env, TimeoutSec: r.TimeoutSec, IdleTimeoutSec: *r.IdleTimeoutSec,
-		FailOn: r.FailOn, ReadyOn: r.ReadyOn, Path: r.Path}
+		FailOn: r.FailOn, ReadyOn: r.ReadyOn, Path: r.Path, Plugin: r.Plugin, Args: r.Args}
 	if d.Config.MaxLogMB > 0 {
 		spec.LogCapBytes = int64(d.Config.MaxLogMB) << 20
 	}
-	slotEnv, ok := d.leaseLocked(j, now)
-	if !ok {
-		return false // counted as free a moment ago; try again on the next pass
+	if r.Plugin != "" {
+		spec.PluginConfig = d.Config.Plugins[r.Plugin]
 	}
-	for _, name := range sortedKeys(r.Resources) {
-		j.AddEvent(now, "leased %s slot(s) %s", name, strings.Join(j.Slots[name], ","))
+	for _, sl := range j.Slots {
+		spec.Slots = append(spec.Slots, plugin.Slot{Pool: sl.Pool, Index: sl.Index})
 	}
-	if len(slotEnv) > 0 {
-		env := map[string]string{}
-		for k, v := range r.Env {
-			env[k] = v
-		}
-		for k, v := range slotEnv {
-			env[k] = v
-		}
-		spec.Env = env
+	if r.HealSlot != nil {
+		spec.Heal = &plugin.Slot{Pool: r.HealSlot.Pool, Index: r.HealSlot.Index}
 	}
 	os.Remove(d.Paths.Status(j.ID))
 	os.Remove(d.Paths.Cancel(j.ID))
@@ -528,7 +512,6 @@ func (d *Daemon) startLocked(j *model.Job, now time.Time) bool {
 func (d *Daemon) finishLocked(j *model.Job, now time.Time, s model.State, code *int, reason string) {
 	t := now.UTC()
 	j.State, j.FinishedAt, j.ExitCode, j.KillReason = s, &t, code, reason
-	d.releaseLocked(j, now)
 	what := "finished: " + string(s)
 	if code != nil {
 		what += fmt.Sprintf(" (exit %d)", *code)
@@ -537,6 +520,12 @@ func (d *Daemon) finishLocked(j *model.Job, now time.Time, s model.State, code *
 		what += " — " + reason
 	}
 	j.AddEvent(now, "%s", what)
+	if j.Request.Plugin != "" {
+		if data, err := os.ReadFile(d.Paths.Result(j.ID)); err == nil {
+			j.Result = json.RawMessage(data)
+		}
+	}
+	d.releaseLocked(j, s)
 	d.armNotifyLocked(j, now)
 	d.saveLocked(j)
 	d.notifyLocked()
@@ -574,9 +563,7 @@ func (d *Daemon) poll() {
 			continue
 		}
 		if u.ok {
-			if u.st.LastOutputAt != nil {
-				d.live[j.ID] = &liveInfo{lastOutput: u.st.LastOutputAt}
-			}
+			d.live[j.ID] = &liveInfo{lastOutput: u.st.LastOutputAt, phase: u.st.Phase}
 			if u.st.State.Terminal() {
 				reason := u.st.KillReason
 				if u.st.Error != "" {
@@ -615,7 +602,6 @@ func (d *Daemon) poll() {
 		}
 	}
 	d.scheduleLocked()
-	d.startHealsLocked(now)
 	d.notifyDueLocked(now)
 }
 
@@ -679,8 +665,8 @@ func (d *Daemon) viewLocked(j *model.Job) model.View {
 			}
 		}
 	}
-	if l := d.live[j.ID]; l != nil {
-		v.LastOutputAt = l.lastOutput
+	if l := d.live[j.ID]; l != nil && j.State.Active() {
+		v.LastOutputAt, v.Phase = l.lastOutput, l.phase
 	}
 	if j.StartedAt != nil {
 		end := d.Now()

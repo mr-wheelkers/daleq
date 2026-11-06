@@ -8,18 +8,18 @@ import (
 	"path/filepath"
 )
 
-// MaxSocketPath is the longest socket path taskd uses as is. sun_path holds 104 bytes on macOS and 108 on Linux,
+// MaxSocketPath is the longest socket path daleq uses as is. sun_path holds 104 bytes on macOS and 108 on Linux,
 // NUL included; anything longer fails with a bare "invalid argument".
 const MaxSocketPath = 100
 
-// Socket is $TASKD_SOCKET, else taskd.sock in the root (unix sockets work on Windows 10+ too). When that path is
-// too long for a unix socket (a deep TASKD_HOME), it is a per-home socket in a private short directory instead;
+// Socket is $DALEQ_SOCKET, else daleq.sock in the root (unix sockets work on Windows 10+ too). When that path is
+// too long for a unix socket (a deep DALEQ_HOME), it is a per-home socket in a private short directory instead;
 // see ShortSocketDir.
 func (p Paths) Socket() string {
-	if s := os.Getenv("TASKD_SOCKET"); s != "" {
+	if s := os.Getenv("DALEQ_SOCKET"); s != "" {
 		return s
 	}
-	if s := filepath.Join(p.Root, "taskd.sock"); len(s) <= MaxSocketPath {
+	if s := filepath.Join(p.Root, "daleq.sock"); len(s) <= MaxSocketPath {
 		return s
 	}
 	root, err := filepath.Abs(p.Root)
@@ -32,7 +32,7 @@ func (p Paths) Socket() string {
 
 // SocketIsFallback reports whether Socket is the short fallback rather than the one in the root.
 func (p Paths) SocketIsFallback() bool {
-	return os.Getenv("TASKD_SOCKET") == "" && filepath.Dir(p.Socket()) == ShortSocketDir()
+	return os.Getenv("DALEQ_SOCKET") == "" && filepath.Dir(p.Socket()) == ShortSocketDir()
 }
 
 // PrepareSocket makes sure the directory of the socket exists. The short fallback directory is shared ground
@@ -47,7 +47,7 @@ func (p Paths) PrepareSocket() error {
 		return err
 	}
 	if err := checkPrivateDir(dir); err != nil {
-		return fmt.Errorf("socket directory %s: %w (remove it, or set TASKD_SOCKET)", dir, err)
+		return fmt.Errorf("socket directory %s: %w (remove it, or set DALEQ_SOCKET)", dir, err)
 	}
 	return nil
 }

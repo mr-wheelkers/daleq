@@ -186,7 +186,7 @@ func (p Paths) readLogOnce(id string, offset, max int64) ([]byte, int64, error) 
 		return data, next, err
 	}
 	if offset < segs[0].start {
-		marker := fmt.Sprintf("\n[taskd] %d bytes of output dropped here (log cap; max_log_mb)\n", segs[0].start-headSize)
+		marker := fmt.Sprintf("\n[daleq] %d bytes of output dropped here (log cap; max_log_mb)\n", segs[0].start-headSize)
 		return []byte(marker), segs[0].start, nil
 	}
 	for i := len(segs) - 1; i >= 0; i-- {

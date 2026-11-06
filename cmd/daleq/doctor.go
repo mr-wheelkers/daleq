@@ -12,7 +12,7 @@ import (
 
 	"github.com/mr-wheelkers/daleq/internal/client"
 	"github.com/mr-wheelkers/daleq/internal/model"
-	"github.com/mr-wheelkers/daleq/internal/pool"
+	"github.com/mr-wheelkers/daleq/internal/plugin"
 	"github.com/mr-wheelkers/daleq/internal/server"
 	"github.com/mr-wheelkers/daleq/internal/service"
 	"github.com/mr-wheelkers/daleq/internal/store"
@@ -25,9 +25,9 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 	warn := func(format string, args ...any) { fmt.Fprintf(stdout, "warn  "+format+"\n", args...) }
 	bad := func(format string, args ...any) { failed++; fmt.Fprintf(stdout, "FAIL  "+format+"\n", args...) }
 
-	ok("taskd %s (schema %d)", server.Version, model.SchemaVersion)
-	if p, err := exec.LookPath("taskd"); err != nil {
-		bad("taskd is not on PATH: the MCP server and the hook call `taskd` (scripts/install.sh, then add ~/.local/bin to PATH)")
+	ok("daleq %s (schema %d)", server.Version, model.SchemaVersion)
+	if p, err := exec.LookPath("daleq"); err != nil {
+		bad("daleq is not on PATH: the MCP server and the hook call `daleq` (scripts/install.sh, then add ~/.local/bin to PATH)")
 	} else {
 		ok("on PATH: %s", p)
 	}
@@ -38,7 +38,7 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 	}
 	ok("home %s", root)
 	if sock := cl.Paths.Socket(); len(sock) > store.MaxSocketPath {
-		bad("TASKD_SOCKET is %d bytes, over the ~104 unix limit: set a shorter path (%s)", len(sock), sock)
+		bad("DALEQ_SOCKET is %d bytes, over the ~104 unix limit: set a shorter path (%s)", len(sock), sock)
 	} else if cl.Paths.SocketIsFallback() {
 		ok("socket %s (the home path is too long for one)", sock)
 	}
@@ -52,7 +52,7 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 		return nil
 	})
 	if size > 5<<30 {
-		warn("home uses %.1f GB: `taskd prune`, or lower retain_days in config.json", float64(size)/(1<<30))
+		warn("home uses %.1f GB: `daleq prune`, or lower retain_days in config.json", float64(size)/(1<<30))
 	} else {
 		ok("home uses %.1f MB", float64(size)/(1<<20))
 	}
@@ -68,9 +68,11 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 		ok("daemon %s on %s", res.Version, cl.Paths.Socket())
 	}
 	if pr, err := cl.Call(server.Request{Op: server.OpPools}); err == nil {
-		for _, sl := range pr.Slots {
-			if sl.State == pool.Broken {
-				bad("pool slot %s/%s is broken: %s (fix it, then taskd pools reset %s/%s)", sl.Pool, sl.ID, sl.LastError, sl.Pool, sl.ID)
+		for name, p := range pr.Pools {
+			for i, sl := range p.Slots {
+				if sl.State == plugin.SlotBroken {
+					bad("pool slot %s/%d is broken after %d failed heals: %s", name, i+1, sl.Failures, sl.Note)
+				}
 			}
 		}
 	}
@@ -109,13 +111,13 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 	if home, err := os.UserHomeDir(); err == nil {
 		found := false
 		for _, f := range []string{".claude/settings.json", ".claude/settings.local.json"} {
-			if data, err := os.ReadFile(filepath.Join(home, f)); err == nil && strings.Contains(string(data), "taskd hook") {
+			if data, err := os.ReadFile(filepath.Join(home, f)); err == nil && strings.Contains(string(data), "daleq hook") {
 				found = true
 			}
 		}
 		_ = filepath.WalkDir(filepath.Join(home, ".claude", "plugins"), func(p string, d fs.DirEntry, err error) error {
 			if err == nil && !d.IsDir() && d.Name() == "hooks.json" {
-				if data, err := os.ReadFile(p); err == nil && strings.Contains(string(data), "taskd hook") {
+				if data, err := os.ReadFile(p); err == nil && strings.Contains(string(data), "daleq hook") {
 					found = true
 					return fs.SkipAll
 				}
@@ -125,7 +127,7 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 		if found {
 			ok("Claude Code hook installed")
 		} else {
-			warn("no Claude Code hook found: install the taskd plugin, or add `taskd hook pretooluse` as a PreToolUse hook for Bash")
+			warn("no Claude Code hook found: install the daleq plugin, or add `daleq hook pretooluse` as a PreToolUse hook for Bash")
 		}
 	}
 	if failed > 0 {

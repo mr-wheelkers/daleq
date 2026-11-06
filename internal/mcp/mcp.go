@@ -1,4 +1,4 @@
-// Package mcp exposes taskd to Claude Code as an MCP server on stdio (JSON-RPC 2.0, one message per line).
+// Package mcp exposes daleq to Claude Code as an MCP server on stdio (JSON-RPC 2.0, one message per line).
 // Every tool returns at once or after a bounded wait (≤120s), so an agent never blocks on a process.
 package mcp
 
@@ -36,11 +36,11 @@ type rpcResponse struct {
 	Error   *rpcError       `json:"error,omitempty"`
 }
 
-const instructions = `taskd runs commands in the background under watchdogs and keeps their output and outcome on disk.
+const instructions = `daleq runs commands in the background under watchdogs and keeps their output and outcome on disk.
 Use it instead of running long or waiting commands (builds, test suites, installs, downloads, dev servers, polling,
-anything over ~1 minute) in Bash. taskd_submit returns a job id at once; taskd_wait blocks at most 120s and returns
+anything over ~1 minute) in Bash. daleq_submit returns a job id at once; daleq_wait blocks at most 120s and returns
 the current state, so call it again while the state is queued/running. Results survive your cooldowns: after a
-break, taskd_status/taskd_wait with the same id (or resubmit the same command: it attaches) instead of rerunning.
+break, daleq_status/daleq_wait with the same id (or resubmit the same command: it attaches) instead of rerunning.
 Use kind=io for downloads, servers and polling; ready_on for servers ("listening on"); fail_on for fatal errors.`
 
 // Serve answers MCP requests from in until it is closed.
@@ -92,7 +92,7 @@ func handle(cl client.Client, req rpcRequest) (any, *rpcError) {
 		return map[string]any{
 			"protocolVersion": p.ProtocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "taskd", "version": server.Version},
+			"serverInfo":      map[string]any{"name": "daleq", "version": server.Version},
 			"instructions":    instructions,
 		}, nil
 	case "ping":
@@ -135,7 +135,7 @@ var refProp = str("Job id, idempotency key, or a unique part of the id")
 func tools() []any {
 	return []any{
 		map[string]any{
-			"name": "taskd_submit",
+			"name": "daleq_submit",
 			"description": "Queue a shell command to run in the background under watchdogs. Returns at once with a job id " +
 				"(or after wait_sec, at most 120). Resubmitting the same command in the same unchanged tree attaches to the " +
 				"running or successfully finished job instead of rerunning it.",
@@ -155,38 +155,40 @@ func tools() []any {
 					"items": obj(map[string]any{"name": str("Lock name, e.g. repo/node_modules"),
 						"mode": map[string]any{"type": "string", "enum": []string{"exclusive", "shared"}}}, "name")},
 				"resources": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "integer", "minimum": 1},
-					"description": "Pool slots to lease while running, e.g. {\"sim\": 1}; the command finds their ids in TASKD_SLOT_<POOL>"},
+					"description": "Slots of plugin resource pools to lease while running, e.g. {\"sim\": 1} (daleq pools lists them); plugin jobs usually fill this in themselves"},
 				"env":      map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Extra environment variables"},
 				"label":    str("Short label shown in listings"),
 				"wait_sec": num("Wait up to this long (max 120) for the job to finish before returning"),
-				"notify":   str("Shell command run when the job ends (TASKD_ID, TASKD_STATE, TASKD_EXIT… in env), retried with backoff. \"claude\" resumes your session with a one-line report (needs session)."),
+				"notify":   str("Shell command run when the job ends (DALEQ_ID, DALEQ_STATE, DALEQ_EXIT… in env), retried with backoff. \"claude\" resumes your session with a one-line report (needs session)."),
 				"session":  str("Your Claude Code session id, for notify=\"claude\""),
-			}, "cmd"),
+				"plugin":   str("Run a plugin job type instead of cmd (cmd may then be empty), e.g. \"ios\""),
+				"args":     map[string]any{"type": "object", "description": "Arguments of the plugin job"},
+			}),
 		},
 		map[string]any{
-			"name":        "taskd_wait",
+			"name":        "daleq_wait",
 			"description": "Wait for a job to finish (or become ready), at most max_seconds (≤120, default 60). Returns its state; call again while it is queued or running.",
 			"inputSchema": obj(map[string]any{"ref": refProp, "max_seconds": num("At most 120 (default 60)"),
 				"until_ready": boolean("Also return when a ready_on job becomes ready")}, "ref"),
 		},
 		map[string]any{
-			"name":        "taskd_status",
+			"name":        "daleq_status",
 			"description": "A job's current state, timestamps (submitted/started/ready/finished, UTC), exit code, kill reason, and the last output lines once finished.",
 			"inputSchema": obj(map[string]any{"ref": refProp}, "ref"),
 		},
 		map[string]any{
-			"name":        "taskd_logs",
+			"name":        "daleq_logs",
 			"description": "Read a job's output: tail_lines for the end, or offset (+max_bytes) to read incrementally; pass next_offset back to continue.",
 			"inputSchema": obj(map[string]any{"ref": refProp, "offset": num("Byte offset to read from"),
 				"max_bytes": num("Default 16384, max 1048576"), "tail_lines": num("Return only the last N lines")}, "ref"),
 		},
 		map[string]any{
-			"name":        "taskd_cancel",
+			"name":        "daleq_cancel",
 			"description": "Cancel a job by id or key: a queued job is dropped, a running one has its whole process tree stopped.",
 			"inputSchema": obj(map[string]any{"ref": refProp}, "ref"),
 		},
 		map[string]any{
-			"name":        "taskd_list",
+			"name":        "daleq_list",
 			"description": "Active jobs and recently finished ones.",
 			"inputSchema": obj(map[string]any{"all": boolean("Include every finished job"), "limit": num("Finished jobs to include (default 10)")}),
 		},
@@ -195,43 +197,46 @@ func tools() []any {
 
 // summary is what tools return about a job: everything needed to act, nothing more.
 type summary struct {
-	ID           string              `json:"id"`
-	Key          string              `json:"key,omitempty"`
-	State        model.State         `json:"state"`
-	Attached     bool                `json:"attached,omitempty"`
-	Position     *int                `json:"queue_position,omitempty"`
-	ExitCode     *int                `json:"exit_code,omitempty"`
-	KillReason   string              `json:"kill_reason,omitempty"`
-	SubmittedAt  time.Time           `json:"submitted_at"`
-	StartedAt    *time.Time          `json:"started_at,omitempty"`
-	ReadyAt      *time.Time          `json:"ready_at,omitempty"`
-	FinishedAt   *time.Time          `json:"finished_at,omitempty"`
-	DurationSec  *float64            `json:"duration_sec,omitempty"`
-	LastOutputAt *time.Time          `json:"last_output_at,omitempty"`
-	LogSize      int64               `json:"log_bytes"`
-	LogDropped   int64               `json:"log_dropped_bytes,omitempty"`
-	Slots        map[string][]string `json:"slots,omitempty"`
-	Cmd          string              `json:"cmd"`
-	Tail         string              `json:"tail,omitempty"`
-	Next         string              `json:"next,omitempty"`
+	ID           string          `json:"id"`
+	Key          string          `json:"key,omitempty"`
+	State        model.State     `json:"state"`
+	Attached     bool            `json:"attached,omitempty"`
+	Position     *int            `json:"queue_position,omitempty"`
+	ExitCode     *int            `json:"exit_code,omitempty"`
+	KillReason   string          `json:"kill_reason,omitempty"`
+	SubmittedAt  time.Time       `json:"submitted_at"`
+	StartedAt    *time.Time      `json:"started_at,omitempty"`
+	ReadyAt      *time.Time      `json:"ready_at,omitempty"`
+	FinishedAt   *time.Time      `json:"finished_at,omitempty"`
+	DurationSec  *float64        `json:"duration_sec,omitempty"`
+	LastOutputAt *time.Time      `json:"last_output_at,omitempty"`
+	LogSize      int64           `json:"log_bytes"`
+	LogDropped   int64           `json:"log_dropped_bytes,omitempty"`
+	Cmd          string          `json:"cmd"`
+	Tail         string          `json:"tail,omitempty"`
+	Phase        string          `json:"phase,omitempty"`
+	Slots        []model.SlotRef `json:"slots,omitempty"`
+	Result       json.RawMessage `json:"result,omitempty"`
+	Next         string          `json:"next,omitempty"`
 }
 
 func summarize(v model.View) summary {
 	s := summary{ID: v.ID, Key: v.Key, State: v.State, Attached: v.Attached, Position: v.Position, ExitCode: v.ExitCode,
 		KillReason: v.KillReason, SubmittedAt: v.SubmittedAt, StartedAt: v.StartedAt, ReadyAt: v.ReadyAt,
-		FinishedAt: v.FinishedAt, LastOutputAt: v.LastOutputAt, LogSize: v.LogSize, LogDropped: v.LogDropped, Slots: v.Slots, Cmd: v.Request.Cmd, Tail: v.Tail}
+		FinishedAt: v.FinishedAt, LastOutputAt: v.LastOutputAt, LogSize: v.LogSize, LogDropped: v.LogDropped, Cmd: v.Request.Cmd, Tail: v.Tail,
+		Phase: v.Phase, Slots: v.Slots, Result: v.Result}
 	if v.DurationSec != nil {
 		d := float64(int(*v.DurationSec*10)) / 10
 		s.DurationSec = &d
 	}
 	switch v.State {
 	case model.Queued, model.Running:
-		s.Next = fmt.Sprintf("still %s: call taskd_wait {\"ref\":%q} again (or taskd_logs to peek)", v.State, v.ID)
+		s.Next = fmt.Sprintf("still %s: call daleq_wait {\"ref\":%q} again (or daleq_logs to peek)", v.State, v.ID)
 	case model.Ready:
-		s.Next = "ready and still running; taskd_cancel when done with it"
+		s.Next = "ready and still running; daleq_cancel when done with it"
 	case model.Succeeded:
 	default:
-		s.Next = "see tail / kill_reason; taskd_logs for the full output"
+		s.Next = "see tail / kill_reason; daleq_logs for the full output"
 	}
 	return s
 }
@@ -269,7 +274,7 @@ func call(cl client.Client, name string, raw json.RawMessage) (string, error) {
 		return float64(sec)
 	}
 	switch name {
-	case "taskd_submit":
+	case "daleq_submit":
 		r := a.Request
 		if r.Cwd == "" {
 			r.Cwd, _ = os.Getwd()
@@ -292,25 +297,25 @@ func call(cl client.Client, name string, raw json.RawMessage) (string, error) {
 			v.Attached = attached
 		}
 		return asText(summarize(v))
-	case "taskd_wait":
+	case "daleq_wait":
 		res, err := cl.Call(server.Request{Op: server.OpWait, Ref: a.Ref, MaxWaitSec: bounded(a.MaxSeconds, 60), UntilReady: a.UntilReady})
 		if err != nil {
 			return "", err
 		}
 		return asText(summarize(*res.Job))
-	case "taskd_status":
+	case "daleq_status":
 		res, err := cl.Call(server.Request{Op: server.OpStatus, Ref: a.Ref})
 		if err != nil {
 			return "", err
 		}
 		return asText(summarize(*res.Job))
-	case "taskd_cancel":
+	case "daleq_cancel":
 		res, err := cl.Call(server.Request{Op: server.OpCancel, Ref: a.Ref})
 		if err != nil {
 			return "", err
 		}
 		return asText(summarize(*res.Job))
-	case "taskd_logs":
+	case "daleq_logs":
 		if a.MaxBytes <= 0 {
 			a.MaxBytes = 16 * 1024
 		}
@@ -319,7 +324,7 @@ func call(cl client.Client, name string, raw json.RawMessage) (string, error) {
 			return "", err
 		}
 		return asText(res.Logs)
-	case "taskd_list":
+	case "daleq_list":
 		res, err := cl.Call(server.Request{Op: server.OpList, All: a.All, Limit: a.Limit})
 		if err != nil {
 			return "", err

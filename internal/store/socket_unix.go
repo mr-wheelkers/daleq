@@ -10,9 +10,9 @@ import (
 	"syscall"
 )
 
-// ShortSocketDir is a per-user directory with a short path for sockets: /tmp/taskd-<uid>. Not os.TempDir: on macOS
+// ShortSocketDir is a per-user directory with a short path for sockets: /tmp/daleq-<uid>. Not os.TempDir: on macOS
 // that is under /var/folders and already too long to help.
-func ShortSocketDir() string { return "/tmp/taskd-" + strconv.Itoa(os.Getuid()) }
+func ShortSocketDir() string { return "/tmp/daleq-" + strconv.Itoa(os.Getuid()) }
 
 func checkPrivateDir(dir string) error {
 	fi, err := os.Lstat(dir)

@@ -38,7 +38,7 @@ func writeChunks(t *testing.T, w *LogWriter, data []byte) {
 	}
 }
 
-// readAll follows the log from offset 0 the way `taskd logs --follow` does.
+// readAll follows the log from offset 0 the way `daleq logs --follow` does.
 func readAll(t *testing.T, p Paths, max int64) (string, int64) {
 	t.Helper()
 	var out []byte
@@ -121,9 +121,9 @@ func TestCappedLogKeepsHeadAndTail(t *testing.T) {
 	if end != size {
 		t.Fatalf("follower ended at %d, want %d", end, size)
 	}
-	marker := fmt.Sprintf("\n[taskd] %d bytes of output dropped here", dropped)
+	marker := fmt.Sprintf("\n[daleq] %d bytes of output dropped here", dropped)
 	i := strings.Index(got, marker)
-	if i != 2000 || strings.Count(got, "[taskd]") != 1 {
+	if i != 2000 || strings.Count(got, "[daleq]") != 1 {
 		t.Fatalf("marker at %d: %q", i, got[1990:2100])
 	}
 	if !strings.HasPrefix(got, string(data[:2000])) || !strings.HasSuffix(got, string(data[segs[0].start:])) {

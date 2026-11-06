@@ -10,9 +10,9 @@ import (
 )
 
 func TestShortHomeKeepsSocketInHome(t *testing.T) {
-	t.Setenv("TASKD_SOCKET", "")
+	t.Setenv("DALEQ_SOCKET", "")
 	p := Paths{Root: "/tmp/h"}
-	if p.Socket() != "/tmp/h/taskd.sock" || p.SocketIsFallback() {
+	if p.Socket() != "/tmp/h/daleq.sock" || p.SocketIsFallback() {
 		t.Fatal(p.Socket())
 	}
 	if err := p.PrepareSocket(); err != nil {
@@ -21,7 +21,7 @@ func TestShortHomeKeepsSocketInHome(t *testing.T) {
 }
 
 func TestLongHomeFallsBackToShortSocket(t *testing.T) {
-	t.Setenv("TASKD_SOCKET", "")
+	t.Setenv("DALEQ_SOCKET", "")
 	long := "/tmp/" + strings.Repeat("deep/", 30)
 	a, b := Paths{Root: long + "a"}, Paths{Root: long + "b"}
 	if len(a.Socket()) > MaxSocketPath || filepath.Dir(a.Socket()) != ShortSocketDir() || !a.SocketIsFallback() {
@@ -39,7 +39,7 @@ func TestLongHomeFallsBackToShortSocket(t *testing.T) {
 }
 
 func TestExplicitSocketWins(t *testing.T) {
-	t.Setenv("TASKD_SOCKET", "/tmp/x.sock")
+	t.Setenv("DALEQ_SOCKET", "/tmp/x.sock")
 	p := Paths{Root: "/tmp/" + strings.Repeat("deep/", 30)}
 	if p.Socket() != "/tmp/x.sock" || p.SocketIsFallback() {
 		t.Fatal(p.Socket())

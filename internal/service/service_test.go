@@ -17,14 +17,14 @@ func (f *fakeRun) run(name string, args ...string) (string, error) {
 	return "", nil
 }
 
-var spec = Spec{Exe: "/Users/me/my bin/taskd", Home: "/x/a&b", Path: "/usr/bin:/bin", LogFile: "/x/daemon.log"}
+var spec = Spec{Exe: "/Users/me/my bin/daleq", Home: "/x/a&b", Path: "/usr/bin:/bin", LogFile: "/x/daemon.log"}
 
 func TestPlist(t *testing.T) {
 	p := renderPlist(spec)
 	for _, want := range []string{
-		"<string>/Users/me/my bin/taskd</string>", "<string>serve</string>", "<string>--standby</string>",
+		"<string>/Users/me/my bin/daleq</string>", "<string>serve</string>", "<string>--standby</string>",
 		"<key>KeepAlive</key><true/>", "<key>AbandonProcessGroup</key><true/>",
-		"<key>TASKD_HOME</key><string>/x/a&amp;b</string>", "<key>PATH</key><string>/usr/bin:/bin</string>",
+		"<key>DALEQ_HOME</key><string>/x/a&amp;b</string>", "<key>PATH</key><string>/usr/bin:/bin</string>",
 		"<key>StandardErrorPath</key><string>/x/daemon.log</string>",
 	} {
 		if !strings.Contains(p, want) {
@@ -40,7 +40,7 @@ func TestUnit(t *testing.T) {
 	u := renderUnit(Spec{Exe: `/opt/ta"skd`, Home: "/h/50%", Path: "/bin", LogFile: "/h/daemon.log"})
 	for _, want := range []string{
 		`ExecStart="/opt/ta\"skd" serve --standby`, "KillMode=process", "Restart=always",
-		`Environment="TASKD_HOME=/h/50%%"`, `Environment="PATH=/bin"`, "StandardOutput=append:/h/daemon.log",
+		`Environment="DALEQ_HOME=/h/50%%"`, `Environment="PATH=/bin"`, "StandardOutput=append:/h/daemon.log",
 		"WantedBy=default.target",
 	} {
 		if !strings.Contains(u, want) {
@@ -88,7 +88,7 @@ func TestLinuxInstall(t *testing.T) {
 	if file != filepath.Join(m.HomeDir, ".config/systemd/user", Unit) {
 		t.Fatal(file)
 	}
-	want := "systemctl --user daemon-reload\nsystemctl --user enable taskd.service\nsystemctl --user restart taskd.service"
+	want := "systemctl --user daemon-reload\nsystemctl --user enable daleq.service\nsystemctl --user restart daleq.service"
 	if got := strings.Join(f.calls, "\n"); got != want {
 		t.Fatal(got)
 	}

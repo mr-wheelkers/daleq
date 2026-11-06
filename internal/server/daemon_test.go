@@ -311,7 +311,7 @@ func TestNotifyRunsOnceWithJobEnvironmentAndRetries(t *testing.T) {
 	d := newDaemon(t, Config{})
 	out := t.TempDir() + "/notified"
 	v, _ := d.Submit(model.Request{Cmd: "exit 3", Cwd: t.TempDir(), Key: "-", Label: "lbl",
-		Notify: `echo "$TASKD_ID $TASKD_STATE $TASKD_EXIT $TASKD_LABEL" >> ` + out})
+		Notify: `echo "$DALEQ_ID $DALEQ_STATE $DALEQ_EXIT $DALEQ_LABEL" >> ` + out})
 	waitDone(t, d, v.ID)
 	var data []byte
 	for i := 0; i < 100 && len(data) == 0; i++ {

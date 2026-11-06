@@ -1,9 +1,10 @@
 // Package supervisor runs one job's command and owns it until it ends. It runs as its own process
-// (`taskd supervise`), detached from the daemon, so a daemon crash or restart never kills a job or loses its
+// (`daleq supervise`), detached from the daemon, so a daemon crash or restart never kills a job or loses its
 // outcome: everything the daemon needs is in the job directory (output.log, status.json).
 package supervisor
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/plugin"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/store"
 )
@@ -29,7 +31,16 @@ type Spec struct {
 	Path           string            `json:"path,omitempty"`   // the submitting client's PATH
 	FailOn         string            `json:"fail_on,omitempty"`
 	ReadyOn        string            `json:"ready_on,omitempty"`
-	LogCapBytes    int64             `json:"log_cap_bytes,omitempty"` // 0 = no cap; see store.LogWriter
+
+	// A plugin job runs Plugin's Run (or, with Heal set, its Heal on that slot) instead of Cmd.
+	Plugin string          `json:"plugin,omitempty"`
+	Args   json.RawMessage `json:"args,omitempty"`
+	Slots  []plugin.Slot   `json:"slots,omitempty"`
+	Heal   *plugin.Slot    `json:"heal,omitempty"`
+	// PluginConfig is the plugin's section of the daemon's config.
+	PluginConfig json.RawMessage `json:"plugin_config,omitempty"`
+	// LogCapBytes caps output.log (0 = no cap); see store.LogWriter.
+	LogCapBytes int64 `json:"log_cap_bytes,omitempty"`
 }
 
 // Options tune a run; tests shorten the intervals.
@@ -103,6 +114,225 @@ func indexByte(b []byte, c byte) int {
 	return -1
 }
 
+// session is one supervisor's state: the job's log, its last output, its status record, cancellation.
+type session struct {
+	paths store.Paths
+	id    string
+	opt   Options
+	log   *store.LogWriter
+	sigs  chan os.Signal
+
+	mu         sync.Mutex // guards the log, endsNL, lastOutput
+	endsNL     bool
+	lastOutput time.Time
+
+	st         model.Status // written by the supervisor's main goroutine only
+	lastStatus time.Time
+	cancelled  bool
+}
+
+func (s *session) note(format string, args ...any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prefix := ""
+	if !s.endsNL {
+		prefix = "\n"
+	}
+	fmt.Fprintf(s.log, "%s[daleq %s] %s\n", prefix, time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
+	s.endsNL = true
+}
+
+func (s *session) touch() {
+	s.mu.Lock()
+	s.lastOutput = time.Now()
+	s.mu.Unlock()
+}
+
+func (s *session) writeStatus() {
+	s.mu.Lock()
+	s.st.LastOutputAt = ptrTime(s.lastOutput.UTC())
+	s.mu.Unlock()
+	_ = store.WriteJSON(s.paths.Status(s.id), s.st)
+	s.lastStatus = time.Now()
+}
+
+// checkCancel notices a cancel file or a signal; once cancelled, always cancelled.
+func (s *session) checkCancel() bool {
+	if s.cancelled {
+		return true
+	}
+	select {
+	case <-s.sigs:
+		s.cancelled = true
+	default:
+		if _, err := os.Stat(s.paths.Cancel(s.id)); err == nil {
+			s.cancelled = true
+		}
+	}
+	return s.cancelled
+}
+
+// watch is what a step is watched for.
+type watch struct {
+	Timeout time.Duration // 0 = none
+	Idle    time.Duration // 0 = off; off once ready
+	FailOn  *regexp.Regexp
+	ReadyOn *regexp.Regexp
+	Capture bool
+	Quiet   bool // output is not written to the job's log
+}
+
+// stepResult is how a step ended.
+type stepResult struct {
+	Code     int
+	Outcome  model.State // set when the supervisor stopped it: cancelled, timed_out, idle_killed, failed (fail_on)
+	Reason   string
+	FailHit  string // fail_on matched (possibly in the last output, after which the command exited by itself)
+	Output   []byte
+	Duration time.Duration
+	StartErr error
+}
+
+const maxCapture = 8 << 20
+
+// exec runs one command under the watchdogs, its output appended to the job's log. The command gets its own
+// process group, stdin from /dev/null, and is killed with everything it started when the step ends.
+func (s *session) exec(cmd *exec.Cmd, w watch) stepResult {
+	began := time.Now()
+	m := &matcher{failOn: w.FailOn, readyOn: w.ReadyOn}
+	proc.NewGroup(cmd)
+	devnull, err := os.Open(os.DevNull)
+	if err != nil {
+		return stepResult{Code: 127, StartErr: err}
+	}
+	defer devnull.Close()
+	cmd.Stdin = devnull
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return stepResult{Code: 127, StartErr: err}
+	}
+	cmd.Stdout, cmd.Stderr = pw, pw
+	if err := cmd.Start(); err != nil {
+		pw.Close()
+		pr.Close()
+		s.note("could not start: %v", err)
+		return stepResult{Code: 127, StartErr: err}
+	}
+	pw.Close()
+	pid := cmd.Process.Pid
+	s.st.ChildPID, s.st.ChildStartedAt = pid, ptrTime(time.Now().UTC())
+	s.touch()
+	s.writeStatus()
+
+	var captured []byte
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := pr.Read(buf)
+			if n > 0 {
+				s.mu.Lock()
+				if !w.Quiet {
+					_, _ = s.log.Write(buf[:n])
+					s.endsNL = buf[n-1] == '\n'
+				}
+				s.lastOutput = time.Now()
+				m.feed(buf[:n])
+				if w.Capture && len(captured) < maxCapture {
+					captured = append(captured, buf[:n]...)
+				}
+				s.mu.Unlock()
+			}
+			if err != nil {
+				s.mu.Lock()
+				m.flush()
+				s.mu.Unlock()
+				return
+			}
+		}
+	}()
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+
+	deadline := began.Add(w.Timeout)
+	ticker := time.NewTicker(s.opt.Tick)
+	defer ticker.Stop()
+	var (
+		res     stepResult
+		killAt  time.Time
+		waitErr error
+		ready   bool
+	)
+	stop := func(state model.State, why string) {
+		if res.Outcome != "" {
+			return
+		}
+		res.Outcome, res.Reason = state, why
+		s.note("%s; stopping process group %d", why, pid)
+		proc.Terminate(pid)
+		killAt = time.Now().Add(s.opt.KillGrace)
+	}
+loop:
+	for {
+		select {
+		case waitErr = <-exited:
+			break loop
+		case now := <-ticker.C:
+			s.mu.Lock()
+			lo, failHit, readyHit := s.lastOutput, m.failHit, m.readyHit
+			s.mu.Unlock()
+			if s.checkCancel() {
+				stop(model.Cancelled, "cancelled")
+			}
+			if failHit != "" {
+				stop(model.Failed, "fail_on matched: "+failHit)
+			}
+			if w.Timeout > 0 && now.After(deadline) {
+				stop(model.TimedOut, fmt.Sprintf("timed out after %s", w.Timeout))
+			}
+			if readyHit && !ready {
+				ready = true
+				if s.st.ReadyAt == nil {
+					s.st.ReadyAt, s.st.State = ptrTime(now.UTC()), model.Ready
+					s.writeStatus()
+				}
+			}
+			if w.Idle > 0 && !ready && now.Sub(lo) >= w.Idle { // a ready server may go quiet
+				stop(model.IdleKilled, fmt.Sprintf("no output for %s", w.Idle))
+			}
+			if !killAt.IsZero() && now.After(killAt) {
+				proc.Kill(pid)
+				killAt = time.Time{}
+			}
+			if now.Sub(s.lastStatus) >= s.opt.StatusEvery {
+				s.writeStatus()
+			}
+		}
+	}
+	// The command is gone; whatever it started may still hold the pipe.
+	select {
+	case <-readDone:
+	case <-time.After(s.opt.DrainTimeout):
+		proc.Kill(pid)
+		select {
+		case <-readDone:
+		case <-time.After(2 * time.Second):
+			pr.Close()
+		}
+	}
+	if proc.GroupAlive(pid) { // leftovers of a finished command are not allowed to linger
+		proc.Kill(pid)
+	}
+	s.mu.Lock()
+	res.FailHit = m.failHit
+	res.Output = captured
+	s.mu.Unlock()
+	res.Code = exitCode(waitErr)
+	res.Duration = time.Since(began)
+	return res
+}
+
 // Run executes the job in paths.JobDir(id) and returns when it has ended and status.json holds the outcome.
 func Run(paths store.Paths, id string, opt Options) error {
 	// Before anything else: a cancel arriving this early must not kill us with the default action and leave the
@@ -117,200 +347,66 @@ func Run(paths store.Paths, id string, opt Options) error {
 	}
 	defer release()
 
-	var spec Spec
-	if err := store.ReadJSON(paths.Spec(id), &spec); err != nil {
-		return fmt.Errorf("read spec: %w", err)
-	}
-	st := model.Status{SupervisorPID: os.Getpid(), StartedAt: time.Now().UTC(), State: model.Running}
+	s := &session{paths: paths, id: id, opt: opt, sigs: sigs, endsNL: true, lastOutput: time.Now(),
+		st: model.Status{SupervisorPID: os.Getpid(), StartedAt: time.Now().UTC(), State: model.Running}}
 	fail := func(err error) error {
 		now := time.Now().UTC()
 		code := 127
-		st.State, st.Error, st.FinishedAt, st.ExitCode = model.Failed, err.Error(), &now, &code
-		_ = store.WriteJSON(paths.Status(id), st)
+		s.st.State, s.st.Error, s.st.FinishedAt, s.st.ExitCode = model.Failed, err.Error(), &now, &code
+		_ = store.WriteJSON(paths.Status(id), s.st)
 		return err
 	}
-
-	m := &matcher{}
+	var spec Spec
+	if err := store.ReadJSON(paths.Spec(id), &spec); err != nil {
+		return fail(fmt.Errorf("read spec: %w", err))
+	}
+	var w watch
 	if spec.FailOn != "" {
-		if m.failOn, err = regexp.Compile(spec.FailOn); err != nil {
+		if w.FailOn, err = regexp.Compile(spec.FailOn); err != nil {
 			return fail(fmt.Errorf("fail_on: %w", err))
 		}
 	}
 	if spec.ReadyOn != "" {
-		if m.readyOn, err = regexp.Compile(spec.ReadyOn); err != nil {
+		if w.ReadyOn, err = regexp.Compile(spec.ReadyOn); err != nil {
 			return fail(fmt.Errorf("ready_on: %w", err))
 		}
 	}
-
-	logf, err := store.OpenLog(paths, id, spec.LogCapBytes)
-	if err != nil {
+	w.Timeout = time.Duration(spec.TimeoutSec) * time.Second
+	w.Idle = time.Duration(spec.IdleTimeoutSec) * time.Second
+	if s.log, err = store.OpenLog(paths, id, spec.LogCapBytes); err != nil {
 		return fail(fmt.Errorf("open log: %w", err))
 	}
-	defer logf.Close()
-	var mu sync.Mutex
-	endsWithNewline := true
-	note := func(format string, args ...any) {
-		mu.Lock()
-		defer mu.Unlock()
-		prefix := ""
-		if !endsWithNewline {
-			prefix = "\n"
-		}
-		fmt.Fprintf(logf, "%s[taskd %s] %s\n", prefix, time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
-		endsWithNewline = true
+	defer s.log.Close()
+	if fi, err := os.Stat(spec.Cwd); err != nil || !fi.IsDir() {
+		s.note("working directory %s is gone", spec.Cwd)
+		return fail(fmt.Errorf("cwd: %s is not a directory", spec.Cwd))
+	}
+
+	if spec.Plugin != "" {
+		return s.runPlugin(spec, w, fail)
 	}
 
 	cmd := proc.Shell(spec.Cmd)
 	cmd.Dir = spec.Cwd
 	cmd.Env = buildEnv(spec.Path, spec.Env)
-	proc.NewGroup(cmd)
-	devnull, err := os.Open(os.DevNull)
-	if err != nil {
-		return fail(err)
+	r := s.exec(cmd, w)
+	if r.StartErr != nil {
+		return fail(fmt.Errorf("start: %w", r.StartErr))
 	}
-	defer devnull.Close()
-	cmd.Stdin = devnull
-	pr, pw, err := os.Pipe()
-	if err != nil {
-		return fail(err)
-	}
-	cmd.Stdout, cmd.Stderr = pw, pw
-	if err := cmd.Start(); err != nil {
-		pw.Close()
-		pr.Close()
-		note("could not start: %v", err)
-		return fail(fmt.Errorf("start: %w", err))
-	}
-	pw.Close()
-	pid := cmd.Process.Pid
-	st.ChildPID = pid
-	st.ChildStartedAt = ptrTime(time.Now().UTC())
-
-	lastOutput := time.Now()
-	st.LastOutputAt = ptrTime(lastOutput.UTC())
-	_ = store.WriteJSON(paths.Status(id), st)
-
-	readDone := make(chan struct{})
-	go func() {
-		defer close(readDone)
-		buf := make([]byte, 32*1024)
-		for {
-			n, err := pr.Read(buf)
-			if n > 0 {
-				mu.Lock()
-				_, _ = logf.Write(buf[:n])
-				endsWithNewline = buf[n-1] == '\n'
-				lastOutput = time.Now()
-				m.feed(buf[:n])
-				mu.Unlock()
-			}
-			if err != nil {
-				mu.Lock()
-				m.flush()
-				mu.Unlock()
-				return
-			}
-		}
-	}()
-
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
-
-	deadline := time.Now().Add(time.Duration(spec.TimeoutSec) * time.Second)
-	idle := time.Duration(spec.IdleTimeoutSec) * time.Second
-	ticker := time.NewTicker(opt.Tick)
-	defer ticker.Stop()
-
-	var (
-		outcome    model.State // set when taskd ends the command
-		reason     string
-		killAt     time.Time
-		waitErr    error
-		lastStatus = time.Now()
-	)
-	stop := func(s model.State, why string) {
-		if outcome != "" {
-			return
-		}
-		outcome, reason = s, why
-		note("%s; stopping process group %d", why, pid)
-		proc.Terminate(pid)
-		killAt = time.Now().Add(opt.KillGrace)
-	}
-
-loop:
-	for {
-		select {
-		case waitErr = <-exited:
-			break loop
-		case <-sigs:
-			stop(model.Cancelled, "cancelled")
-		case now := <-ticker.C:
-			mu.Lock()
-			lo, failHit, readyHit := lastOutput, m.failHit, m.readyHit
-			mu.Unlock()
-			if _, err := os.Stat(paths.Cancel(id)); err == nil {
-				stop(model.Cancelled, "cancelled")
-			}
-			if failHit != "" {
-				stop(model.Failed, "fail_on matched: "+failHit)
-			}
-			if spec.TimeoutSec > 0 && now.After(deadline) {
-				stop(model.TimedOut, fmt.Sprintf("timed out after %s", time.Duration(spec.TimeoutSec)*time.Second))
-			}
-			if idle > 0 && st.ReadyAt == nil && !readyHit && now.Sub(lo) >= idle { // a ready server may go quiet
-				stop(model.IdleKilled, fmt.Sprintf("no output for %s", idle))
-			}
-			changed := false
-			if readyHit && st.ReadyAt == nil {
-				st.ReadyAt, st.State = ptrTime(now.UTC()), model.Ready
-				changed = true
-			}
-			if !killAt.IsZero() && now.After(killAt) {
-				proc.Kill(pid)
-				killAt = time.Time{}
-			}
-			if changed || now.Sub(lastStatus) >= opt.StatusEvery {
-				st.LastOutputAt = ptrTime(lo.UTC())
-				_ = store.WriteJSON(paths.Status(id), st)
-				lastStatus = now
-			}
-		}
-	}
-
-	// The command is gone; whatever it started may still hold the pipe.
-	select {
-	case <-readDone:
-	case <-time.After(opt.DrainTimeout):
-		proc.Kill(pid)
-		select {
-		case <-readDone:
-		case <-time.After(2 * time.Second):
-			pr.Close()
-		}
-	}
-	if proc.GroupAlive(pid) { // leftovers of a finished command are not allowed to linger
-		proc.Kill(pid)
-	}
-
-	code := exitCode(waitErr)
 	now := time.Now().UTC()
-	mu.Lock()
-	st.LastOutputAt = ptrTime(lastOutput.UTC())
-	failHit := m.failHit
-	mu.Unlock()
-	st.ExitCode, st.FinishedAt = &code, &now
+	s.st.ExitCode, s.st.FinishedAt = &r.Code, &now
 	switch {
-	case outcome != "":
-		st.State, st.KillReason = outcome, reason
-	case failHit != "": // matched in the last output before exit
-		st.State, st.KillReason = model.Failed, "fail_on matched: "+failHit
-	case code == 0:
-		st.State = model.Succeeded
+	case r.Outcome != "":
+		s.st.State, s.st.KillReason = r.Outcome, r.Reason
+	case r.FailHit != "": // matched in the last output before exit
+		s.st.State, s.st.KillReason = model.Failed, "fail_on matched: "+r.FailHit
+	case r.Code == 0:
+		s.st.State = model.Succeeded
 	default:
-		st.State = model.Failed
+		s.st.State = model.Failed
 	}
-	return store.WriteJSON(paths.Status(id), st)
+	s.writeStatus()
+	return nil
 }
 
 func ptrTime(t time.Time) *time.Time { return &t }

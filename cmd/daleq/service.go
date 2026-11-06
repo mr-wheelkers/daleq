@@ -11,7 +11,7 @@ import (
 
 func serviceCmd(paths store.Paths, args []string, stdout io.Writer) (int, error) {
 	if len(args) != 1 {
-		return 64, usageError{"usage: taskd service install|uninstall|status"}
+		return 64, usageError{"usage: daleq service install|uninstall|status"}
 	}
 	m := service.Default()
 	switch args[0] {
@@ -23,7 +23,7 @@ func serviceCmd(paths store.Paths, args []string, stdout io.Writer) (int, error)
 		if err := paths.Ensure(); err != nil {
 			return 1, err
 		}
-		file, err := m.Install(service.Spec{Exe: exe, Home: os.Getenv("TASKD_HOME"), Path: os.Getenv("PATH"),
+		file, err := m.Install(service.Spec{Exe: exe, Home: os.Getenv("DALEQ_HOME"), Path: os.Getenv("PATH"),
 			LogFile: paths.DaemonLog()})
 		if err != nil {
 			return 1, err
@@ -42,7 +42,7 @@ func serviceCmd(paths store.Paths, args []string, stdout io.Writer) (int, error)
 		}
 		fmt.Fprintln(stdout, line)
 	default:
-		return 64, usageError{"usage: taskd service install|uninstall|status"}
+		return 64, usageError{"usage: daleq service install|uninstall|status"}
 	}
 	return 0, nil
 }

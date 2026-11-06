@@ -1,5 +1,5 @@
-// Package service installs taskd's daemon as a per-user service: a launchd agent on macOS, a systemd user unit on
-// Linux. It is optional: any taskd call starts the daemon on demand. The service runs `taskd serve --standby`, so
+// Package service installs daleq's daemon as a per-user service: a launchd agent on macOS, a systemd user unit on
+// Linux. It is optional: any daleq call starts the daemon on demand. The service runs `daleq serve --standby`, so
 // when a daemon started on demand already runs, the service waits and takes over once it exits instead of
 // failing in a restart loop. Stopping the service stops only the daemon; jobs keep running under their
 // supervisors, as with any daemon restart.
@@ -18,14 +18,14 @@ import (
 
 // Label is the launchd label; Unit the systemd unit name.
 const (
-	Label = "io.github.mr-wheelkers.taskd"
-	Unit  = "taskd.service"
+	Label = "io.github.mr-wheelkers.daleq"
+	Unit  = "daleq.service"
 )
 
 // Spec is what the service runs.
 type Spec struct {
-	Exe     string // absolute path of the taskd binary
-	Home    string // TASKD_HOME, or "" for the default
+	Exe     string // absolute path of the daleq binary
+	Home    string // DALEQ_HOME, or "" for the default
 	Path    string // PATH for the daemon: notify commands (e.g. the "claude" preset) run with it
 	LogFile string // daemon.log
 }
@@ -53,7 +53,7 @@ func Default() Manager {
 }
 
 // ErrUnsupported is returned on systems without a supported service manager.
-var ErrUnsupported = errors.New("taskd service supports macOS (launchd) and Linux (systemd --user); elsewhere the daemon starts on demand")
+var ErrUnsupported = errors.New("daleq service supports macOS (launchd) and Linux (systemd --user); elsewhere the daemon starts on demand")
 
 // File is where the service definition goes.
 func (m Manager) File() (string, error) {
@@ -92,7 +92,7 @@ func ResolveExe() (string, error) {
 		exe = r
 	}
 	if strings.Contains(exe, string(filepath.Separator)+"go-build") {
-		return "", fmt.Errorf("%s is a temporary go run binary: install taskd first (scripts/install.sh)", exe)
+		return "", fmt.Errorf("%s is a temporary go run binary: install daleq first (scripts/install.sh)", exe)
 	}
 	return exe, nil
 }
@@ -130,7 +130,7 @@ func (m Manager) Install(s Spec) (string, error) {
 }
 
 // Uninstall stops the service and removes its definition. The daemon stops with it; jobs keep running, and the
-// next taskd call starts a daemon on demand again.
+// next daleq call starts a daemon on demand again.
 func (m Manager) Uninstall() (string, error) {
 	file, err := m.File()
 	if err != nil {
@@ -164,7 +164,7 @@ func (m Manager) Status() (installed bool, line string, err error) {
 	case "darwin":
 		out, err := m.Run("launchctl", "print", m.target())
 		if err != nil {
-			return true, "installed at " + file + " but not loaded (taskd service install loads it)", nil
+			return true, "installed at " + file + " but not loaded (daleq service install loads it)", nil
 		}
 		state, pid := field(out, "state"), field(out, "pid")
 		line = "launchd agent " + Label + ": " + orDash(state)
@@ -201,7 +201,7 @@ func orDash(s string) string {
 func env(s Spec) [][2]string {
 	var e [][2]string
 	if s.Home != "" {
-		e = append(e, [2]string{"TASKD_HOME", s.Home})
+		e = append(e, [2]string{"DALEQ_HOME", s.Home})
 	}
 	if s.Path != "" {
 		e = append(e, [2]string{"PATH", s.Path})
@@ -257,7 +257,7 @@ func systemdQuote(s string) string {
 func renderUnit(s Spec) string {
 	var b strings.Builder
 	b.WriteString(`[Unit]
-Description=taskd daemon (local task runner for coding agents)
+Description=daleq daemon (local task runner for coding agents)
 
 [Service]
 ExecStart=` + systemdQuote(s.Exe) + ` serve --standby

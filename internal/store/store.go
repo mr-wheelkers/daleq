@@ -1,4 +1,4 @@
-// Package store keeps taskd's state on disk: one directory per job holding job.json (the daemon's record),
+// Package store keeps daleq's state on disk: one directory per job holding job.json (the daemon's record),
 // status.json (the supervisor's record), output.log and, when cancelling, a cancel marker. Every JSON write is
 // write-temp-then-rename, so a crash leaves the old or the new file, never half of one.
 package store
@@ -17,28 +17,28 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/model"
 )
 
-// Paths of taskd's home.
+// Paths of daleq's home.
 type Paths struct{ Root string }
 
-// DefaultRoot is $TASKD_HOME, else a per-OS state directory.
+// DefaultRoot is $DALEQ_HOME, else a per-OS state directory.
 func DefaultRoot() string {
-	if h := os.Getenv("TASKD_HOME"); h != "" {
+	if h := os.Getenv("DALEQ_HOME"); h != "" {
 		return h
 	}
 	home, _ := os.UserHomeDir()
 	switch runtime.GOOS {
 	case "darwin":
-		return filepath.Join(home, "Library", "Application Support", "taskd")
+		return filepath.Join(home, "Library", "Application Support", "daleq")
 	case "windows":
 		if d := os.Getenv("LOCALAPPDATA"); d != "" {
-			return filepath.Join(d, "taskd")
+			return filepath.Join(d, "daleq")
 		}
-		return filepath.Join(home, "AppData", "Local", "taskd")
+		return filepath.Join(home, "AppData", "Local", "daleq")
 	default:
 		if d := os.Getenv("XDG_STATE_HOME"); d != "" {
-			return filepath.Join(d, "taskd")
+			return filepath.Join(d, "daleq")
 		}
-		return filepath.Join(home, ".local", "state", "taskd")
+		return filepath.Join(home, ".local", "state", "daleq")
 	}
 }
 
@@ -49,6 +49,7 @@ func (p Paths) Status(id string) string  { return filepath.Join(p.JobDir(id), "s
 func (p Paths) Log(id string) string     { return filepath.Join(p.JobDir(id), "output.log") }
 func (p Paths) Cancel(id string) string  { return filepath.Join(p.JobDir(id), "cancel") }
 func (p Paths) Spec(id string) string    { return filepath.Join(p.JobDir(id), "spec.json") }
+func (p Paths) Result(id string) string  { return filepath.Join(p.JobDir(id), "result.json") }
 func (p Paths) DaemonLog() string        { return filepath.Join(p.Root, "daemon.log") }
 func (p Paths) Pools() string            { return filepath.Join(p.Root, "pools.json") }
 

@@ -1,7 +1,7 @@
 {
   "mcpServers": {
-    "taskd": {
-      "command": "taskd",
+    "daleq": {
+      "command": "daleq",
       "args": ["mcp"]
     }
   }

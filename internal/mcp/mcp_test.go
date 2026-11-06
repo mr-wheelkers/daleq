@@ -26,7 +26,7 @@ func startDaemon(t *testing.T) client.Client {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(root) })
-	t.Setenv("TASKD_SOCKET", filepath.Join(root, "s.sock"))
+	t.Setenv("DALEQ_SOCKET", filepath.Join(root, "s.sock"))
 	p := store.Paths{Root: root}
 	d, err := server.New(p, server.Config{PollMillis: 30}, func(p store.Paths, id string) (int, error) {
 		go supervisor.Run(p, id, supervisor.Options{Tick: 20 * time.Millisecond, KillGrace: 200 * time.Millisecond, StatusEvery: 50 * time.Millisecond, DrainTimeout: time.Second})
@@ -102,7 +102,7 @@ func TestMCPFlow(t *testing.T) {
 	cl := startDaemon(t)
 	s := newSession(t, cl)
 	init := s.call("initialize", map[string]any{"protocolVersion": "2025-06-18"})["result"].(map[string]any)
-	if init["protocolVersion"] != "2025-06-18" || !strings.Contains(init["instructions"].(string), "taskd_wait") {
+	if init["protocolVersion"] != "2025-06-18" || !strings.Contains(init["instructions"].(string), "daleq_wait") {
 		t.Fatalf("%v", init)
 	}
 	tools := s.call("tools/list", nil)["result"].(map[string]any)["tools"].([]any)
@@ -116,34 +116,34 @@ func TestMCPFlow(t *testing.T) {
 		}
 	}
 
-	done, _ := s.tool("taskd_submit", map[string]any{"cmd": "echo one; echo two", "cwd": dir, "wait_sec": 10})
+	done, _ := s.tool("daleq_submit", map[string]any{"cmd": "echo one; echo two", "cwd": dir, "wait_sec": 10})
 	if done["state"] != "succeeded" || done["tail"] != "one\ntwo" || done["finished_at"] == nil || done["exit_code"].(float64) != 0 {
 		t.Fatalf("%v", done)
 	}
-	again, _ := s.tool("taskd_submit", map[string]any{"cmd": "echo one; echo two", "cwd": dir})
+	again, _ := s.tool("daleq_submit", map[string]any{"cmd": "echo one; echo two", "cwd": dir})
 	if again["attached"] != true || again["id"] != done["id"] {
 		t.Fatalf("resubmit should attach: %v", again)
 	}
 
-	long, _ := s.tool("taskd_submit", map[string]any{"cmd": "echo started; sleep 30", "cwd": dir})
-	w, _ := s.tool("taskd_wait", map[string]any{"ref": long["id"], "max_seconds": 1})
-	if w["state"] != "running" || !strings.Contains(w["next"].(string), "taskd_wait") {
+	long, _ := s.tool("daleq_submit", map[string]any{"cmd": "echo started; sleep 30", "cwd": dir})
+	w, _ := s.tool("daleq_wait", map[string]any{"ref": long["id"], "max_seconds": 1})
+	if w["state"] != "running" || !strings.Contains(w["next"].(string), "daleq_wait") {
 		t.Fatalf("%v", w)
 	}
-	logs, _ := s.tool("taskd_logs", map[string]any{"ref": long["id"]})
+	logs, _ := s.tool("daleq_logs", map[string]any{"ref": long["id"]})
 	if logs["text"] != "started\n" {
 		t.Fatalf("%v", logs)
 	}
-	s.tool("taskd_cancel", map[string]any{"ref": long["id"]})
-	w, _ = s.tool("taskd_wait", map[string]any{"ref": long["id"], "max_seconds": 10})
+	s.tool("daleq_cancel", map[string]any{"ref": long["id"]})
+	w, _ = s.tool("daleq_wait", map[string]any{"ref": long["id"], "max_seconds": 10})
 	if w["state"] != "cancelled" {
 		t.Fatalf("%v", w)
 	}
 
-	if _, isErr := s.tool("taskd_status", map[string]any{"ref": "nope"}); !isErr {
+	if _, isErr := s.tool("daleq_status", map[string]any{"ref": "nope"}); !isErr {
 		t.Fatal("unknown job should be a tool error")
 	}
-	list := s.call("tools/call", map[string]any{"name": "taskd_list", "arguments": map[string]any{}})
+	list := s.call("tools/call", map[string]any{"name": "daleq_list", "arguments": map[string]any{}})
 	if !strings.Contains(list["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string), "cancelled") {
 		t.Fatal("list")
 	}
