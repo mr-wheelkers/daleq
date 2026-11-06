@@ -133,6 +133,9 @@ func TestMCPFlow(t *testing.T) {
 	if done["state"] != "succeeded" || done["tail"] != "one\ntwo" || done["finished_at"] == nil || done["exit_code"].(float64) != 0 {
 		t.Fatalf("%v", done)
 	}
+	if done["submitted_at"] != nil || strings.Contains(done["finished_at"].(string), ".") {
+		t.Fatalf("finished jobs show whole-second times and no submitted_at: %v", done)
+	}
 	g, _ := s.tool("daleq_logs", map[string]any{"ref": done["id"], "grep": "^tw"})
 	if g["text"] != "4: two\n" || g["matches"].(float64) != 1 || g["more"] != false {
 		t.Fatalf("grep: %v", g)

@@ -267,7 +267,7 @@ type summary struct {
 	Position     *int            `json:"queue_position,omitempty"`
 	ExitCode     *int            `json:"exit_code,omitempty"`
 	KillReason   string          `json:"kill_reason,omitempty"`
-	SubmittedAt  time.Time       `json:"submitted_at"`
+	SubmittedAt  *time.Time      `json:"submitted_at,omitempty"` // only until it starts
 	StartedAt    *time.Time      `json:"started_at,omitempty"`
 	ReadyAt      *time.Time      `json:"ready_at,omitempty"`
 	FinishedAt   *time.Time      `json:"finished_at,omitempty"`
@@ -284,11 +284,23 @@ type summary struct {
 	Next         string          `json:"next,omitempty"`
 }
 
+// sec rounds a time to whole seconds: agents don't need the microseconds, and they cost tokens.
+func sec(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	r := t.UTC().Round(time.Second)
+	return &r
+}
+
 func summarize(v model.View) summary {
 	s := summary{ID: v.ID, Key: v.Key, State: v.State, Attached: v.Attached, Position: v.Position, ExitCode: v.ExitCode,
-		KillReason: v.KillReason, SubmittedAt: v.SubmittedAt, StartedAt: v.StartedAt, ReadyAt: v.ReadyAt,
-		FinishedAt: v.FinishedAt, LastOutputAt: v.LastOutputAt, LogSize: v.LogSize, LogDropped: v.LogDropped, Cmd: v.Request.Cmd, Tail: v.Tail,
+		KillReason: v.KillReason, StartedAt: sec(v.StartedAt), ReadyAt: sec(v.ReadyAt),
+		FinishedAt: sec(v.FinishedAt), LastOutputAt: sec(v.LastOutputAt), LogSize: v.LogSize, LogDropped: v.LogDropped, Cmd: v.Request.Cmd, Tail: v.Tail,
 		Phase: v.Phase, Progress: v.Progress, Slots: v.Slots, Result: v.Result}
+	if v.StartedAt == nil {
+		s.SubmittedAt = sec(&v.SubmittedAt)
+	}
 	if v.DurationSec != nil {
 		d := float64(int(*v.DurationSec*10)) / 10
 		s.DurationSec = &d
