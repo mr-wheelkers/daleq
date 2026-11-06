@@ -15,7 +15,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/model"
 )
 
 // Paths of taskd's home.

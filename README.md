@@ -67,7 +67,7 @@ scripts/install.sh            # builds taskd into ~/.local/bin (PREFIX=… to ch
 ```
 
 As a Claude Code plugin: this repository is a plugin and a one-plugin marketplace. Run `/plugin marketplace add
-mr-wheelkers/claude-the-dispatcher`, then `/plugin install taskd@claude-the-dispatcher`, then `/taskd-setup`.
+mr-wheelkers/daleq`, then `/plugin install taskd@daleq`, then `/taskd-setup`.
 The plugin brings:
 - the MCP server (`taskd mcp`)
 - the PreToolUse hook (`taskd hook pretooluse`; `TASKD_HOOK=off` disables it, `# taskd:allow` in a command

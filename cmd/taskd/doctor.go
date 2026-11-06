@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/client"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/server"
+	"github.com/mr-wheelkers/daleq/internal/client"
+	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/server"
 )
 
 // doctor checks the installation and the daemon, printing one line per check. Exit 0 when nothing failed.

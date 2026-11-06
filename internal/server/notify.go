@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/proc"
+	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/proc"
 )
 
 // ClaudePreset resumes the submitting Claude Code session headlessly with a one-line report. It fails (and is

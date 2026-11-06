@@ -17,14 +17,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/client"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/hook"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/mcp"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/model"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/proc"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/server"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/store"
-	"github.com/mr-wheelkers/claude-the-dispatcher/internal/supervisor"
+	"github.com/mr-wheelkers/daleq/internal/client"
+	"github.com/mr-wheelkers/daleq/internal/hook"
+	"github.com/mr-wheelkers/daleq/internal/mcp"
+	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/proc"
+	"github.com/mr-wheelkers/daleq/internal/server"
+	"github.com/mr-wheelkers/daleq/internal/store"
+	"github.com/mr-wheelkers/daleq/internal/supervisor"
 )
 
 const usage = `taskd — run long commands for agents without blocking them
