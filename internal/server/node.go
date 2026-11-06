@@ -14,17 +14,22 @@ package server
 // outcome. The outcome is reported only once the coordinator's mirror has caught up with the whole log.
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/blob"
 	"github.com/mr-wheelkers/daleq/internal/capability"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/plugin"
 	"github.com/mr-wheelkers/daleq/internal/proc"
+	"github.com/mr-wheelkers/daleq/internal/snapshot"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
 )
@@ -89,6 +94,9 @@ type SyncRequest struct {
 type StartOrder struct {
 	ID   string          `json:"id"`
 	Spec supervisor.Spec `json:"spec"`
+	// Snapshot of the job's source; a node on another machine than OriginHost checks it out and runs there.
+	Snapshot   *model.Snapshot `json:"snapshot,omitempty"`
+	OriginHost string          `json:"origin_host,omitempty"`
 }
 
 // Held is a job a node holds a lease on.
@@ -338,15 +346,20 @@ func (d *Daemon) Nodes() []NodeView {
 	return out
 }
 
-// Coordinator is what a node syncs with: the daemon itself in-process, or a client over the socket.
+// Coordinator is what a node syncs with: the daemon itself in-process, or a client over the socket or HTTPS.
 type Coordinator interface {
 	Sync(SyncRequest) (SyncResponse, error)
+	// Blob opens a blob from the coordinator's store (snapshot patches and bundles).
+	Blob(sha string) (io.ReadCloser, error)
 }
 
 // direct is the in-process coordinator.
 type direct struct{ d *Daemon }
 
 func (c direct) Sync(r SyncRequest) (SyncResponse, error) { return c.d.Sync(r), nil }
+func (c direct) Blob(sha string) (io.ReadCloser, error) {
+	return blob.In(c.d.Paths.Root).Open(sha)
+}
 
 // NodeAgent runs jobs for a coordinator on this machine.
 type NodeAgent struct {
@@ -369,6 +382,9 @@ type NodeAgent struct {
 
 	detected   chan nodeCaps
 	lastDetect time.Time
+	preparing  map[string]bool            // checking out a snapshot before launch
+	prepared   chan NodeReport            // launches that finished preparing
+	worktrees  map[string]*model.Snapshot // jobs running in a snapshot checkout here
 
 	held      []Held
 	own       bool // this node has its own home: ship output and results
@@ -416,6 +432,7 @@ func (a *NodeAgent) SyncOnce() bool {
 		a.Info.Home = a.Paths.HomeID()
 	}
 	a.refreshInfo()
+	a.collectPrepared()
 	reports := append(a.pending, a.observe()...)
 	a.pending = nil
 	res, err := a.Coord.Sync(SyncRequest{Node: a.Info, Reports: reports})
@@ -447,16 +464,28 @@ func (a *NodeAgent) SyncOnce() bool {
 			delete(a.pids, id)
 		}
 	}
+	for id := range a.worktrees {
+		if !keep[id] && !a.preparing[id] {
+			snapshot.Remove(a.Paths.Root, id) // the job is over: its checkout goes, the repository cache stays
+			delete(a.worktrees, id)
+		}
+	}
 	for _, id := range res.Cancel {
 		_ = os.WriteFile(a.Paths.Cancel(id), nil, 0o644)
 		if a.Signal != nil && a.pids[id] > 0 {
 			a.Signal(a.pids[id])
 		}
 	}
+	started := false
 	for _, o := range res.Start {
+		if a.needsCheckout(o) {
+			a.prepareAsync(o) // a checkout can take a while: never in the sync loop
+			continue
+		}
 		a.pending = append(a.pending, NodeReport{ID: o.ID, Launch: a.start(o)})
+		started = true
 	}
-	return len(res.Start) > 0
+	return started
 }
 
 type nodeCaps struct {
@@ -513,6 +542,64 @@ func localPools(cfg map[string]json.RawMessage, logf func(string, ...any)) []Nod
 	return out
 }
 
+// needsCheckout reports whether a job's files are on another machine, so it runs in a snapshot checkout.
+func (a *NodeAgent) needsCheckout(o StartOrder) bool {
+	if o.Snapshot == nil || o.OriginHost == "" {
+		return false
+	}
+	host := a.Info.Hostname
+	if host == "" {
+		host, _ = os.Hostname()
+	}
+	return !sameHost(host, o.OriginHost)
+}
+
+// prepareAsync checks out a job's snapshot and then launches it, reporting "checking out" until then.
+func (a *NodeAgent) prepareAsync(o StartOrder) {
+	if a.preparing == nil {
+		a.preparing, a.prepared, a.worktrees = map[string]bool{}, make(chan NodeReport, 64), map[string]*model.Snapshot{}
+	}
+	a.preparing[o.ID] = true
+	a.worktrees[o.ID] = o.Snapshot
+	_ = os.MkdirAll(a.Paths.JobDir(o.ID), 0o755)
+	go func() {
+		logf := func(format string, args ...any) { a.noteJob(o.ID, format, args...) }
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		cwd, err := snapshot.Checkout(ctx, a.Paths.Root, o.ID, o.Snapshot, blob.In(a.Paths.Root), a.Coord.Blob, logf)
+		if err != nil {
+			logf("checkout failed: %v", err)
+			a.prepared <- NodeReport{ID: o.ID, Launch: &Launch{Err: "checkout: " + err.Error()}}
+			return
+		}
+		o.Spec.Cwd = cwd
+		a.prepared <- NodeReport{ID: o.ID, Launch: a.start(o)}
+	}()
+}
+
+// collectPrepared turns finished checkouts into launch reports.
+func (a *NodeAgent) collectPrepared() {
+	for a.prepared != nil {
+		select {
+		case r := <-a.prepared:
+			delete(a.preparing, r.ID)
+			a.pending = append(a.pending, r)
+		default:
+			return
+		}
+	}
+}
+
+// noteJob writes a line of daleq's own into a job's output, before its supervisor starts.
+func (a *NodeAgent) noteJob(id, format string, args ...any) {
+	f, err := os.OpenFile(a.Paths.Log(id), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "[daleq %s] %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
+}
+
 func keepIDs(held []Held) map[string]bool {
 	m := map[string]bool{}
 	for _, h := range held {
@@ -555,6 +642,11 @@ func (a *NodeAgent) observe() []NodeReport {
 	a.more = false
 	for _, h := range a.held {
 		if a.reported[h.ID] {
+			continue
+		}
+		if a.preparing[h.ID] { // checking out: no supervisor yet, and that is fine
+			st := model.Status{State: model.Running, Phase: "checking out", StartedAt: h.StartedAt}
+			out = append(out, NodeReport{ID: h.ID, Status: &st})
 			continue
 		}
 		r := NodeReport{ID: h.ID}

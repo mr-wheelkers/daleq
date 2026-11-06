@@ -17,11 +17,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/blob"
 	"github.com/mr-wheelkers/daleq/internal/cluster"
 	"github.com/mr-wheelkers/daleq/internal/fingerprint"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/server"
+	"github.com/mr-wheelkers/daleq/internal/snapshot"
 	"github.com/mr-wheelkers/daleq/internal/store"
 )
 
@@ -31,6 +33,9 @@ type Client struct {
 	Paths     store.Paths
 	AutoStart bool // start `daleq serve` in the background when nobody answers
 	Remote    *Remote
+	// Cluster is set when this home is part of a cluster: submits then carry a snapshot of their source, so the
+	// job can run on another machine.
+	Cluster bool
 	// Leases returns the agent leases this caller holds; every call carries them, which renews them. Without
 	// it, DALEQ_LEASE (lease ids, comma-separated) is carried.
 	Leases func() []string
@@ -48,6 +53,7 @@ type Remote struct {
 func ForHome(p store.Paths, autoStart bool) (Client, error) {
 	c := Client{Paths: p, AutoStart: autoStart}
 	cfg, err := cluster.Load(p)
+	c.Cluster = err == nil
 	if errors.Is(err, cluster.ErrNoCluster) || (err == nil && cfg.Role != cluster.Node) {
 		return c, nil
 	}
@@ -106,6 +112,11 @@ func (c Client) Call(req server.Request) (server.Response, error) {
 			return server.Response{}, &Error{Code: "bad_request", Msg: err.Error()}
 		}
 		req.Job = &j
+	}
+	if c.Cluster && req.Op == server.OpSubmit && req.Job != nil && req.Job.Snapshot == nil && !req.Job.Here && req.Job.Cwd != "" {
+		if err := c.attachSnapshot(req.Job); err != nil {
+			return server.Response{}, err
+		}
 	}
 	res, err := c.send(req)
 	if err != nil && c.AutoStart && isUnreachable(err) && c.Remote == nil {
@@ -274,6 +285,9 @@ func (c Client) WaitFor(ref string, maxWait time.Duration, untilReady bool, prog
 // Coordinator syncs a node with the daemon over the socket (server.Coordinator).
 type Coordinator struct{ Client Client }
 
+// Blob opens a blob of the coordinator's store.
+func (c Coordinator) Blob(sha string) (io.ReadCloser, error) { return c.Client.Blob(sha) }
+
 func (c Coordinator) Sync(r server.SyncRequest) (server.SyncResponse, error) {
 	res, err := c.Client.Call(server.Request{Op: server.OpSync, Sync: &r})
 	if err != nil {
@@ -283,6 +297,81 @@ func (c Coordinator) Sync(r server.SyncRequest) (server.SyncResponse, error) {
 		return server.SyncResponse{}, errors.New("node_sync: empty answer")
 	}
 	return *res.Sync, nil
+}
+
+// attachSnapshot snapshots the job's source so it can run on another machine. Outside git there is nothing to
+// snapshot: the job then runs where it was submitted.
+func (c Client) attachSnapshot(j *model.Request) error {
+	local := blob.In(c.Paths.Root)
+	snap, err := snapshot.Take(j.Cwd, local)
+	if errors.Is(err, snapshot.ErrNotGit) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("snapshot of %s: %w (submit with --here to run it on this machine only)", j.Cwd, err)
+	}
+	if c.Remote != nil {
+		for _, sha := range snap.Blobs() {
+			if err := c.Remote.putBlob(local, sha); err != nil {
+				return fmt.Errorf("upload snapshot: %w", err)
+			}
+		}
+	}
+	j.Snapshot = snap
+	if j.Prepared {
+		j.SourceFingerprint = snapshot.Fingerprint(snap)
+	}
+	return nil
+}
+
+// putBlob uploads a blob to the coordinator unless it has it already.
+func (r *Remote) putBlob(store blob.Store, sha string) error {
+	url := "https://" + r.Addr + "/v1/blobs/" + sha
+	head, err := http.NewRequest(http.MethodHead, url, nil)
+	if err != nil {
+		return err
+	}
+	if res, err := r.http.Do(head); err == nil {
+		res.Body.Close()
+		if res.StatusCode == http.StatusOK {
+			return nil
+		}
+	}
+	f, err := store.Open(sha)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	put, err := http.NewRequest(http.MethodPut, url, f)
+	if err != nil {
+		return err
+	}
+	res, err := r.http.Do(put)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusCreated {
+		msg, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
+		return fmt.Errorf("coordinator refused blob %s: %s %s", sha[:10], res.Status, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}
+
+// Blob opens a blob of the coordinator's store: over HTTPS, or straight from a home it shares.
+func (c Client) Blob(sha string) (io.ReadCloser, error) {
+	if c.Remote == nil {
+		return blob.In(c.Paths.Root).Open(sha)
+	}
+	res, err := c.Remote.http.Get("https://" + c.Remote.Addr + "/v1/blobs/" + sha)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode != http.StatusOK {
+		res.Body.Close()
+		return nil, fmt.Errorf("blob %s: %s", sha[:10], res.Status)
+	}
+	return res.Body, nil
 }
 
 // prepareHere checks the cwd, runs a plugin job's Prepare and takes the source fingerprint on the submitting

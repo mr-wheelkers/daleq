@@ -1,0 +1,19 @@
+# daleq v1 issues
+
+Issues and feature requests found while dogfooding daleq v1 (`main`, e49e416)
+during Phase 4 development. One line per item.
+
+Status: `fixed in <commit>` · `recorded in IDEAS.md / PLAN.md` · `won't fix (why)`.
+
+| # | Item | Source | Status |
+|---|------|--------|--------|
+| 1 | `version`/`ping` can't tell builds apart (an old daemon looks like current main): add the VCS revision + dirty flag to `version`, `ping`, the daemon start log and `doctor`; doctor warns on a CLI/daemon build mismatch | Phase 4 session | fixed in aeea4a2 |
+| 2 | `startLocked` (internal/server/daemon.go) leases pool slots before `pickNodeLocked`; when no node is available it returns false without releasing them, so the slots stay busy | Phase 4 session | fixed in phase 4 (scheduler rewrite on `phase4-step2`; not touched on v1 to avoid conflicts) |
+| 3 | MCP tool results and `--json` HTML-escape `&&`, `<`, `>` (agents see `\u0026\u0026`) | inbox review | fixed in f90aed6 |
+| 4 | `daleq_wait` on a running job shows no output, so agents call `daleq_logs` just to see progress: include the last 5 lines as `tail` | inbox review | fixed in f90aed6 |
+| 5 | `daleq_submit` attaching to an earlier successful run only says `attached: true`; easy to mistake for a fresh result. `next` now says it is an earlier run, how old, and `force=true` | inbox review | fixed in f90aed6 |
+| 6 | Finding a failure above the 30-line tail needs paging through `daleq_logs`: add `grep` (MCP) / `--grep` (CLI), matching lines as `OFFSET: line` | inbox review | fixed in 8c36a61 |
+| 7 | MCP job summaries carry microsecond `submitted_at`/`started_at`/`finished_at` on every call: round to seconds, show `submitted_at` only while queued | inbox review | fixed in 701944e |
+| 8 | Piped commands hide failures: `go test … \| tail -30` succeeded when go test failed (job 20261106-213100-fdd6). Now pipefail by default (opt-out `pipefail:false` / `--no-pipefail`), SIGPIPE (141) hint, `warning` on a success whose tail has a failure line, tool description updated | Phase 4 session | fixed in fb9464a |
+| 9 | A failed job's tail is the end of a stack trace; the first failure (`--- FAIL`, `WARNING: DATA RACE`, `x_test.go:42:`) is above it. MCP results now have `highlights` (≤10 first failure lines above the tail, `OFFSET: line`) via daemon-side grep; supervisor-side caching recorded in IDEAS.md | Phase 4 session | fixed in 19fd1bf |
+| 10 | A failed job with 0 bytes of output reads as just "failed, exit 1": `next` now says there was no output and to check the command and cwd | Phase 4 session | fixed in 19fd1bf |

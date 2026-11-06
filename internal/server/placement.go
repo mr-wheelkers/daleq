@@ -134,7 +134,8 @@ func (d *Daemon) staticFit(n *nodeLoad, r model.Request) (fitKind, string) {
 	if r.Node != "" && r.Node != n.id {
 		return elsewhere, ""
 	}
-	away := r.HealSlot == nil && r.OriginHost != "" && info.Hostname != "" && !sameHost(info.Hostname, r.OriginHost)
+	movable := r.Snapshot != nil && !r.Here // its source can be checked out anywhere
+	away := !movable && r.HealSlot == nil && r.OriginHost != "" && info.Hostname != "" && !sameHost(info.Hostname, r.OriginHost)
 	if r.OS != "" && info.OS != "" && info.OS != r.OS {
 		return never, fmt.Sprintf("%s is %s, the job needs %s", n.id, info.OS, r.OS)
 	}
@@ -181,7 +182,11 @@ func (d *Daemon) staticFit(n *nodeLoad, r model.Request) (fitKind, string) {
 		}
 	}
 	if away {
-		return filesAway, fmt.Sprintf("%s could run it, but its files are on %s (submit it from %s)", n.id, r.OriginHost, n.id)
+		hint := "it is not in a git repository with a commit"
+		if r.Here {
+			hint = "it was submitted with --here"
+		}
+		return filesAway, fmt.Sprintf("%s could run it, but its files are on %s and %s", n.id, r.OriginHost, hint)
 	}
 	return fits, ""
 }

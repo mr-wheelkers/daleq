@@ -25,7 +25,7 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 	warn := func(format string, args ...any) { fmt.Fprintf(stdout, "warn  "+format+"\n", args...) }
 	bad := func(format string, args ...any) { failed++; fmt.Fprintf(stdout, "FAIL  "+format+"\n", args...) }
 
-	ok("daleq %s (schema %d)", server.Version, model.SchemaVersion)
+	ok("daleq %s", server.VersionLine(server.Version, model.SchemaVersion, server.Build()))
 	if p, err := exec.LookPath("daleq"); err != nil {
 		bad("daleq is not on PATH: the MCP server and the hook call `daleq` (scripts/install.sh, then add ~/.local/bin to PATH)")
 	} else {
@@ -62,10 +62,12 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 		bad("daemon: %v (log: %s)", err, cl.Paths.DaemonLog())
 		return 1, nil
 	}
-	if res.Version != server.Version {
-		warn("daemon runs %s, this binary is %s: stop it (kill $(cat %q)) to restart on the new one", res.Version, server.Version, cl.Paths.PIDFile())
+	daemon := server.VersionLine(res.Version, res.Schema, res.Build)
+	if mine := server.VersionLine(server.Version, model.SchemaVersion, server.Build()); daemon != mine {
+		warn("daemon runs %s, this binary is %s: a different build; stop it (kill $(cat %q)) to restart on this one",
+			daemon, mine, cl.Paths.PIDFile())
 	} else {
-		ok("daemon %s on %s", res.Version, cl.Paths.Socket())
+		ok("daemon %s on %s", daemon, cl.Paths.Socket())
 	}
 	if pr, err := cl.Call(server.Request{Op: server.OpPools}); err == nil {
 		for name, p := range pr.Pools {

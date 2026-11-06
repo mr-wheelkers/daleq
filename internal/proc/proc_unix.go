@@ -8,12 +8,38 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
 // Shell returns the command that runs cmd through the platform shell.
 func Shell(cmd string) *exec.Cmd { return exec.Command("/bin/sh", "-c", cmd) }
+
+// ShellPipefail is Shell with pipefail on when /bin/sh supports it (bash, zsh, dash 0.5.11+, busybox ash), so
+// `make test | tail -30` fails when make fails instead of taking tail's status. Without support it is Shell.
+func ShellPipefail(cmd string) *exec.Cmd {
+	if !pipefailOK() {
+		return Shell(cmd)
+	}
+	return exec.Command("/bin/sh", "-o", "pipefail", "-c", cmd)
+}
+
+// pipefailOK probes /bin/sh once: an sh without the option rejects -o pipefail, so true|true fails too.
+var pipefailOK = sync.OnceValue(func() bool {
+	code := func(script string) int {
+		err := exec.Command("/bin/sh", "-o", "pipefail", "-c", script).Run()
+		var ee *exec.ExitError
+		switch {
+		case err == nil:
+			return 0
+		case errors.As(err, &ee):
+			return ee.ExitCode()
+		}
+		return -1
+	}
+	return code("true | true") == 0 && code("false | true") == 1
+})
 
 // NewGroup makes c the leader of a new process group, so the whole tree can be signalled at once.
 func NewGroup(c *exec.Cmd) {

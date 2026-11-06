@@ -107,6 +107,11 @@ type Request struct {
 	// OriginHost is the submitting machine's hostname: without a snapshot, a job runs only where its files are.
 	OriginHost string `json:"origin_host,omitempty"`
 
+	// Snapshot of the job's source, so it can run on a machine that does not have its files; Here pins it to the
+	// submitting machine instead.
+	Snapshot *Snapshot `json:"snapshot,omitempty"`
+	Here     bool      `json:"here,omitempty"`
+
 	// Placement (PLAN phase 4). Plugins add their own in Prepare (iOS: darwin + ios-sim).
 	OS       string   `json:"os,omitempty"`        // e.g. darwin, linux, windows
 	Arch     string   `json:"arch,omitempty"`      // e.g. arm64, amd64
@@ -247,4 +252,29 @@ type NotifyState struct {
 	DoneAt   *time.Time `json:"done_at,omitempty"`
 	GaveUp   bool       `json:"gave_up,omitempty"`
 	Error    string     `json:"error,omitempty"`
+}
+
+// Snapshot is a job's source as git can rebuild it elsewhere: a commit, the commits the remote does not have (a
+// bundle blob), and the uncommitted changes including untracked files (a patch blob).
+type Snapshot struct {
+	Remote string `json:"remote,omitempty"` // fetch URL of the repository's remote, if any
+	Head   string `json:"head"`             // commit sha
+	Bundle string `json:"bundle,omitempty"` // blob: commits not on the remote (all of them without one)
+	Patch  string `json:"patch,omitempty"`  // blob: binary diff of the work tree against Head
+	Rel    string `json:"rel"`              // the cwd relative to the repository's top, with forward slashes
+	Size   int64  `json:"size,omitempty"`   // bytes of bundle + patch
+}
+
+// Blobs lists the blobs a snapshot needs.
+func (s *Snapshot) Blobs() []string {
+	var out []string
+	if s == nil {
+		return out
+	}
+	for _, b := range []string{s.Bundle, s.Patch} {
+		if b != "" {
+			out = append(out, b)
+		}
+	}
+	return out
 }

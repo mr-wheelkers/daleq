@@ -104,6 +104,70 @@ func newSession(t *testing.T, cl client.Client) *session {
 	return &session{t: t, in: inW, out: bufio.NewScanner(outR)}
 }
 
+func TestAsTextKeepsShellCharacters(t *testing.T) {
+	text, err := asText(summary{Cmd: "a && b > c <d>"})
+	if err != nil || !strings.Contains(text, `"cmd": "a && b > c <d>"`) {
+		t.Fatalf("%v %s", err, text)
+	}
+}
+
+func TestPipelinesFailWithPipefail(t *testing.T) {
+	cl := startDaemon(t)
+	s := newSession(t, cl)
+	dir := t.TempDir()
+	run := func(args map[string]any) map[string]any {
+		t.Helper()
+		args["cwd"], args["wait_sec"], args["key"] = dir, 10, "-"
+		out, isErr := s.tool("daleq_submit", args)
+		if isErr {
+			t.Fatalf("%v", out)
+		}
+		return out
+	}
+	if out := run(map[string]any{"cmd": "sh -c 'echo --- FAIL: TestX; exit 3' 2>&1 | tail -5"}); out["state"] != "failed" || out["exit_code"].(float64) != 3 {
+		t.Fatalf("a failing command piped into tail must fail the job: %v", out)
+	}
+	out := run(map[string]any{"cmd": "sh -c 'echo --- FAIL: TestX; exit 3' 2>&1 | tail -5", "pipefail": false})
+	if out["state"] != "succeeded" || !strings.Contains(out["warning"].(string), "--- FAIL") {
+		t.Fatalf("pipefail=false: tail's status, with a warning about the FAIL line: %v", out)
+	}
+	if out := run(map[string]any{"cmd": "echo all fine | cat"}); out["state"] != "succeeded" || out["warning"] != nil {
+		t.Fatalf("%v", out)
+	}
+	out = run(map[string]any{"cmd": "yes | head -1"})
+	if out["state"] != "failed" || !strings.Contains(out["next"].(string), "SIGPIPE") {
+		t.Fatalf("yes | head under pipefail: %v", out)
+	}
+}
+
+func TestFailedJobHighlights(t *testing.T) {
+	cl := startDaemon(t)
+	s := newSession(t, cl)
+	dir := t.TempDir()
+	run := func(cmd string) map[string]any {
+		t.Helper()
+		out, isErr := s.tool("daleq_submit", map[string]any{"cmd": cmd, "cwd": dir, "wait_sec": 10, "key": "-"})
+		if isErr || out["state"] != "failed" {
+			t.Fatalf("%v", out)
+		}
+		return out
+	}
+	// The first failure is 50 lines above the end: it is not in the tail, so highlights show it.
+	out := run(`echo "=== RUN TestX"; echo "--- FAIL: TestX (0.01s)"; echo "    x_test.go:42: got 1, want 2"; ` +
+		`for i in $(seq 50); do echo "  goroutine frame $i"; done; exit 1`)
+	h, _ := out["highlights"].([]any)
+	if len(h) != 2 || h[0] != "14: --- FAIL: TestX (0.01s)" || h[1] != "38:     x_test.go:42: got 1, want 2" {
+		t.Fatalf("highlights %q", h)
+	}
+	// A failure already in the tail is not repeated.
+	if out := run(`echo "--- FAIL: TestY"; exit 1`); out["highlights"] != nil || out["tail"] != "--- FAIL: TestY" {
+		t.Fatalf("%v", out)
+	}
+	if out := run(`exit 2`); !strings.Contains(out["next"].(string), "no output") {
+		t.Fatalf("%v", out)
+	}
+}
+
 func TestMCPFlow(t *testing.T) {
 	cl := startDaemon(t)
 	s := newSession(t, cl)
@@ -126,14 +190,24 @@ func TestMCPFlow(t *testing.T) {
 	if done["state"] != "succeeded" || done["tail"] != "one\ntwo" || done["finished_at"] == nil || done["exit_code"].(float64) != 0 {
 		t.Fatalf("%v", done)
 	}
+	if done["submitted_at"] != nil || strings.Contains(done["finished_at"].(string), ".") {
+		t.Fatalf("finished jobs show whole-second times and no submitted_at: %v", done)
+	}
+	g, _ := s.tool("daleq_logs", map[string]any{"ref": done["id"], "grep": "^tw"})
+	if g["text"] != "4: two\n" || g["matches"].(float64) != 1 || g["more"] != false {
+		t.Fatalf("grep: %v", g)
+	}
+	if bad, isErr := s.tool("daleq_logs", map[string]any{"ref": done["id"], "grep": "("}); !isErr || !strings.Contains(bad["error"].(string), "grep") {
+		t.Fatalf("a bad regexp should be an error: %v", bad)
+	}
 	again, _ := s.tool("daleq_submit", map[string]any{"cmd": "echo one; echo two", "cwd": dir})
-	if again["attached"] != true || again["id"] != done["id"] {
+	if again["attached"] != true || again["id"] != done["id"] || !strings.Contains(again["next"].(string), "earlier run") {
 		t.Fatalf("resubmit should attach: %v", again)
 	}
 
 	long, _ := s.tool("daleq_submit", map[string]any{"cmd": "echo started; sleep 30", "cwd": dir})
 	w, _ := s.tool("daleq_wait", map[string]any{"ref": long["id"], "max_seconds": 1})
-	if w["state"] != "running" || !strings.Contains(w["next"].(string), "daleq_wait") {
+	if w["state"] != "running" || !strings.Contains(w["next"].(string), "daleq_wait") || w["tail"] != "started" {
 		t.Fatalf("%v", w)
 	}
 	logs, _ := s.tool("daleq_logs", map[string]any{"ref": long["id"]})

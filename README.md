@@ -18,7 +18,7 @@ agent to daleq.
 ## How it works
 
 ```
- agents ── MCP / CLI ──▶ daleq daemon ── starts ──▶ daleq supervise <id> ──▶ sh -c CMD (own process group)
+ agents ── MCP / CLI ──▶ daleq daemon ── starts ──▶ daleq supervise <id> ──▶ sh -o pipefail -c CMD (own process group)
             unix socket   queue, pools,             one per job, detached:      stdin=/dev/null, CI=true
                           locks, keys               watchdogs, output.log,
                                                     status.json
@@ -48,6 +48,13 @@ agent to daleq.
   Higher `priority` runs first, and queued jobs gain one point per 5 minutes, so nothing starves. Small CPU jobs
   back-fill around a big one until it has waited 10 minutes; after that the pool drains for it. Named `locks`
   (`exclusive` or `shared`) keep, e.g., two `npm install`s out of the same `node_modules`.
+- **Pipelines fail when any part fails.** Commands run under `sh -o pipefail` where `/bin/sh` supports it (bash,
+  zsh, dash 0.5.11+, busybox), so `go test ./... 2>&1 | tail -30` fails when go test does; agents write `| tail`
+  all the time. A reader that quits early (`| head`, `| grep -q`) can then fail the job with exit 141 (SIGPIPE).
+  `pipefail: false` (`--no-pipefail`, or `DALEQ_PIPEFAIL=0` in the job's env) restores plain sh. On Windows,
+  cmd.exe has no pipefail. When a job succeeds but its tail has a failure line (`--- FAIL`, `panic:`, `npm ERR!`,
+  `error:`), the MCP result carries a `warning`; when one fails, it carries `highlights`, the first such lines above
+  the tail (up to 10, as `OFFSET: line`), so the first error shows even under a long stack trace.
 - **Watchdogs** (in the supervisor):
   - Wall clock: default 30 min, capped at 6 h.
   - Idle output: no output for 10 min means hung.
@@ -82,6 +89,11 @@ that dies takes its command tree with it. The process-tree and supervisor tests,
 scripts/install.sh            # builds daleq into ~/.local/bin (PREFIX=… to change); re-run to update
 ```
 
+`daleq version` prints the version, the protocol schema and the build: the git revision the binary was built
+from, with `-dirty` for uncommitted changes (`unknown` under `go run`). `daleq ping` shows the same for the
+running daemon, and `daleq doctor` warns when the daemon is a different build than the CLI. Two dirty builds of
+the same revision look alike; re-run `scripts/install.sh`, which restarts the daemon, when in doubt.
+
 As a Claude Code plugin: this repository is a plugin and a one-plugin marketplace. Run `/plugin marketplace add
 mr-wheelkers/daleq`, then `/plugin install daleq@daleq`, then `/daleq-setup`.
 The plugin brings:
@@ -103,7 +115,7 @@ daleq submit [flags] -- CMD...      # prints the id; --wait / --until-ready to b
 daleq status [REF] [--json]          # REF = id, key, or a unique part of an id
 daleq list [--all] [--limit N]
 daleq wait REF [--max-wait SEC] [--until-ready]
-daleq logs REF [--tail N | --offset N] [--follow]
+daleq logs REF [--tail N | --offset N] [--follow]   # --grep RE: only matching lines, as OFFSET: line
 daleq cancel REF
 daleq top [--once] [--every SEC] [--recent N]   # live panel: nodes, running/queued jobs, pools, recent outcomes
 daleq lease POOL [--wait SEC]        # take a device for yourself (below); daleq release ID gives it back
@@ -248,8 +260,13 @@ daleq cluster backup-ca DIR                     # keep the CA key safe (needed t
 - **Clear refusals.** A job no node could ever run fails at once with the reason: impossible in this cluster
   (`xcode cannot exist on linux`), or something to install on a named node (`install go>=1.24 on linux-box (it
   has go 1.23.2)`). A job that only has to wait says why in `status`, `wait`, MCP (`waiting`) and `daleq top`.
-- **Where files are.** For now a job runs on the machine it was submitted from (or one sharing its files), so its
-  working directory is there; snapshot checkouts that move a job's code to another machine are next (PLAN.md).
+- **Snapshots: code travels with the job.** In a cluster, a job submitted from a git work tree carries a snapshot
+  of it, so any node can run it: the commit, a git bundle of the commits the remote does not have yet, and a
+  binary patch of everything uncommitted, untracked files included (ignored ones are not). It is built in a
+  throwaway index, so your repository, index and stash are never touched. A node on another machine keeps one
+  repository cache per source, fetches only what it lacks, checks the job out in a worktree of its own and runs it
+  at the same relative directory; the worktree goes when the job ends. On the machine it came from a job runs in
+  place. `--here` (MCP `here`) keeps a job on its own machine; jobs outside git always stay there.
 - **Output.** A node on another machine ships output to the coordinator in chunks by offset, and the plugin
   result with the outcome; the coordinator keeps a copy under the same log cap, so `logs`, `wait` and `status`
   work from any machine. A node that goes quiet past `lease_sec` loses its running jobs (`orphaned`), exactly as
