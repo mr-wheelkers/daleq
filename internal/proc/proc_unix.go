@@ -16,19 +16,35 @@ import (
 // Shell returns the command that runs cmd through the platform shell.
 func Shell(cmd string) *exec.Cmd { return exec.Command("/bin/sh", "-c", cmd) }
 
-// ShellPipefail is Shell with pipefail on when /bin/sh supports it (bash, zsh, dash 0.5.11+, busybox ash), so
-// `make test | tail -30` fails when make fails instead of taking tail's status. Without support it is Shell.
+// ShellPipefail runs cmd with pipefail on, so `make test | tail -30` fails when make fails instead of taking
+// tail's status. It uses /bin/sh when that supports pipefail (macOS, bash, zsh, dash 0.5.11+, busybox ash), else
+// bash (Debian and Ubuntu's dash has no pipefail), else plain Shell.
 func ShellPipefail(cmd string) *exec.Cmd {
-	if !pipefailOK() {
+	sh := PipefailShell()
+	if sh == "" {
 		return Shell(cmd)
 	}
-	return exec.Command("/bin/sh", "-o", "pipefail", "-c", cmd)
+	return exec.Command(sh, "-o", "pipefail", "-c", cmd)
 }
 
-// pipefailOK probes /bin/sh once: an sh without the option rejects -o pipefail, so true|true fails too.
-var pipefailOK = sync.OnceValue(func() bool {
+// PipefailShell is the shell ShellPipefail uses, or "" when none here supports pipefail. Probed once.
+var PipefailShell = sync.OnceValue(func() string {
+	candidates := []string{"/bin/sh", "/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"}
+	if p, err := exec.LookPath("bash"); err == nil {
+		candidates = append(candidates, p)
+	}
+	for _, sh := range candidates {
+		if pipefailWorks(sh) {
+			return sh
+		}
+	}
+	return ""
+})
+
+// pipefailWorks reports whether sh takes -o pipefail: a shell without the option rejects it, so true|true fails too.
+func pipefailWorks(sh string) bool {
 	code := func(script string) int {
-		err := exec.Command("/bin/sh", "-o", "pipefail", "-c", script).Run()
+		err := exec.Command(sh, "-o", "pipefail", "-c", script).Run()
 		var ee *exec.ExitError
 		switch {
 		case err == nil:
@@ -39,7 +55,7 @@ var pipefailOK = sync.OnceValue(func() bool {
 		return -1
 	}
 	return code("true | true") == 0 && code("false | true") == 1
-})
+}
 
 // NewGroup makes c the leader of a new process group, so the whole tree can be signalled at once.
 func NewGroup(c *exec.Cmd) {
