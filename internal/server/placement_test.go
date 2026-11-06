@@ -3,11 +3,16 @@
 package server
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/blob"
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/snapshot"
 )
 
 // twoNodes is a coordinator without a node of its own and two own-home nodes with the given infos, syncing.
@@ -159,5 +164,75 @@ func TestPreparedElsewhereSkipsLocalChecks(t *testing.T) {
 	}
 	if _, err := d.Submit(model.Request{Cmd: "true", Cwd: "/no/such/dir/on/the/coordinator", Key: "-"}); err == nil {
 		t.Fatal("an unprepared request with a missing cwd was accepted")
+	}
+}
+
+// gitRepoWithUntracked makes a repository with one commit and an untracked file, and returns its path.
+func gitRepoWithUntracked(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, args := range [][]string{
+		{"git", "init", "-q"},
+		{"sh", "-c", "echo committed > a.txt && git add a.txt"},
+		{"git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "one"},
+		{"sh", "-c", "echo untracked > new.txt"},
+	} {
+		c := exec.Command(args[0], args[1:]...)
+		c.Dir = dir
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %v %s", args, err, out)
+		}
+	}
+	return dir
+}
+
+// A job whose files are on another machine runs on a node there in a checkout of its snapshot.
+func TestSnapshotJobRunsOnAnotherMachine(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	d, _ := coordinatorOnly(t, Config{})
+	far := ownHomeNode(t, d, "far")
+	far.Info = linuxNode("far", 4, nil)
+	far.Info.Hostname = "far-host"
+	stop := make(chan struct{})
+	defer close(stop)
+	go far.Run(stop)
+
+	repo := gitRepoWithUntracked(t)
+	snap, err := snapshot.Take(repo, blob.In(d.Paths.Root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := model.Request{Cmd: "cat a.txt new.txt; pwd", Cwd: repo, Key: "-", Snapshot: snap, OriginHost: "near-host"}
+	v, err := d.Submit(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v = waitDone(t, d, v.ID)
+	if v.State != model.Succeeded || v.Node != "far" {
+		t.Fatalf("%s on %q: %s\n%s", v.State, v.Node, v.KillReason, v.Tail)
+	}
+	if !strings.Contains(v.Tail, "committed") || !strings.Contains(v.Tail, "untracked") ||
+		!strings.Contains(v.Tail, filepath.Join(far.Paths.Root, "work")) || !strings.Contains(v.Tail, "checked out") {
+		t.Fatalf("not run in a checkout of the snapshot:\n%s", v.Tail)
+	}
+	waitFor(t, "worktree removed", func() bool {
+		_, err := os.Stat(filepath.Join(far.Paths.Root, "work", v.ID))
+		return os.IsNotExist(err)
+	})
+
+	// The same job with --here cannot go there.
+	r.Here = true
+	if _, err := d.Submit(r); err == nil || !strings.Contains(err.Error(), "--here") {
+		t.Fatalf("--here job: %v", err)
+	}
+	// A snapshot whose commit is nowhere fails with the reason.
+	bad := *snap
+	bad.Head, bad.Bundle, bad.Remote = strings.Repeat("ab", 20), "", ""
+	r.Here, r.Snapshot = false, &bad
+	v, _ = d.Submit(r)
+	if v = waitDone(t, d, v.ID); v.State != model.Failed || !strings.Contains(v.KillReason, "checkout") {
+		t.Fatalf("%s %q", v.State, v.KillReason)
 	}
 }

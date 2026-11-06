@@ -45,6 +45,7 @@ const usage = `daleq — run long commands for agents without blocking them
       --env K=V           repeatable
       --needs CAP[>=VER]  capability on the machine, repeatable (e.g. go>=1.23, docker, xcode)
       --os OS  --arch ARCH  --node NODE  --tag TAG  --memory MB    where it may run
+      --here              run on this machine only (no snapshot of the source for another machine)
       --resource POOL[:N] lease N slots of a plugin's pool (daleq pools lists them)
       --notify CMD        run when the job ends (env DALEQ_ID, DALEQ_STATE, DALEQ_EXIT, …), retried with backoff;
                           "claude" = resume --session headlessly with a one-line report
@@ -358,6 +359,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	fs.StringVar(&r.Arch, "arch", "", "")
 	fs.StringVar(&r.Node, "node", "", "")
 	fs.IntVar(&r.MemoryMB, "memory", 0, "")
+	fs.BoolVar(&r.Here, "here", false, "")
 	wait := fs.Bool("wait", false, "")
 	untilReady := fs.Bool("until-ready", false, "")
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")

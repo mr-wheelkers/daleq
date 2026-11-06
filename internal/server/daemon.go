@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/blob"
 	"github.com/mr-wheelkers/daleq/internal/capability"
 	"github.com/mr-wheelkers/daleq/internal/fingerprint"
 	"github.com/mr-wheelkers/daleq/internal/model"
@@ -340,6 +341,11 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	if err := d.checkResourcesLocked(r); err != nil {
 		return model.View{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
 	}
+	for _, sha := range r.Snapshot.Blobs() {
+		if !blob.Valid(sha) || !blob.In(d.Paths.Root).Has(sha) {
+			return model.View{}, fmt.Errorf("%w: snapshot blob %s is not on the coordinator (upload it first)", ErrBadRequest, sha)
+		}
+	}
 	if err := d.placementCheckLocked(r); err != nil {
 		return model.View{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
 	}
@@ -442,7 +448,11 @@ func (d *Daemon) startLocked(j *model.Job, node string, now time.Time) {
 	j.AddEvent(now, "assigned to node %s", node)
 	// On disk before the node gets it: a crash right after must not run the command twice (it ends orphaned).
 	d.saveLocked(j)
-	d.starts[j.ID] = StartOrder{ID: j.ID, Spec: spec}
+	o := StartOrder{ID: j.ID, Spec: spec}
+	if r.Snapshot != nil && !r.Here {
+		o.Snapshot, o.OriginHost = r.Snapshot, r.OriginHost
+	}
+	d.starts[j.ID] = o
 	d.notifyLocked()
 }
 
@@ -696,6 +706,15 @@ func (d *Daemon) Prune() []string {
 		}
 	}
 	sort.Strings(removed)
+	if len(removed) > 0 { // and the blobs no remaining job needs (an hour's grace for submits in flight)
+		keep := map[string]bool{}
+		for _, j := range d.jobs {
+			for _, sha := range j.Request.Snapshot.Blobs() {
+				keep[sha] = true
+			}
+		}
+		blob.In(d.Paths.Root).GC(keep, time.Hour)
+	}
 	return removed
 }
 

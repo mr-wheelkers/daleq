@@ -1,0 +1,256 @@
+// Package snapshot moves a job's source to another machine with git (PLAN phase 4, step 3).
+//
+// Take, on the submitting machine, records the commit, a bundle of the commits the remote does not have, and a
+// binary patch of the work tree against that commit, untracked non-ignored files included. The patch is built in
+// a temporary index (GIT_INDEX_FILE), so the user's repository, index and stash are never touched.
+//
+// Checkout, on the node, keeps one bare repository per source under <home>/repos, fetches the remote only when
+// the commit is missing, applies the bundle, adds a detached worktree per job and applies the patch.
+package snapshot
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/mr-wheelkers/daleq/internal/blob"
+	"github.com/mr-wheelkers/daleq/internal/model"
+)
+
+// gitEnv keeps git quiet and non-interactive.
+func gitEnv(extra ...string) []string {
+	return append(append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=",
+		"LC_ALL=C"), extra...)
+}
+
+func git(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
+	c := exec.CommandContext(ctx, "git", append([]string{"-C", dir, "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"}, args...)...)
+	c.Env = env
+	var stderr bytes.Buffer
+	c.Stderr = &stderr
+	out, err := c.Output()
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if len(msg) > 400 {
+			msg = msg[:400] + "…"
+		}
+		return out, fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, msg)
+	}
+	return out, nil
+}
+
+// ErrNotGit means the directory is not in a git work tree with a commit: the job can only run where it is.
+var ErrNotGit = errors.New("not in a git repository with a commit")
+
+// Take snapshots the git work tree containing dir and stores its blobs. It returns ErrNotGit outside git.
+func Take(dir string, store blob.Store) (*model.Snapshot, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	env := gitEnv()
+	top, err := git(ctx, dir, env, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return nil, ErrNotGit
+	}
+	root := strings.TrimSpace(string(top))
+	head, err := git(ctx, root, env, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+	if err != nil {
+		return nil, ErrNotGit
+	}
+	snap := &model.Snapshot{Head: strings.TrimSpace(string(head))}
+	if abs, err := filepath.Abs(dir); err == nil {
+		if real, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = real
+		}
+		realRoot := root
+		if r, err := filepath.EvalSymlinks(root); err == nil {
+			realRoot = r
+		}
+		if rel, err := filepath.Rel(realRoot, abs); err == nil && !strings.HasPrefix(rel, "..") {
+			snap.Rel = filepath.ToSlash(rel)
+		}
+	}
+	if snap.Rel == "" {
+		snap.Rel = "."
+	}
+	if remote, err := git(ctx, root, env, "config", "--get", "remote.origin.url"); err == nil {
+		snap.Remote = strings.TrimSpace(string(remote))
+	}
+
+	tmp, err := os.MkdirTemp("", "daleq-snap-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmp)
+
+	// Commits the remote does not have (as far as this clone knows); all of them without a remote.
+	onRemote := false
+	if snap.Remote != "" {
+		if out, err := git(ctx, root, env, "branch", "-r", "--contains", snap.Head); err == nil && len(bytes.TrimSpace(out)) > 0 {
+			onRemote = true
+		}
+	}
+	if !onRemote {
+		bundle := filepath.Join(tmp, "head.bundle")
+		args := []string{"bundle", "create", "-q", bundle, "HEAD"}
+		if snap.Remote != "" {
+			args = append(args, "--not", "--remotes")
+		}
+		if _, err := git(ctx, root, env, args...); err == nil {
+			sha, n, err := store.PutFile(bundle)
+			if err != nil {
+				return nil, err
+			}
+			snap.Bundle, snap.Size = sha, snap.Size+n
+		} else if !strings.Contains(err.Error(), "empty bundle") {
+			return nil, err
+		}
+	}
+
+	// The work tree against HEAD, untracked files included, through a throwaway index.
+	index := filepath.Join(tmp, "index")
+	ienv := gitEnv("GIT_INDEX_FILE=" + index)
+	if _, err := git(ctx, root, ienv, "read-tree", "HEAD"); err != nil {
+		return nil, err
+	}
+	if _, err := git(ctx, root, ienv, "add", "-A", "--", "."); err != nil {
+		return nil, err
+	}
+	patch, err := git(ctx, root, ienv, "diff", "--cached", "--binary", "--no-ext-diff", "--no-color", "--full-index", "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	if len(patch) > 0 {
+		sha, n, err := store.Put(bytes.NewReader(patch), "")
+		if err != nil {
+			return nil, err
+		}
+		snap.Patch, snap.Size = sha, snap.Size+n
+	}
+	return snap, nil
+}
+
+// Fingerprint is a snapshot's source fingerprint: the commit plus the patch.
+func Fingerprint(s *model.Snapshot) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "head %s\npatch %s\n", s.Head, s.Patch)
+	return hex.EncodeToString(h.Sum(nil))[:24]
+}
+
+// Fetch gets a blob the node does not have yet.
+type Fetch func(sha string) (io.ReadCloser, error)
+
+// Checkout materialises a snapshot for a job on this node and returns the job's working directory. home is the
+// node's daleq home; logf notes what it does in the job's output.
+func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store blob.Store, fetch Fetch, logf func(string, ...any)) (string, error) {
+	key := s.Remote
+	if key == "" {
+		key = "bundle:" + s.Head // no remote: a repository per root commit would be nicer; this is safe
+		if s.Bundle != "" {
+			key = "bundle-repo"
+		}
+	}
+	sum := sha256.Sum256([]byte(key))
+	repo := filepath.Join(home, "repos", hex.EncodeToString(sum[:8])+".git")
+	env := gitEnv()
+	if _, err := os.Stat(repo); err != nil {
+		if err := os.MkdirAll(filepath.Dir(repo), 0o755); err != nil {
+			return "", err
+		}
+		if _, err := git(ctx, filepath.Dir(repo), env, "init", "-q", "--bare", repo); err != nil {
+			return "", err
+		}
+	}
+	have := func() bool {
+		_, err := git(ctx, repo, env, "cat-file", "-e", s.Head+"^{commit}")
+		return err == nil
+	}
+	if s.Bundle != "" && !have() {
+		path, err := ensureBlob(store, fetch, s.Bundle)
+		if err != nil {
+			return "", fmt.Errorf("bundle: %w", err)
+		}
+		if s.Remote != "" { // the bundle builds on remote commits: fetch those first
+			if _, err := git(ctx, repo, env, "fetch", "-q", s.Remote, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+				logf("could not fetch %s (%v); trying the bundle alone", s.Remote, err)
+			}
+		}
+		if _, err := git(ctx, repo, env, "fetch", "-q", path, "HEAD:refs/daleq/"+jobID); err != nil {
+			return "", err
+		}
+	}
+	if !have() && s.Remote != "" {
+		logf("fetching %s", s.Remote)
+		if _, err := git(ctx, repo, env, "fetch", "-q", s.Remote, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+			return "", err
+		}
+	}
+	if !have() {
+		return "", fmt.Errorf("commit %s is not in the remote or the bundle (push it, or submit with --here)", short(s.Head))
+	}
+	wt := filepath.Join(home, "work", jobID)
+	os.RemoveAll(wt)
+	if _, err := git(ctx, repo, env, "worktree", "add", "-q", "--detach", "--force", wt, s.Head); err != nil {
+		return "", err
+	}
+	if s.Patch != "" {
+		path, err := ensureBlob(store, fetch, s.Patch)
+		if err != nil {
+			return "", fmt.Errorf("patch: %w", err)
+		}
+		if _, err := git(ctx, wt, env, "apply", "--binary", "--whitespace=nowarn", path); err != nil {
+			return "", err
+		}
+	}
+	logf("checked out %s%s in %s", short(s.Head), map[bool]string{true: " + local changes", false: ""}[s.Patch != ""], wt)
+	return filepath.Join(wt, filepath.FromSlash(s.Rel)), nil
+}
+
+// Remove deletes a job's worktree (the repository cache stays).
+func Remove(home, jobID string) {
+	wt := filepath.Join(home, "work", jobID)
+	if _, err := os.Stat(wt); err != nil {
+		return
+	}
+	os.RemoveAll(wt)
+	repos, _ := filepath.Glob(filepath.Join(home, "repos", "*.git"))
+	for _, r := range repos {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_, _ = git(ctx, r, gitEnv(), "worktree", "prune")
+		_, _ = git(ctx, r, gitEnv(), "update-ref", "-d", "refs/daleq/"+jobID)
+		cancel()
+	}
+}
+
+func ensureBlob(store blob.Store, fetch Fetch, sha string) (string, error) {
+	if store.Has(sha) {
+		return store.Path(sha), nil
+	}
+	if fetch == nil {
+		return "", fmt.Errorf("blob %s is not here and cannot be fetched", short(sha))
+	}
+	rc, err := fetch(sha)
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+	if _, _, err := store.Put(rc, sha); err != nil {
+		return "", err
+	}
+	return store.Path(sha), nil
+}
+
+func short(sha string) string {
+	if len(sha) > 10 {
+		return sha[:10]
+	}
+	return sha
+}

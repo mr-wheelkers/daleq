@@ -200,6 +200,7 @@ func tools() []any {
 				"node":      str("Run only on this node"),
 				"tags":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Node tags the job needs (set in a node's config.json)"},
 				"memory_mb": num("Memory the job needs; a node is not overbooked"),
+				"here":      boolean("In a cluster: run on this machine only, with no snapshot of the source sent to another machine"),
 				"resources": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "integer", "minimum": 1},
 					"description": "Slots of plugin resource pools to lease while running, e.g. {\"sim\": 1} (daleq pools lists them); plugin jobs usually fill this in themselves"},
 				"env":      map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Extra environment variables"},

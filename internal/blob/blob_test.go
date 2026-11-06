@@ -1,0 +1,31 @@
+package blob
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPutOpenGC(t *testing.T) {
+	s := Store{Root: t.TempDir()}
+	sha, n, err := s.Put(strings.NewReader("hello"), "")
+	if err != nil || n != 5 || !s.Has(sha) {
+		t.Fatalf("%s %d %v", sha, n, err)
+	}
+	if _, _, err := s.Put(strings.NewReader("hello"), sha); err != nil {
+		t.Fatalf("same content again: %v", err)
+	}
+	if _, _, err := s.Put(strings.NewReader("other"), sha); err != ErrMismatch {
+		t.Fatalf("mismatch: %v", err)
+	}
+	other, _, _ := s.Put(strings.NewReader("other"), "")
+	if got := s.GC(map[string]bool{sha: true}, time.Hour); got != 0 {
+		t.Fatalf("young blobs collected: %d", got)
+	}
+	if got := s.GC(map[string]bool{sha: true}, 0); got != 1 || s.Has(other) || !s.Has(sha) {
+		t.Fatalf("gc removed %d; other %v, kept %v", got, s.Has(other), s.Has(sha))
+	}
+	if s.Has("../etc/passwd") || Valid("ABC") {
+		t.Fatal("bad names accepted")
+	}
+}

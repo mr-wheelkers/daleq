@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/blob"
 	"github.com/mr-wheelkers/daleq/internal/cluster"
 	"github.com/mr-wheelkers/daleq/internal/model"
 )
@@ -40,6 +41,7 @@ func (d *Daemon) ServeHTTPS(addr string, cfg *tls.Config) (net.Listener, error) 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/join", d.httpJoin)
 	mux.HandleFunc("/v1/rpc", d.httpRPC)
+	mux.HandleFunc("/v1/blobs/", d.httpBlob)
 	srv := &http.Server{Handler: mux, TLSConfig: cfg, ReadHeaderTimeout: 10 * time.Second,
 		// Long polls (wait, lease) last up to 120 s; leave room for them and for big log chunks.
 		WriteTimeout: 3 * time.Minute, IdleTimeout: 2 * time.Minute,
@@ -84,6 +86,48 @@ func (d *Daemon) httpJoin(w http.ResponseWriter, r *http.Request) {
 	}
 	d.Logf("node %s joined the cluster from %s", req.NodeID, r.RemoteAddr)
 	writeJSON(w, http.StatusOK, res)
+}
+
+// maxBlobBytes bounds one uploaded blob.
+const maxBlobBytes = 4 << 30
+
+// httpBlob serves the coordinator's blob store to cluster members: HEAD (do you have it?), GET and PUT. A PUT
+// is checked against its name, so a blob can never be stored under the wrong hash.
+func (d *Daemon) httpBlob(w http.ResponseWriter, r *http.Request) {
+	node := cluster.PeerNode(r.TLS)
+	if node == "" || cluster.Denied(d.Paths, node) {
+		http.Error(w, "a cluster certificate is required", http.StatusUnauthorized)
+		return
+	}
+	sha := strings.TrimPrefix(r.URL.Path, "/v1/blobs/")
+	if !blob.Valid(sha) {
+		http.Error(w, "bad blob name", http.StatusBadRequest)
+		return
+	}
+	store := blob.In(d.Paths.Root)
+	switch r.Method {
+	case http.MethodHead:
+		if !store.Has(sha) {
+			w.WriteHeader(http.StatusNotFound)
+		}
+	case http.MethodGet:
+		f, err := store.Open(sha)
+		if err != nil {
+			http.Error(w, "no such blob", http.StatusNotFound)
+			return
+		}
+		defer f.Close()
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = io.Copy(w, f)
+	case http.MethodPut:
+		if _, _, err := store.Put(io.LimitReader(r.Body, maxBlobBytes), sha); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+	default:
+		http.Error(w, "HEAD, GET or PUT", http.StatusMethodNotAllowed)
+	}
 }
 
 func (d *Daemon) httpRPC(w http.ResponseWriter, r *http.Request) {
