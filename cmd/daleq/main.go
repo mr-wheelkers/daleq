@@ -548,6 +548,7 @@ func cancel(cl client.Client, args []string, stdout io.Writer) (int, error) {
 func printJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false) // commands and output are full of &&, < and >
 	return enc.Encode(v)
 }
 

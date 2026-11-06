@@ -300,12 +300,42 @@ func summarize(v model.View) summary {
 	default:
 		s.Next = "see tail / kill_reason; daleq_logs for the full output"
 	}
+	if v.Attached {
+		// The command did not run now: say so, so a stale result is never mistaken for a fresh one.
+		if v.FinishedAt != nil {
+			s.Next = strings.TrimPrefix(s.Next+"; ", "; ") + fmt.Sprintf("this is an earlier run of the same command in the same tree, finished %s ago; force=true runs it again",
+				time.Since(*v.FinishedAt).Round(time.Second))
+		} else {
+			s.Next = "the same command was already " + string(v.State) + "; attached to it. " + s.Next
+		}
+	}
 	return s
 }
 
+// asText renders a tool result. No HTML escaping: commands and output are full of &&, <, > and ->, which
+// would otherwise reach the agent as \u0026\u0026 and \u003c.
 func asText(v any) (string, error) {
-	data, err := json.MarshalIndent(v, "", " ")
-	return string(data), err
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", " ")
+	err := enc.Encode(v)
+	return strings.TrimSuffix(b.String(), "\n"), err
+}
+
+// runningTail is how many output lines wait and status show for a job that is still running.
+const runningTail = 5
+
+// jobText renders one job for wait/status/submit/cancel. A running job gets its last few output lines as tail,
+// so an agent can see how far it got without a daleq_logs call.
+func jobText(cl client.Client, v model.View) (string, error) {
+	s := summarize(v)
+	if v.State.Active() && v.State != model.Queued && s.Tail == "" && v.LogSize > 0 {
+		if res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: v.ID, TailLines: runningTail}); err == nil && res.Logs != nil {
+			s.Tail = strings.TrimRight(res.Logs.Text, "\n")
+		}
+	}
+	return asText(s)
 }
 
 func call(cl client.Client, leases *held, name string, raw json.RawMessage) (string, error) {
@@ -361,25 +391,25 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 			v = *w.Job
 			v.Attached = attached
 		}
-		return asText(summarize(v))
+		return jobText(cl, v)
 	case "daleq_wait":
 		res, err := cl.Call(server.Request{Op: server.OpWait, Ref: a.Ref, MaxWaitSec: bounded(a.MaxSeconds, 60), UntilReady: a.UntilReady})
 		if err != nil {
 			return "", err
 		}
-		return asText(summarize(*res.Job))
+		return jobText(cl, *res.Job)
 	case "daleq_status":
 		res, err := cl.Call(server.Request{Op: server.OpStatus, Ref: a.Ref})
 		if err != nil {
 			return "", err
 		}
-		return asText(summarize(*res.Job))
+		return jobText(cl, *res.Job)
 	case "daleq_cancel":
 		res, err := cl.Call(server.Request{Op: server.OpCancel, Ref: a.Ref})
 		if err != nil {
 			return "", err
 		}
-		return asText(summarize(*res.Job))
+		return jobText(cl, *res.Job)
 	case "daleq_logs":
 		if a.MaxBytes <= 0 {
 			a.MaxBytes = 16 * 1024

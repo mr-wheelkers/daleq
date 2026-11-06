@@ -104,6 +104,13 @@ func newSession(t *testing.T, cl client.Client) *session {
 	return &session{t: t, in: inW, out: bufio.NewScanner(outR)}
 }
 
+func TestAsTextKeepsShellCharacters(t *testing.T) {
+	text, err := asText(summary{Cmd: "a && b > c <d>"})
+	if err != nil || !strings.Contains(text, `"cmd": "a && b > c <d>"`) {
+		t.Fatalf("%v %s", err, text)
+	}
+}
+
 func TestMCPFlow(t *testing.T) {
 	cl := startDaemon(t)
 	s := newSession(t, cl)
@@ -127,13 +134,13 @@ func TestMCPFlow(t *testing.T) {
 		t.Fatalf("%v", done)
 	}
 	again, _ := s.tool("daleq_submit", map[string]any{"cmd": "echo one; echo two", "cwd": dir})
-	if again["attached"] != true || again["id"] != done["id"] {
+	if again["attached"] != true || again["id"] != done["id"] || !strings.Contains(again["next"].(string), "earlier run") {
 		t.Fatalf("resubmit should attach: %v", again)
 	}
 
 	long, _ := s.tool("daleq_submit", map[string]any{"cmd": "echo started; sleep 30", "cwd": dir})
 	w, _ := s.tool("daleq_wait", map[string]any{"ref": long["id"], "max_seconds": 1})
-	if w["state"] != "running" || !strings.Contains(w["next"].(string), "daleq_wait") {
+	if w["state"] != "running" || !strings.Contains(w["next"].(string), "daleq_wait") || w["tail"] != "started" {
 		t.Fatalf("%v", w)
 	}
 	logs, _ := s.tool("daleq_logs", map[string]any{"ref": long["id"]})
