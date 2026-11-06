@@ -121,7 +121,8 @@ type fitKind int
 
 const (
 	fits      fitKind = iota
-	elsewhere         // pinned to another node or machine: says nothing about the job
+	elsewhere         // pinned to another node: says nothing about the job
+	filesAway         // could run there, but its files are on another machine
 	unknown           // the node has not reported enough yet: wait
 	install           // a capability, tag or pool is missing but could be added
 	never             // the node can never run it
@@ -133,9 +134,7 @@ func (d *Daemon) staticFit(n *nodeLoad, r model.Request) (fitKind, string) {
 	if r.Node != "" && r.Node != n.id {
 		return elsewhere, ""
 	}
-	if r.HealSlot == nil && r.OriginHost != "" && info.Hostname != "" && !sameHost(info.Hostname, r.OriginHost) {
-		return elsewhere, "" // its files are on the submitting machine (snapshots lift this)
-	}
+	away := r.HealSlot == nil && r.OriginHost != "" && info.Hostname != "" && !sameHost(info.Hostname, r.OriginHost)
 	if r.OS != "" && info.OS != "" && info.OS != r.OS {
 		return never, fmt.Sprintf("%s is %s, the job needs %s", n.id, info.OS, r.OS)
 	}
@@ -181,6 +180,9 @@ func (d *Daemon) staticFit(n *nodeLoad, r model.Request) (fitKind, string) {
 			return never, fmt.Sprintf("needs %d %s slot(s), %s has %d usable (daleq doctor; daleq pools reset)", count, name, n.id, usable)
 		}
 	}
+	if away {
+		return filesAway, fmt.Sprintf("%s could run it, but its files are on %s (submit it from %s)", n.id, r.OriginHost, n.id)
+	}
 	return fits, ""
 }
 
@@ -206,9 +208,11 @@ func contains(list []string, s string) bool {
 
 // unfit explains why no node could run a request, and whether it should wait instead of failing.
 func (d *Daemon) unfit(nodes []*nodeLoad, r model.Request) (reason string, wait bool) {
-	var installs, nevers, unknowns []string
+	var installs, nevers, unknowns, aways []string
 	for _, n := range nodes {
 		switch k, why := d.staticFit(n, r); k {
+		case filesAway:
+			aways = append(aways, why)
 		case unknown:
 			unknowns = append(unknowns, why)
 		case install:
@@ -223,7 +227,9 @@ func (d *Daemon) unfit(nodes []*nodeLoad, r model.Request) (reason string, wait 
 	case len(unknowns) > 0:
 		return unknowns[0], true
 	case len(installs) > 0:
-		return "needs an install: " + strings.Join(installs, "; "), false
+		return "needs an install: " + strings.Join(append(installs, aways...), "; "), false
+	case len(aways) > 0:
+		return "cannot run where its files are: " + strings.Join(append(nevers, aways...), "; "), false
 	case len(nevers) > 0:
 		return "impossible in this cluster: " + strings.Join(nevers, "; "), false
 	case r.Node != "":
