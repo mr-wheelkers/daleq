@@ -71,7 +71,7 @@ result's `previous` names the last run and why it was not reused (`the source ch
 ## From the shell (no MCP)
 
 ```bash
-daleq submit --wait -- npm test          # foreground; hands back after 9 min max
+daleq submit --wait -q -- npm test       # foreground; hands back after 9 min max; -q = state + last lines
 daleq wait ID                            # exit 6 = still running: run it again
 daleq logs ID --tail 100
 daleq cancel ID

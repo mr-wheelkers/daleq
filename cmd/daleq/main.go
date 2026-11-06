@@ -56,9 +56,10 @@ const usage = `daleq — run long commands for agents without blocking them
                           "claude" = resume --session headlessly with a one-line report
       --plugin NAME --args JSON   run a plugin's job type instead of CMD (e.g. --plugin ios --args '{"kind":"unit"}')
       --cwd DIR  --label TEXT  --session ID  --wait  --until-ready  --max-wait SEC  --json
+      --quiet, -q         with --wait: only the state line and the last lines of output
   daleq status [REF] [--json]       one job (REF = id, key, or a unique part of an id); without REF: list
   daleq list [--all] [--limit N] [--json]
-  daleq wait REF [--max-wait SEC] [--until-ready] [--json]
+  daleq wait REF [--max-wait SEC] [--until-ready] [--json | --quiet]
   daleq logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]
   daleq cancel REF
   daleq pools [--json]               resource pools of plugins and the state of each slot
@@ -369,22 +370,60 @@ func defaultMaxWait() int {
 }
 
 // parse accepts flags anywhere before "--" (Go's flag package stops at the first positional).
+// joinCommand turns the arguments after -- into the shell command a job runs. One argument is a shell command
+// as written (`-- 'make test | tail'`). Several are a command and its arguments, each quoted where the shell
+// would split or expand it, so `-- grep "a b" f` runs grep with "a b" as one argument, as typed.
+func joinCommand(args []string) string {
+	if len(args) == 1 {
+		return args[0]
+	}
+	out := make([]string, len(args))
+	for i, a := range args {
+		out[i] = shellQuote(a)
+	}
+	return strings.Join(out, " ")
+}
+
+func shellQuote(a string) string {
+	safe := a != ""
+	for _, c := range a {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("_@%+=:,./-", c)) {
+			safe = false
+			break
+		}
+	}
+	switch {
+	case safe:
+		return a
+	case runtime.GOOS == "windows": // cmd.exe: double quotes, no expansion to guard against inside them but %VAR%
+		return `"` + strings.ReplaceAll(a, `"`, `\"`) + `"`
+	}
+	return "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+}
+
+// parse parses flags anywhere among the positional arguments, until a "--": everything after it is positional,
+// verbatim (`daleq submit --wait -- dotnet build -warnaserror`).
 func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 	fs.SetOutput(io.Discard)
 	var pos []string
 	for {
 		if err := fs.Parse(args); err != nil {
-			return nil, usageError{err.Error()}
+			msg := err.Error()
+			if strings.HasPrefix(msg, "flag provided but not defined") && len(pos) > 0 {
+				msg += " (if it is the command's, put the command after --: daleq " + fs.Name() + " [flags] -- CMD...)"
+			}
+			return nil, usageError{msg}
 		}
-		args = fs.Args()
-		if len(args) == 0 {
+		rest := fs.Args()
+		// flag.Parse consumes a "--" terminator itself; it was one if it is the token just before rest.
+		if n := len(args) - len(rest); n > 0 && args[n-1] == "--" {
+			return append(pos, rest...), nil
+		}
+		if len(rest) == 0 {
 			return pos, nil
 		}
-		if args[0] == "--" {
-			return append(pos, args[1:]...), nil
-		}
-		pos = append(pos, args[0])
-		args = args[1:]
+		pos = append(pos, rest[0])
+		args = rest[1:]
 	}
 }
 
@@ -427,6 +466,8 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	untilReady := fs.Bool("until-ready", false, "")
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
 	asJSON := fs.Bool("json", false, "")
+	quiet := fs.Bool("quiet", false, "")
+	fs.BoolVar(quiet, "q", false, "")
 	noPipefail := fs.Bool("no-pipefail", false, "")
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -444,7 +485,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		}
 		r.Args = json.RawMessage(*argsJSON)
 	}
-	r.Cmd = strings.Join(pos, " ")
+	r.Cmd = joinCommand(pos)
 	r.Kind = model.Kind(*kind)
 	if *idle >= 0 {
 		r.IdleTimeoutSec = idle
@@ -529,13 +570,14 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	if v.Attached {
 		fmt.Fprintf(stderr, "daleq: attached to %s (%s)\n", v.ID, v.State)
 	}
-	return finishWait(cl, v.ID, time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, stdout, stderr)
+	return finishWait(cl, v.ID, time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, *quiet, stdout, stderr)
 }
 
-func finishWait(cl client.Client, ref string, maxWait time.Duration, untilReady, asJSON bool, stdout, stderr io.Writer) (int, error) {
+// finishWait waits for a job and prints it: in full, as JSON, or (quiet) as its state line and last lines only.
+func finishWait(cl client.Client, ref string, maxWait time.Duration, untilReady, asJSON, quiet bool, stdout, stderr io.Writer) (int, error) {
 	last := ""
 	v, err := cl.WaitFor(ref, maxWait, untilReady, func(v model.View) {
-		if s := describeState(v); s != last {
+		if s := describeState(v); s != last && !quiet {
 			fmt.Fprintf(stderr, "daleq: %s %s\n", v.ID, s)
 			last = s
 		}
@@ -546,6 +588,11 @@ func finishWait(cl client.Client, ref string, maxWait time.Duration, untilReady,
 	if asJSON {
 		if err := printJSON(stdout, v); err != nil {
 			return 4, err
+		}
+	} else if quiet {
+		fmt.Fprintf(stdout, "%s  %s\n", v.ID, describeState(v))
+		if v.Tail != "" {
+			fmt.Fprintln(stdout, v.Tail)
 		}
 	} else {
 		printView(stdout, v, true)
@@ -567,11 +614,13 @@ func waitCmd(cl client.Client, args []string, stdout, stderr io.Writer) (int, er
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
 	untilReady := fs.Bool("until-ready", false, "")
 	asJSON := fs.Bool("json", false, "")
+	quiet := fs.Bool("quiet", false, "")
+	fs.BoolVar(quiet, "q", false, "")
 	pos, err := parse(fs, args)
 	if err != nil || len(pos) != 1 {
-		return 64, usageError{"usage: daleq wait REF [--max-wait SEC] [--until-ready] [--json]"}
+		return 64, usageError{"usage: daleq wait REF [--max-wait SEC] [--until-ready] [--json | --quiet]"}
 	}
-	return finishWait(cl, pos[0], time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, stdout, stderr)
+	return finishWait(cl, pos[0], time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, *quiet, stdout, stderr)
 }
 
 func status(cl client.Client, args []string, stdout io.Writer) (int, error) {

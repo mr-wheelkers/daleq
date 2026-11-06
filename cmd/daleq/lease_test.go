@@ -115,3 +115,18 @@ func TestLeaseCLI(t *testing.T) {
 		t.Fatalf("usage: %d", code)
 	}
 }
+
+func TestSubmitPassesDashArgumentsAndQuiet(t *testing.T) {
+	cliDaemon(t)
+	dir := t.TempDir()
+	code, out, errOut := runCLI(t, "submit", "--cwd", dir, "--key", "-", "--wait", "-q", "--", "printf", "[%s]", "-n", "a b", "-warnaserror")
+	if code != 0 || !strings.HasSuffix(out, "\n[-n][a b][-warnaserror]\n") || strings.Count(out, "\n") != 2 || errOut != "" {
+		t.Fatalf("code %d, out %q, stderr %q", code, out, errOut)
+	}
+	if !strings.Contains(strings.SplitN(out, "\n", 2)[0], "succeeded") {
+		t.Fatalf("first line is the state: %q", out)
+	}
+	if code, _, errOut := runCLI(t, "submit", "--cwd", dir, "printf", "-n", "x"); code != 64 || !strings.Contains(errOut, "after --") {
+		t.Fatalf("an unknown flag without -- points at --: %d %q", code, errOut)
+	}
+}

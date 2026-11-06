@@ -109,13 +109,14 @@ Without the plugin: `claude mcp add daleq -- daleq mcp`.
 ## Use
 
 ```bash
-daleq submit [flags] -- CMD...      # prints the id; --wait / --until-ready to block (bounded)
+daleq submit [flags] -- CMD...      # prints the id; --wait / --until-ready to block (bounded); -q: short result
+    # one CMD argument is a shell command ('make test | tail'); several are quoted as typed (-- grep "a b" f)
     --kind cpu|io  --weight N  --priority N  --key K  --force
     --timeout SEC  --idle-timeout SEC  --fail-on RE  --ready-on RE
     --lock NAME[:shared]  --resource POOL[:N]  --env K=V  --cwd DIR  --label TEXT  --max-wait SEC  --json
 daleq status [REF] [--json]          # REF = id, key, or a unique part of an id
 daleq list [--all] [--limit N]
-daleq wait REF [--max-wait SEC] [--until-ready]
+daleq wait REF [--max-wait SEC] [--until-ready] [-q]
 daleq logs REF [--tail N | --offset N] [--follow]   # --grep RE: only matching lines, as OFFSET: line
 daleq cancel REF
 daleq top [--once] [--every SEC] [--recent N]   # live panel: nodes, running/queued jobs, pools, recent outcomes
