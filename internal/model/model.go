@@ -106,6 +106,7 @@ type Request struct {
 	SourceFingerprint string `json:"source_fingerprint,omitempty"`
 	// OriginHost is the submitting machine's hostname: without a snapshot, a job runs only where its files are.
 	OriginHost string `json:"origin_host,omitempty"`
+	OriginOS   string `json:"origin_os,omitempty"` // and its OS (WSL and its Windows host share a hostname)
 
 	// Snapshot of the job's source, so it can run on a machine that does not have its files; Here pins it to the
 	// submitting machine instead.
@@ -126,6 +127,7 @@ type Request struct {
 	Node     string   `json:"node,omitempty"`      // run only on this node
 	Needs    []string `json:"needs,omitempty"`     // capabilities, e.g. "go>=1.23", "xcode"
 	MemoryMB int      `json:"memory_mb,omitempty"` // memory it needs; nodes are not overbooked
+	Shell    string   `json:"shell,omitempty"`     // "" (sh, cmd.exe on Windows), sh, bash, cmd, powershell, pwsh
 
 	// Key makes submits idempotent: resubmitting an active or successfully finished job with the same key (and an
 	// unchanged source tree) attaches to it instead of running again. Empty = derived from cmd + cwd + env + the

@@ -7,10 +7,16 @@ import (
 	"testing"
 )
 
-type fakeRun struct{ calls []string }
+type fakeRun struct {
+	calls []string
+	out   string // returned by every call when set
+}
 
 func (f *fakeRun) run(name string, args ...string) (string, error) {
 	f.calls = append(f.calls, name+" "+strings.Join(args, " "))
+	if f.out != "" {
+		return f.out, nil
+	}
 	if len(args) > 0 && args[0] == "print" {
 		return "gui/501/" + Label + " = {\n\tactive count = 1\n\tstate = running\n\tpid = 4242\n}", nil
 	}
@@ -95,8 +101,39 @@ func TestLinuxInstall(t *testing.T) {
 }
 
 func TestUnsupported(t *testing.T) {
-	m := Manager{GOOS: "windows", Run: (&fakeRun{}).run}
+	m := Manager{GOOS: "plan9", Run: (&fakeRun{}).run}
 	if _, err := m.Install(spec); err != ErrUnsupported {
 		t.Fatal(err)
+	}
+}
+
+// Windows: a .cmd launcher with the environment, run at logon by a scheduled task.
+func TestWindowsInstallStatusUninstall(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	f := &fakeRun{}
+	m := Manager{GOOS: "windows", HomeDir: t.TempDir(), Run: f.run}
+	file, err := m.Install(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, _ := os.ReadFile(file)
+	for _, want := range []string{"\r\n", "serve --standby", "set \"DALEQ_HOME=", "@echo off"} {
+		if !strings.Contains(string(text), want) {
+			t.Errorf("launcher lacks %q:\n%s", want, text)
+		}
+	}
+	got := strings.Join(f.calls, "\n")
+	if !strings.Contains(got, "schtasks /Create /F /SC ONLOGON /RL LIMITED /TN daleq /TR \""+file+"\"") || !strings.Contains(got, "schtasks /Run /TN daleq") {
+		t.Fatal(got)
+	}
+	f.out = "Folder: \\\r\nTaskName:      \\daleq\r\nStatus:        Running\r\n"
+	if ok, line, err := m.Status(); err != nil || !ok || !strings.Contains(line, "Running") {
+		t.Fatalf("%v %q %v", ok, line, err)
+	}
+	if _, err := m.Uninstall(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatal("launcher left behind")
 	}
 }

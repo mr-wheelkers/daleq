@@ -381,4 +381,15 @@ func Alive(pid int) bool {
 func Signal(pid int) {}
 
 // StartTime is not implemented on Windows; callers then never kill by a recorded pid.
-func StartTime(pid int) (time.Time, bool) { return time.Time{}, false }
+func StartTime(pid int) (time.Time, bool) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return time.Time{}, false
+	}
+	defer windows.CloseHandle(h)
+	var created, exited, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &created, &exited, &kernel, &user); err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(0, created.Nanoseconds()), true
+}

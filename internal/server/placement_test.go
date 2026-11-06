@@ -236,3 +236,17 @@ func TestSnapshotJobRunsOnAnotherMachine(t *testing.T) {
 		t.Fatalf("%s %q", v.State, v.KillReason)
 	}
 }
+
+func TestAutoKeyIncludesPlacementAndWindowsCwd(t *testing.T) {
+	a := model.Request{Cmd: "uname -sm", Cwd: "/w", OS: "linux"}
+	b := a
+	b.OS = "darwin"
+	if autoKey(a) == autoKey(b) {
+		t.Fatal("the same command for another OS shares a key")
+	}
+	for p, want := range map[string]bool{`C:\Users\x`: true, `c:/x`: true, `\\server\share`: true, "/x": true, `x\y`: false, "C:": false} {
+		if absAnywhere(p) != want {
+			t.Errorf("absAnywhere(%q) = %v", p, !want)
+		}
+	}
+}

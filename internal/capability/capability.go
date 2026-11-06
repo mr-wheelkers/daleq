@@ -10,6 +10,7 @@ package capability
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
@@ -27,6 +28,9 @@ type Entry struct {
 	OS       []string // where it can exist at all (empty = everywhere)
 	Requires []string // other capabilities it needs
 	Note     string   // a gotcha worth telling the user
+	Files    []string // instead of running Detect: present when any of these exists (%VAR% expanded)
+	// NeedVersion: present only when Version matched (a probe that runs fine without the tool, like vswhere).
+	NeedVersion bool
 }
 
 // Catalog is the built-in list. Plugins and users can add tags of their own; anything not in the catalog is
@@ -47,10 +51,15 @@ var Catalog = []Entry{
 		Note: "x86 emulator images are slow on ARM; Linux needs KVM"},
 	{Name: "cuda", Detect: []string{"nvcc", "--version"}, Version: `release (\d+(?:\.\d+)+)`, OS: []string{"linux", "windows"},
 		Note: "needs an NVIDIA GPU"},
-	{Name: "directx", Detect: []string{"dxdiag", "/?"}, OS: []string{"windows"}, Note: "Windows only; depends on the GPU driver"},
+	{Name: "directx", OS: []string{"windows"}, Files: []string{`%SystemRoot%\System32\d3d12.dll`, `%SystemRoot%\System32\d3d11.dll`},
+		Note: "Windows only; depends on the GPU driver"}, // never run dxdiag: it opens a window
+	{Name: "powershell", Detect: []string{"powershell", "-NoLogo", "-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"},
+		Version: `(\d+(?:\.\d+)+)`, OS: []string{"windows"}},
+	{Name: "bash", Detect: []string{"bash", "--version"}, Version: `version (\d+(?:\.\d+)+)`},
 	{Name: "pwsh", Detect: []string{"pwsh", "-NoLogo", "-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"},
 		Version: `(\d+(?:\.\d+)+)`},
-	{Name: "msbuild", Detect: []string{"msbuild", "-version"}, Version: `(\d+(?:\.\d+)+)`, OS: []string{"windows"}},
+	{Name: "visual-studio", Detect: []string{`%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe`, "-latest", "-property", "catalog_productDisplayVersion"},
+		Version: `(\d+(?:\.\d+)+)`, NeedVersion: true, OS: []string{"windows"}},
 }
 
 // Lookup finds a catalog entry.
@@ -113,23 +122,39 @@ func Detect() map[string]string {
 }
 
 func detect(e Entry) (string, bool) {
-	if _, err := exec.LookPath(e.Detect[0]); err != nil {
+	if len(e.Files) > 0 {
+		for _, f := range e.Files {
+			if _, err := os.Stat(expandWin(f)); err == nil {
+				return "", true
+			}
+		}
+		return "", false
+	}
+	bin := expandWin(e.Detect[0])
+	if _, err := exec.LookPath(bin); err != nil {
 		return "", false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, e.Detect[0], e.Detect[1:]...).CombinedOutput()
+	out, err := exec.CommandContext(ctx, bin, e.Detect[1:]...).CombinedOutput()
 	if e.Version == "" {
 		return "", err == nil
 	}
 	m := regexp.MustCompile(e.Version).FindSubmatch(out)
 	if m == nil {
-		if err != nil {
+		if err != nil || e.NeedVersion {
 			return "", false
 		}
 		return "", true // present, version unknown
 	}
 	return string(m[1]), true
+}
+
+var winVar = regexp.MustCompile(`%([A-Za-z0-9_()]+)%`)
+
+// expandWin expands %VAR% (Windows style) from the environment.
+func expandWin(s string) string {
+	return winVar.ReplaceAllStringFunc(s, func(m string) string { return os.Getenv(m[1 : len(m)-1]) })
 }
 
 // Need is one parsed requirement, e.g. "go>=1.23".

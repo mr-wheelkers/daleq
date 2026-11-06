@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -26,7 +27,7 @@ func TestPackUnpack(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(dst, "dist", "sub", "b.txt")); string(b) != "b" {
 		t.Fatal("content")
 	}
-	if fi, _ := os.Stat(filepath.Join(dst, "dist", "app.txt")); fi.Mode()&0o100 == 0 {
+	if fi, _ := os.Stat(filepath.Join(dst, "dist", "app.txt")); runtime.GOOS != "windows" && fi.Mode()&0o100 == 0 {
 		t.Fatal("mode lost")
 	}
 	buf.Reset()

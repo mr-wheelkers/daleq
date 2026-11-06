@@ -26,10 +26,36 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/model"
 )
 
-// gitEnv keeps git quiet and non-interactive.
+// gitEnv keeps git quiet and never interactive: no terminal prompt, no askpass, and Git Credential Manager may use
+// stored credentials but never opens a sign-in window (on a node nobody is there to answer it).
 func gitEnv(extra ...string) []string {
-	return append(append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=",
-		"LC_ALL=C"), extra...)
+	return append(append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS=",
+		"GCM_INTERACTIVE=never", "GCM_GUI_PROMPT=false", "GIT_SSH_COMMAND=ssh -o BatchMode=yes", "LC_ALL=C"), extra...)
+}
+
+// fetchTimeout bounds one fetch from a remote.
+const fetchTimeout = 2 * time.Minute
+
+// FullBundleMax is the size of a repository's objects up to which a snapshot carries all of its history, so a
+// node needs no access to the remote at all.
+var FullBundleMax int64 = 32 << 20
+
+// objectBytes is the size of a repository's objects (packed and loose).
+func objectBytes(ctx context.Context, root string) int64 {
+	out, err := git(ctx, root, gitEnv(), "count-objects", "-v")
+	if err != nil {
+		return -1
+	}
+	var total int64
+	for _, l := range strings.Split(string(out), "\n") {
+		k, v, ok := strings.Cut(l, ": ")
+		if ok && (k == "size" || k == "size-pack") {
+			var kb int64
+			fmt.Sscan(v, &kb)
+			total += kb << 10
+		}
+	}
+	return total
 }
 
 func git(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
@@ -98,10 +124,11 @@ func Take(dir string, store blob.Store) (*model.Snapshot, error) {
 			onRemote = true
 		}
 	}
-	if !onRemote {
+	small := objectBytes(ctx, root) >= 0 && objectBytes(ctx, root) <= FullBundleMax
+	if !onRemote || small {
 		bundle := filepath.Join(tmp, "head.bundle")
 		args := []string{"bundle", "create", "-q", bundle, "HEAD"}
-		if snap.Remote != "" {
+		if snap.Remote != "" && !small { // a big repository: only what the remote lacks
 			args = append(args, "--not", "--remotes")
 		}
 		if _, err := git(ctx, root, env, args...); err == nil {
@@ -173,23 +200,35 @@ func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store 
 		_, err := git(ctx, repo, env, "cat-file", "-e", s.Head+"^{commit}")
 		return err == nil
 	}
+	fetchRemote := func() error {
+		fctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+		defer cancel()
+		logf("fetching %s", s.Remote)
+		if _, err := git(fctx, repo, env, "fetch", "-q", s.Remote, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+			return fmt.Errorf("could not fetch %s on this node (no access? give it credentials, or submit with --here): %w", s.Remote, err)
+		}
+		return nil
+	}
 	if s.Bundle != "" && !have() {
 		path, err := ensureBlob(store, fetch, s.Bundle)
 		if err != nil {
 			return "", fmt.Errorf("bundle: %w", err)
 		}
-		if s.Remote != "" { // the bundle builds on remote commits: fetch those first
-			if _, err := git(ctx, repo, env, "fetch", "-q", s.Remote, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
-				logf("could not fetch %s (%v); trying the bundle alone", s.Remote, err)
-			}
-		}
+		// A small repository's bundle has all of its history; a big one's builds on remote commits.
 		if _, err := git(ctx, repo, env, "fetch", "-q", path, "HEAD:refs/daleq/"+jobID); err != nil {
-			return "", err
+			if s.Remote == "" {
+				return "", err
+			}
+			if ferr := fetchRemote(); ferr != nil {
+				return "", ferr
+			}
+			if _, err := git(ctx, repo, env, "fetch", "-q", path, "HEAD:refs/daleq/"+jobID); err != nil {
+				return "", err
+			}
 		}
 	}
 	if !have() && s.Remote != "" {
-		logf("fetching %s", s.Remote)
-		if _, err := git(ctx, repo, env, "fetch", "-q", s.Remote, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+		if err := fetchRemote(); err != nil {
 			return "", err
 		}
 	}

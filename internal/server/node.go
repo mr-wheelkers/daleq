@@ -118,6 +118,7 @@ type StartOrder struct {
 	// Snapshot of the job's source; a node on another machine than OriginHost checks it out and runs there.
 	Snapshot   *model.Snapshot `json:"snapshot,omitempty"`
 	OriginHost string          `json:"origin_host,omitempty"`
+	OriginOS   string          `json:"origin_os,omitempty"`
 	Inputs     []StageInput    `json:"inputs,omitempty"` // other jobs' outputs, unpacked into the cwd first
 }
 
@@ -705,11 +706,14 @@ func (a *NodeAgent) needsCheckout(o StartOrder) bool {
 	if o.Snapshot == nil || o.OriginHost == "" {
 		return false
 	}
-	host := a.Info.Hostname
-	if host == "" {
-		host, _ = os.Hostname()
+	info := a.Info
+	if info.Hostname == "" {
+		info.Hostname, _ = os.Hostname()
 	}
-	return !sameHost(host, o.OriginHost)
+	if info.OS == "" {
+		info.OS = runtime.GOOS
+	}
+	return !sameMachine(info, o.OriginHost, o.OriginOS)
 }
 
 // prepareAsync checks out a job's snapshot and then launches it, reporting "checking out" until then.
