@@ -80,6 +80,7 @@ submit prints a note naming exported variables the job won't get. `--ok-exit 77`
 
 ```bash
 daleq submit --wait -q -- npm test       # foreground; hands back after 9 min max; -q = state + last lines
+daleq submit --wait -qq -- make build    # -qq: just the state line on success, the last lines on failure
 daleq wait ID                            # exit 6 = still running: run it again
 daleq logs ID --tail 100
 daleq cancel ID

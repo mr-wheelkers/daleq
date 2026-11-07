@@ -63,9 +63,11 @@ const usage = `daleq — run long commands for agents without blocking them
       --plugin NAME --args JSON   run a plugin's job type instead of CMD (e.g. --plugin ios --args '{"kind":"unit"}')
       --cwd DIR  --label TEXT  --session ID  --wait  --until-ready  --max-wait SEC  --json
       --quiet, -q         with --wait: only the state line and the last lines of output
+      -qq                 with --wait: only the state line on success (plus a warning if the output looks like a
+                          failure); the last lines too when it did not succeed
   daleq status [REF] [--json]       one job (REF = id, key, or a unique part of an id); without REF: list
   daleq list [--all] [--limit N] [--label TEXT] [--json]   labels show in full; --label: only those containing TEXT
-  daleq wait REF [--max-wait SEC] [--until-ready] [--json | --quiet]
+  daleq wait REF [--max-wait SEC] [--until-ready] [--json | -q | -qq]
   daleq logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]
   daleq cancel REF
   daleq pools [--json]               resource pools of plugins and the state of each slot
@@ -474,6 +476,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	asJSON := fs.Bool("json", false, "")
 	quiet := fs.Bool("quiet", false, "")
 	fs.BoolVar(quiet, "q", false, "")
+	quieter := fs.Bool("qq", false, "")
 	noPipefail := fs.Bool("no-pipefail", false, "")
 	var passEnv, okExit multi
 	fs.Var(&passEnv, "pass-env", "")
@@ -604,7 +607,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	} else if v.Attached {
 		fmt.Fprintf(stderr, "daleq: attached to %s (%s)\n", v.ID, v.State)
 	}
-	return finishWait(cl, v.ID, time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, *quiet, stdout, stderr)
+	return finishWait(cl, v.ID, time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, quietLevel(*quiet, *quieter), stdout, stderr)
 }
 
 // passes reports whether --pass-env patterns (NAME, or PREFIX*) name the variable k.
@@ -669,11 +672,22 @@ func reusedNote(v model.View) string {
 		v.State, time.Since(*v.FinishedAt).Round(time.Second))
 }
 
-// finishWait waits for a job and prints it: in full, as JSON, or (quiet) as its state line and last lines only.
-func finishWait(cl client.Client, ref string, maxWait time.Duration, untilReady, asJSON, quiet bool, stdout, stderr io.Writer) (int, error) {
+// quietLevel is 0 (full output), 1 (-q: state line and last lines) or 2 (-qq: the last lines only on failure).
+func quietLevel(q, qq bool) int {
+	switch {
+	case qq:
+		return 2
+	case q:
+		return 1
+	}
+	return 0
+}
+
+// finishWait waits for a job and prints it: in full, as JSON, or quiet (see quietLevel).
+func finishWait(cl client.Client, ref string, maxWait time.Duration, untilReady, asJSON bool, quiet int, stdout, stderr io.Writer) (int, error) {
 	last := ""
 	v, err := cl.WaitFor(ref, maxWait, untilReady, func(v model.View) {
-		if s := describeState(v); s != last && !quiet {
+		if s := describeState(v); s != last && quiet == 0 {
 			fmt.Fprintf(stderr, "daleq: %s %s\n", v.ID, s)
 			last = s
 		}
@@ -685,10 +699,18 @@ func finishWait(cl client.Client, ref string, maxWait time.Duration, untilReady,
 		if err := printJSON(stdout, v); err != nil {
 			return 4, err
 		}
-	} else if quiet {
+	} else if quiet > 0 {
 		fmt.Fprintf(stdout, "%s  %s\n", v.ID, describeState(v))
-		if v.Tail != "" {
-			fmt.Fprintln(stdout, v.Tail)
+		ok := v.State == model.Succeeded || (untilReady && v.State == model.Ready)
+		switch {
+		case quiet == 1 || !ok:
+			if v.Tail != "" {
+				fmt.Fprintln(stdout, v.Tail)
+			}
+		case v.State == model.Succeeded:
+			if l := mcp.FailureLine.FindString(v.Tail); l != "" { // -qq hides the tail, so never a hidden failure
+				fmt.Fprintf(stdout, "warning: exit 0, but the output has a %q line (daleq logs %s --tail 30)\n", strings.TrimSpace(l), v.ID)
+			}
 		}
 	} else {
 		printView(stdout, v, true)
@@ -712,11 +734,12 @@ func waitCmd(cl client.Client, args []string, stdout, stderr io.Writer) (int, er
 	asJSON := fs.Bool("json", false, "")
 	quiet := fs.Bool("quiet", false, "")
 	fs.BoolVar(quiet, "q", false, "")
+	quieter := fs.Bool("qq", false, "")
 	pos, err := parse(fs, args)
 	if err != nil || len(pos) != 1 {
-		return 64, usageError{"usage: daleq wait REF [--max-wait SEC] [--until-ready] [--json | --quiet]"}
+		return 64, usageError{"usage: daleq wait REF [--max-wait SEC] [--until-ready] [--json | -q | -qq]"}
 	}
-	return finishWait(cl, pos[0], time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, *quiet, stdout, stderr)
+	return finishWait(cl, pos[0], time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, quietLevel(*quiet, *quieter), stdout, stderr)
 }
 
 func status(cl client.Client, args []string, stdout io.Writer) (int, error) {

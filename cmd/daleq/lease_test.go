@@ -193,3 +193,21 @@ func TestOkExitCountsAsSuccess(t *testing.T) {
 		t.Fatalf("bad --ok-exit: %d", code)
 	}
 }
+
+func TestQuieterShowsTheTailOnlyOnFailure(t *testing.T) {
+	cliDaemon(t)
+	dir := t.TempDir()
+	run := func(cmd string) (int, string) {
+		code, out, _ := runCLI(t, "submit", "--cwd", dir, "--key", "-", "--wait", "-qq", "--", cmd)
+		return code, out
+	}
+	if code, out := run("echo building; echo done"); code != 0 || strings.Count(out, "\n") != 1 || !strings.Contains(out, "succeeded") {
+		t.Fatalf("success: one line: %d %q", code, out)
+	}
+	if code, out := run("echo '--- FAIL: TestX'; true"); code != 0 || !strings.Contains(out, "warning:") || !strings.Contains(out, "--- FAIL") {
+		t.Fatalf("a success that reads like a failure warns: %d %q", code, out)
+	}
+	if code, out := run("echo broke; exit 2"); code != 1 || !strings.HasSuffix(out, "\nbroke\n") {
+		t.Fatalf("failure keeps the tail: %d %q", code, out)
+	}
+}

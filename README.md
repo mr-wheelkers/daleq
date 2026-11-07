@@ -114,7 +114,7 @@ Without the plugin: `claude mcp add daleq -- daleq mcp`.
 ## Use
 
 ```bash
-daleq submit [flags] -- CMD...      # prints the id; --wait / --until-ready to block (bounded); -q: short result
+daleq submit [flags] -- CMD...      # prints the id; --wait / --until-ready to block (bounded); -q: short result, -qq: tail only on failure
     # jobs get the daemon's environment: --env K=V, --pass-env NAME|PREFIX* for the shell's; --ok-exit 77
     # one CMD argument is a shell command ('make test | tail'); several are quoted as typed (-- grep "a b" f)
     --kind cpu|io  --weight N  --priority N  --key K  --force

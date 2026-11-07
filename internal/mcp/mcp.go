@@ -317,9 +317,9 @@ type summary struct {
 	Next         string                  `json:"next,omitempty"`
 }
 
-// failureLine matches the lines test runners and compilers print when something failed. A succeeded job whose tail
+// FailureLine matches the lines test runners and compilers print when something failed. A succeeded job whose tail
 // has one probably hid a failure (`cmd; echo done`, `|| true`, a pipe with pipefail off).
-var failureLine = regexp.MustCompile(`(?m)^(FAIL\b|--- FAIL|panic: |npm ERR!|error(\[E\d+\])?: |fatal: |Traceback \(most recent call last\))`)
+var FailureLine = regexp.MustCompile(`(?m)^(FAIL\b|--- FAIL|panic: |npm ERR!|error(\[E\d+\])?: |fatal: |Traceback \(most recent call last\))`)
 
 // sec rounds a time to whole seconds: agents don't need the microseconds, and they cost tokens.
 func sec(t *time.Time) *time.Time {
@@ -349,7 +349,7 @@ func summarize(v model.View) summary {
 	case model.Ready:
 		s.Next = "ready and still running; daleq_cancel when done with it"
 	case model.Succeeded:
-		if l := failureLine.FindString(v.Tail); l != "" {
+		if l := FailureLine.FindString(v.Tail); l != "" {
 			s.Warning = fmt.Sprintf("exit 0, but the output has a %q line: a failure may be hidden (cmd; other, || true, or pipefail off)", strings.TrimSpace(l))
 		}
 	case model.Failed:
