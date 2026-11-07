@@ -366,7 +366,7 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	}
 	fp := r.SourceFingerprint
 	if !r.Prepared {
-		fp = fingerprint.Of(r.Cwd) // outside the lock: it runs git
+		fp = fingerprint.OfCommand(r.Cwd, r.Cmd, r.Outputs) // outside the lock: it runs git
 	}
 	key := r.Key
 	switch key {

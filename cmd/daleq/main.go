@@ -58,7 +58,7 @@ const usage = `daleq — run long commands for agents without blocking them
       --cwd DIR  --label TEXT  --session ID  --wait  --until-ready  --max-wait SEC  --json
       --quiet, -q         with --wait: only the state line and the last lines of output
   daleq status [REF] [--json]       one job (REF = id, key, or a unique part of an id); without REF: list
-  daleq list [--all] [--limit N] [--json]
+  daleq list [--all] [--limit N] [--label TEXT] [--json]   labels show in full; --label: only those containing TEXT
   daleq wait REF [--max-wait SEC] [--until-ready] [--json | --quiet]
   daleq logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]
   daleq cancel REF
@@ -559,18 +559,31 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		if *asJSON {
 			return 0, printJSON(stdout, v)
 		}
-		note := ""
-		if v.Attached {
-			note = fmt.Sprintf(" (attached to existing job, %s)", v.State)
-		}
 		fmt.Fprintln(stdout, v.ID)
-		fmt.Fprintf(stderr, "daleq: %s %s%s\n", v.ID, describeState(v), note)
+		if n := reusedNote(v); n != "" {
+			fmt.Fprintf(stderr, "daleq: %s %s\n", v.ID, n)
+		} else if v.Attached {
+			fmt.Fprintf(stderr, "daleq: %s %s (attached: the same command is already %s)\n", v.ID, describeState(v), v.State)
+		} else {
+			fmt.Fprintf(stderr, "daleq: %s %s\n", v.ID, describeState(v))
+		}
 		return 0, nil
 	}
-	if v.Attached {
+	if n := reusedNote(v); n != "" && !*asJSON {
+		fmt.Fprintf(stdout, "%s %s\n", v.ID, n) // stdout: a reused result must never pass for a fresh one
+	} else if v.Attached {
 		fmt.Fprintf(stderr, "daleq: attached to %s (%s)\n", v.ID, v.State)
 	}
 	return finishWait(cl, v.ID, time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, *quiet, stdout, stderr)
+}
+
+// reusedNote says that submit returned an earlier finished run instead of running the command, or "".
+func reusedNote(v model.View) string {
+	if !v.Attached || v.FinishedAt == nil {
+		return ""
+	}
+	return fmt.Sprintf("REUSED: an earlier run of the same command on the same tree, %s %s ago; --force runs it again",
+		v.State, time.Since(*v.FinishedAt).Round(time.Second))
 }
 
 // finishWait waits for a job and prints it: in full, as JSON, or (quiet) as its state line and last lines only.
@@ -649,12 +662,27 @@ func list(cl client.Client, args []string, stdout io.Writer) (int, error) {
 	all := fs.Bool("all", false, "")
 	limit := fs.Int("limit", 10, "")
 	asJSON := fs.Bool("json", false, "")
+	label := fs.String("label", "", "")
 	if _, err := parse(fs, args); err != nil {
 		return 64, err
 	}
-	res, err := cl.Call(server.Request{Op: server.OpList, All: *all, Limit: *limit})
+	req := server.Request{Op: server.OpList, All: *all, Limit: *limit}
+	if *label != "" {
+		req.All = true // filter everything, then apply the limit
+	}
+	res, err := cl.Call(req)
 	if err != nil {
 		return 4, err
+	}
+	if *label != "" {
+		want := strings.ToLower(*label)
+		var kept []model.View
+		for _, v := range res.Jobs {
+			if strings.Contains(strings.ToLower(v.Request.Label), want) && (*all || len(kept) < *limit || v.State.Active()) {
+				kept = append(kept, v)
+			}
+		}
+		res.Jobs = kept
 	}
 	if *asJSON {
 		return 0, printJSON(stdout, res.Jobs)
@@ -663,7 +691,11 @@ func list(cl client.Client, args []string, stdout io.Writer) (int, error) {
 		fmt.Fprintln(stdout, "no jobs")
 	}
 	for _, v := range res.Jobs {
-		fmt.Fprintf(stdout, "%s  %-30s  %s\n", v.ID, describeState(v), short(v.Request.Cmd, 60))
+		what := short(v.Request.Cmd, 60)
+		if v.Request.Label != "" {
+			what = "[" + v.Request.Label + "] " + short(v.Request.Cmd, 40)
+		}
+		fmt.Fprintf(stdout, "%s  %-30s  %s\n", v.ID, describeState(v), what)
 	}
 	return 0, nil
 }

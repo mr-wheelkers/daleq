@@ -66,7 +66,9 @@ are done; the device is reset before anyone else gets it. From the shell: `daleq
 Resubmit the same command: if it is still running, or succeeded and the source tree is unchanged, daleq attaches
 to that job (`"attached": true`) instead of running it again. Or `daleq_list` and `daleq_status` by id. Pass
 `force: true` to rerun a success on purpose. Failed jobs always rerun, and so do finished servers (`ready_on`)
-and `io` jobs without outputs: only a running one is attached to. When a submit runs the command again, the
+and `io` jobs without outputs: only a running one is attached to. The fingerprint covers the git tree and the
+files the command names, even gitignored ones; an input it can't see (read by a script, or under a directory you
+named) needs `force`. From the shell, a reused result prints `REUSED: …`. When a submit runs the command again, the
 result's `previous` names the last run and why it was not reused (`the source changed since`, a failure, …).
 
 ## From the shell (no MCP)

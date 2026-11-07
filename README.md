@@ -65,10 +65,11 @@ agent to daleq.
   Kills go to the whole process group: SIGTERM, then SIGKILL after 5 s. Grandchildren that keep the output pipe
   open can't hold a finished job hostage.
 - **Idempotency.** The key defaults to cmd + cwd + env, and is matched together with a fingerprint of the git
-  tree (HEAD + diff + untracked files). Resubmitting attaches to a job that is still running, or that succeeded
+  tree (HEAD + diff + untracked files) plus the contents of the files the command names as inputs, gitignored or not
+  (`replay .pilot/s05.json`; not redirect targets, `-o`/`--out` values or declared outputs). Resubmitting attaches to a job that is still running, or that succeeded
   on the same tree in the last 24 h. If anything changed, the command runs again. Failures always rerun, and so
   do finished servers (`ready_on`) and `io` jobs without `--output` (VMs, polls): their value was the running
-  process, not a result. Use
+  process, not a result. A reused result says so (`REUSED: … --force runs it again`, on stdout). Use
   `--key` for your own keys, `--key -` to opt out, and `--force` to rerun.
 - **Bounded waits.**
   - A server-side `wait` blocks at most 120 s.
@@ -117,7 +118,7 @@ daleq submit [flags] -- CMD...      # prints the id; --wait / --until-ready to b
     --timeout SEC  --idle-timeout SEC  --fail-on RE  --ready-on RE
     --lock NAME[:shared]  --resource POOL[:N]  --env K=V  --cwd DIR  --label TEXT  --max-wait SEC  --json
 daleq status [REF] [--json]          # REF = id, key, or a unique part of an id
-daleq list [--all] [--limit N]
+daleq list [--all] [--limit N] [--label TEXT]   # --label: jobs whose label contains TEXT
 daleq wait REF [--max-wait SEC] [--until-ready] [-q]
 daleq logs REF [--tail N | --offset N] [--follow]   # --grep RE: only matching lines, as OFFSET: line
 daleq cancel REF

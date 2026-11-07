@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -144,5 +145,36 @@ func TestCancelReturnsOnceStopped(t *testing.T) {
 	code, out, _ := runCLI(t, "cancel", id)
 	if code != 0 || !strings.Contains(out, "cancelled") {
 		t.Fatalf("cancel should report the final state: %d %q", code, out)
+	}
+}
+
+func TestReusedResultIsLoudAndLabelsFilter(t *testing.T) {
+	cliDaemon(t)
+	dir := t.TempDir()
+	for _, args := range [][]string{{"init", "-q"}, {"-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Skipf("git unavailable: %v %s", err, out)
+		}
+	}
+	os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("in.json\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "in.json"), []byte("7"), 0o644)
+	submit := func() string {
+		_, out, _ := runCLI(t, "submit", "--cwd", dir, "--label", "p4-live final", "--wait", "-q", "--", "cat in.json")
+		return out
+	}
+	if out := submit(); strings.Contains(out, "REUSED") || !strings.HasSuffix(out, "\n7\n") {
+		t.Fatalf("first run: %q", out)
+	}
+	if out := submit(); !strings.Contains(out, "REUSED") || !strings.Contains(out, "--force") {
+		t.Fatalf("a reused result says so on stdout, even with -q: %q", out)
+	}
+	os.WriteFile(filepath.Join(dir, "in.json"), []byte("9"), 0o644) // gitignored, but named by the command
+	if out := submit(); strings.Contains(out, "REUSED") || !strings.HasSuffix(out, "\n9\n") {
+		t.Fatalf("an edited input the command names must run again: %q", out)
+	}
+	runCLI(t, "submit", "--cwd", dir, "--key", "-", "--label", "other", "--wait", "-q", "--", "true")
+	_, out, _ := runCLI(t, "list", "--label", "LIVE FINAL")
+	if strings.Count(out, "\n") != 2 || !strings.Contains(out, "[p4-live final] cat in.json") || strings.Contains(out, "other") {
+		t.Fatalf("list --label: %q", out)
 	}
 }

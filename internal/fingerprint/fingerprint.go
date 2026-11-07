@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
+	"unicode"
 )
 
 // Of returns a fingerprint of the git work tree containing dir (HEAD + tracked changes + untracked files), or ""
@@ -66,4 +68,111 @@ func Of(dir string) string {
 		fmt.Fprintf(h, "u %s %d %d\n", name, fi.Size(), fi.ModTime().UnixNano())
 	}
 	return hex.EncodeToString(h.Sum(nil))[:24]
+}
+
+// OfCommand is Of(dir) plus the contents of the files cmd reads, so a job that reads a gitignored input
+// (`pilot replay .pilot/s05.json`) runs again when that file changes, though the tree's fingerprint does not.
+// Inputs are words of cmd (or the value of a --flag=PATH) that exist as regular files, relative to dir, except
+// what the command writes: redirect targets, -o/--output/--out values and the declared outputs. Directories named
+// in cmd are not walked. "" when dir is not in a git work tree, like Of.
+func OfCommand(dir, cmd string, outputs []string) string {
+	base := Of(dir)
+	if base == "" {
+		return ""
+	}
+	files := NamedFiles(dir, cmd, outputs)
+	if len(files) == 0 {
+		return base
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "tree %s\n", base)
+	var hashed int64
+	for _, path := range files {
+		fi, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if hashed+fi.Size() <= 64<<20 {
+			if f, err := os.Open(path); err == nil {
+				fh := sha256.New()
+				n, _ := io.Copy(fh, f)
+				f.Close()
+				hashed += n
+				fmt.Fprintf(h, "f %s %x\n", path, fh.Sum(nil))
+				continue
+			}
+		}
+		fmt.Fprintf(h, "f %s %d %d\n", path, fi.Size(), fi.ModTime().UnixNano())
+	}
+	return hex.EncodeToString(h.Sum(nil))[:24]
+}
+
+// outputFlags take the path a command writes as their value.
+var outputFlags = map[string]bool{"-o": true, "-O": true, "--output": true, "--out": true, "--output-file": true, "--outfile": true}
+
+// NamedFiles lists the existing regular files cmd reads, as absolute paths, at most 64 (see OfCommand).
+func NamedFiles(dir, cmd string, outputs []string) []string {
+	abs := func(p string) string {
+		if filepath.IsAbs(p) {
+			return filepath.Clean(p)
+		}
+		return filepath.Join(dir, p)
+	}
+	written := map[string]bool{}
+	for _, o := range outputs {
+		written[abs(o)] = true
+	}
+	// Words, with redirections (>, >>, 2>, &>) as words of their own so the target after one is known.
+	var words []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			words = append(words, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, r := range cmd {
+		switch {
+		case unicode.IsSpace(r) || strings.ContainsRune(";|&<()'\"`", r):
+			flush()
+		case r == '>':
+			if w := cur.String(); w != "" && strings.Trim(w, "0123456789") == "" {
+				cur.Reset() // the fd of 2>
+			}
+			flush()
+			words = append(words, ">")
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	flush()
+
+	var out []string
+	seen := map[string]bool{}
+	for i, w := range words {
+		if w == ">" || (i > 0 && (words[i-1] == ">" || outputFlags[words[i-1]])) {
+			continue
+		}
+		if strings.HasPrefix(w, "-") {
+			flag, v, ok := strings.Cut(w, "=")
+			if !ok || outputFlags[flag] {
+				continue
+			}
+			w = v
+		}
+		if w == "" || strings.ContainsAny(w, "$*?[") {
+			continue
+		}
+		path := abs(w)
+		if seen[path] || written[path] {
+			continue
+		}
+		seen[path] = true
+		if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
+			if out = append(out, path); len(out) == 64 {
+				break
+			}
+		}
+	}
+	return out
 }
