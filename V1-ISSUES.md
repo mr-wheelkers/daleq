@@ -31,3 +31,6 @@ Status: `fixed in <commit>` · `recorded in IDEAS.md / PLAN.md` · `won't fix (w
 | 17 | Resubmitting a server (`ready_on`) or io poll/VM job attached to its old finished success (no VM started; stale `wait-ssh` result). Finished ones now always rerun; io jobs with `--output` and cpu jobs are still reused | GodotPilot session | fixed in 1813900 |
 | 18 | `curl --progress-bar` writes one 28 KB `\r`-overwritten line, so the tail was unreadable: tails keep the text after the last `\r` | GodotPilot session | fixed in 1813900 |
 | 19 | `daleq cancel` said "cancelling" while the process lived on ~1 s: cancel (CLI, MCP) now returns once it stopped, or says the signal was sent | GodotPilot session | fixed in 1813900 |
+| 20 | Editing a gitignored input the command names (`replay .pilot/s05-altered.json`) still reused the old result: the fingerprint now hashes the files a command names as inputs (not redirect/`-o` targets or declared outputs) | GodotPilot session | fixed in 534a5fb |
+| 21 | A reused result looked like a fresh one (`-q` showed only "ID succeeded"): submit prints `REUSED: … --force runs it again` on stdout | GodotPilot session | fixed in 534a5fb |
+| 22 | Jobs couldn't be found by label (`daleq list \| grep` missed it): labels shown in full, `daleq list --label TEXT` | GodotPilot session | fixed in 534a5fb |
