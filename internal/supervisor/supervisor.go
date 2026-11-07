@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,7 @@ type Spec struct {
 	Path           string            `json:"path,omitempty"`   // the submitting client's PATH
 	FailOn         string            `json:"fail_on,omitempty"`
 	ReadyOn        string            `json:"ready_on,omitempty"`
+	OkExit         []int             `json:"ok_exit,omitempty"` // exit codes besides 0 that mean success
 
 	// A plugin job runs Plugin's Run (or, with Heal set, its Heal on that slot) instead of Cmd.
 	Plugin string          `json:"plugin,omitempty"`
@@ -485,6 +487,8 @@ func Run(paths store.Paths, id string, opt Options) error {
 		s.st.State, s.st.KillReason = model.Failed, "fail_on matched: "+r.FailHit
 	case r.Code == 0:
 		s.st.State = model.Succeeded
+	case slices.Contains(spec.OkExit, r.Code):
+		s.st.State, s.st.KillReason = model.Succeeded, fmt.Sprintf("exit %d is ok (ok_exit)", r.Code)
 	default:
 		s.st.State = model.Failed
 	}

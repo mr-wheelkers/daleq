@@ -13,7 +13,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -40,6 +42,10 @@ const usage = `daleq — run long commands for agents without blocking them
       --force             rerun even if the key matches a finished success
       --timeout SEC       wall clock (default 1800)             --idle-timeout SEC  no output → killed (default 600, 0 = off)
       --fail-on RE        output regex that ends the job as failed
+      --ok-exit N[,N]     exit codes besides 0 that mean success (e.g. 77 = skipped); repeatable
+      --pass-env NAME     give the job this variable of the submitting shell (repeatable; PREFIX* for all with
+                          the prefix). Jobs inherit the daemon's environment, not this shell's; submit notes
+                          exported variables the job won't get
       --no-pipefail       a pipeline's status is its last command's (default: any failing command fails it)
       --ready-on RE       output regex that marks the job ready (keeps running)
       --lock NAME[:shared][:cluster]  named lock, repeatable (cluster: one holder across all machines)
@@ -469,6 +475,9 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	quiet := fs.Bool("quiet", false, "")
 	fs.BoolVar(quiet, "q", false, "")
 	noPipefail := fs.Bool("no-pipefail", false, "")
+	var passEnv, okExit multi
+	fs.Var(&passEnv, "pass-env", "")
+	fs.Var(&okExit, "ok-exit", "")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return 64, err
@@ -547,8 +556,29 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		}
 		r.Resources[name] += n
 	}
+	for _, c := range okExit {
+		for _, part := range strings.Split(c, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(part))
+			if err != nil || n <= 0 || n > 255 {
+				return 64, usageError{"--ok-exit wants exit codes 1-255, got " + c}
+			}
+			r.OkExit = append(r.OkExit, n)
+		}
+	}
+	for _, kv := range os.Environ() {
+		k, v, _ := strings.Cut(kv, "=")
+		if _, set := r.Env[k]; !set && passes(passEnv, k) {
+			if r.Env == nil {
+				r.Env = map[string]string{}
+			}
+			r.Env[k] = v
+		}
+	}
 	if r.Session == "" {
 		r.Session = os.Getenv("CLAUDE_SESSION_ID")
+	}
+	if cl.Remote == nil {
+		noteUnforwarded(cl, r.Env, stderr)
 	}
 	res, err := cl.Call(server.Request{Op: server.OpSubmit, Job: &r})
 	if err != nil {
@@ -575,6 +605,59 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		fmt.Fprintf(stderr, "daleq: attached to %s (%s)\n", v.ID, v.State)
 	}
 	return finishWait(cl, v.ID, time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, *quiet, stdout, stderr)
+}
+
+// passes reports whether --pass-env patterns (NAME, or PREFIX*) name the variable k.
+func passes(patterns []string, k string) bool {
+	for _, p := range patterns {
+		if p == k || (strings.HasSuffix(p, "*") && strings.HasPrefix(k, strings.TrimSuffix(p, "*"))) {
+			return true
+		}
+	}
+	return false
+}
+
+// shellOnly are variables of an interactive or agent shell that no job is expected to need.
+var shellOnly = regexp.MustCompile(`^(_|PWD|OLDPWD|SHLVL|PS[1-4]|TERM|COLUMNS|LINES|SHELL|LOGNAME|USER|HOME|TMPDIR|MAIL|` +
+	`LANG|LC_\w+|(TERM|ITERM|VSCODE|SSH|XPC|TMUX|STY|CLAUDE|CLAUDECODE|ANTHROPIC|OTEL|DALEQ|Apple|COLORTERM|WINDOWID|` +
+	`DISPLAY|SECURITYSESSIONID|COMMAND_MODE|LaunchInstanceID|MallocNanoZone|CODEX|CURSOR|ENABLE|NODE_OPTIONS|BASH_FUNC|` +
+	`OLDPWD|GIT_EDITOR|EDITOR|PAGER|__\w*|_\w*)\w*)$`)
+
+// unforwarded are the names of the submitter's variables (KEY=VALUE) that a job will not get: not in the
+// daemon's environment, not passed with --env, and not shell plumbing. Sorted.
+func unforwarded(mine, daemonNames []string, env map[string]string) []string {
+	daemon := map[string]bool{}
+	for _, k := range daemonNames {
+		daemon[k] = true
+	}
+	var missing []string
+	for _, kv := range mine {
+		k, _, _ := strings.Cut(kv, "=")
+		if _, set := env[k]; !set && !daemon[k] && !shellOnly.MatchString(k) {
+			missing = append(missing, k)
+		}
+	}
+	sort.Strings(missing)
+	return missing
+}
+
+// noteUnforwarded tells the submitter which of its exported variables the job will not see: jobs inherit the
+// daemon's environment, not the submitting shell's, so `export X=1 && daleq submit -- script` runs without X.
+// Names only, never values; shell and agent plumbing is left out.
+func noteUnforwarded(cl client.Client, env map[string]string, stderr io.Writer) {
+	res, err := cl.Call(server.Request{Op: server.OpPing, All: true})
+	if err != nil || res.EnvNames == nil {
+		return // an older daemon: nothing to compare with
+	}
+	missing := unforwarded(os.Environ(), res.EnvNames, env)
+	if len(missing) == 0 {
+		return
+	}
+	if len(missing) > 8 {
+		missing = append(missing[:8], fmt.Sprintf("… %d more", len(missing)-8))
+	}
+	fmt.Fprintf(stderr, "daleq: note: the job does not get %s from this shell (jobs inherit the daemon's environment): --env K=V or --pass-env NAME\n",
+		strings.Join(missing, ", "))
 }
 
 // reusedNote says that submit returned an earlier finished run instead of running the command, or "".

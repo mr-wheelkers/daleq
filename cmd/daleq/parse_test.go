@@ -59,3 +59,15 @@ func TestJoinCommandQuotesArguments(t *testing.T) {
 		t.Fatalf("%q %v", out, err)
 	}
 }
+
+func TestUnforwardedNamesOnlyRealVariables(t *testing.T) {
+	mine := []string{"GODOT_BIN=/x/godot", "HOME=/u", "PWD=/w", "SHLVL=2", "CLAUDE_SESSION_ID=s", "TERM_PROGRAM=x",
+		"PATH=/bin", "FOO=1", "BAR=2", "LC_ALL=C", "_=/usr/bin/env", "__CFBundleIdentifier=x"}
+	got := unforwarded(mine, []string{"PATH", "FOO"}, map[string]string{"BAR": "2"})
+	if !reflect.DeepEqual(got, []string{"GODOT_BIN"}) {
+		t.Fatalf("unforwarded = %q", got)
+	}
+	if !passes([]string{"GODOT_*"}, "GODOT_BIN") || !passes([]string{"X"}, "X") || passes([]string{"X"}, "XY") {
+		t.Fatal("passes")
+	}
+}

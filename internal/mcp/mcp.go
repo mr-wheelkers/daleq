@@ -185,6 +185,8 @@ func tools() []any {
 				"cmd": str("Shell command (sh -o pipefail -c; cmd /C on Windows). Runs with stdin closed and CI=true. " +
 					"A pipeline fails when any command in it fails, so `go test ./... 2>&1 | tail -30` reports go test's failure. " +
 					"No need to pipe through tail/head: the result has the last lines and daleq_logs reads the rest."),
+				"ok_exit": map[string]any{"type": "array", "items": map[string]any{"type": "integer"},
+					"description": "Exit codes besides 0 that mean success, e.g. [77] for a script's \"skipped\""},
 				"pipefail":         boolean("Default true. false: a pipeline's status is its last command's (plain sh)"),
 				"cwd":              str("Absolute working directory; default: the project directory"),
 				"kind":             map[string]any{"type": "string", "enum": []string{"cpu", "io"}, "description": "cpu: builds/tests (weighted pool); io: downloads, servers, polling"},

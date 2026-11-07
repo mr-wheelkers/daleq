@@ -178,3 +178,18 @@ func TestReusedResultIsLoudAndLabelsFilter(t *testing.T) {
 		t.Fatalf("list --label: %q", out)
 	}
 }
+
+func TestOkExitCountsAsSuccess(t *testing.T) {
+	cliDaemon(t)
+	dir := t.TempDir()
+	code, out, _ := runCLI(t, "submit", "--cwd", dir, "--key", "-", "--ok-exit", "77", "--wait", "-q", "--", "echo skipped; exit 77")
+	if code != 0 || !strings.Contains(out, "succeeded (exit 77)") {
+		t.Fatalf("ok exit: %d %q", code, out)
+	}
+	if code, out, _ := runCLI(t, "submit", "--cwd", dir, "--key", "-", "--ok-exit", "77", "--wait", "-q", "--", "exit 3"); code != 1 || !strings.Contains(out, "failed") {
+		t.Fatalf("other codes still fail: %d %q", code, out)
+	}
+	if code, _, _ := runCLI(t, "submit", "--ok-exit", "abc", "--", "true"); code != 64 {
+		t.Fatalf("bad --ok-exit: %d", code)
+	}
+}

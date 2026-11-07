@@ -73,6 +73,11 @@ result's `previous` names the last run and why it was not reused (`the source ch
 
 ## From the shell (no MCP)
 
+Jobs run in the daemon's environment, not your shell's: `export X=1 && daleq submit -- script.sh` runs the
+script without X. Pass what it needs with `--env X=1`, or `--pass-env X` (`--pass-env 'GODOT_*'` for a prefix);
+submit prints a note naming exported variables the job won't get. `--ok-exit 77` makes exit 77 (a script's
+"skipped") a success.
+
 ```bash
 daleq submit --wait -q -- npm test       # foreground; hands back after 9 min max; -q = state + last lines
 daleq wait ID                            # exit 6 = still running: run it again
