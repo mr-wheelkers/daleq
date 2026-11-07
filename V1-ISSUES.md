@@ -36,3 +36,5 @@ Status: `fixed in <commit>` · `recorded in IDEAS.md / PLAN.md` · `won't fix (w
 | 22 | Jobs couldn't be found by label (`daleq list \| grep` missed it): labels shown in full, `daleq list --label TEXT` | GodotPilot session | fixed in 534a5fb |
 | 23 | `submit --wait` exited 4 "read response: EOF" when the daemon restarted for an update, though the job succeeded: waits now reconnect for 30 s and carry on | GodotPilot session | fixed in 728f12f |
 | 24 | The default `--max-wait` 540 s outlasts agents' shorter Bash timeouts: `DALEQ_MAX_WAIT` (already supported) documented in the skill and README | GodotPilot session | documented in 728f12f |
+| 25 | `export X=… && daleq submit -- script` ran without X, silently: `--pass-env NAME\|PREFIX*`, a submit note naming the shell's variables the job won't get (names only), skill gotcha first | GodotPilot session | fixed in 89a43f8 |
+| 26 | A script's "skipped" exit 77 showed as `failed (exit 77)`: `--ok-exit 77` (MCP `ok_exit`) | GodotPilot session | fixed in 89a43f8 |
