@@ -80,5 +80,8 @@ daleq logs ID --tail 100
 daleq cancel ID
 ```
 
-Run these in the foreground with a 600000 ms Bash timeout. Exit codes: 0 succeeded, 1 failed, 3 timed out /
-idle-killed, 4 orphaned or daemon unreachable, 5 cancelled, 6 still running.
+Run these in the foreground with a 600000 ms Bash timeout: `--wait` hands back after 540 s at most. If your Bash
+calls use a shorter timeout (a command that outlives it is moved to the background), wait less than that:
+`--max-wait 110`, or `DALEQ_MAX_WAIT=110` in the environment. Exit codes: 0 succeeded, 1 failed, 3 timed out /
+idle-killed, 4 orphaned or daemon unreachable, 5 cancelled, 6 still running (`daleq wait ID` again). A wait
+rides out a daemon restart (an update): it reconnects for 30 s before giving up.

@@ -74,7 +74,9 @@ agent to daleq.
 - **Bounded waits.**
   - A server-side `wait` blocks at most 120 s.
   - `daleq submit --wait` / `daleq wait` block at most `--max-wait`: default 540 s, under an agent's 10-minute
-    shell timeout. They exit 6 if the job is still running.
+    shell timeout (`DALEQ_MAX_WAIT` sets the default, for agents with shorter shell timeouts). They exit 6 if
+    the job is still running. A wait that loses the daemon (a restart for an update) reconnects for 30 s and
+    carries on.
   - Every response carries the job's `submitted_at`, `started_at`, `ready_at` and `finished_at` (RFC 3339, UTC),
     exit code, kill reason, queue position, output size and, once finished, the last 30 lines.
 
