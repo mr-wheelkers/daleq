@@ -28,3 +28,6 @@ Status: `fixed in <commit>` · `recorded in IDEAS.md / PLAN.md` · `won't fix (w
 | 14 | `daleq submit -- echo -n hi` rejected `-n` as a daleq flag: flag.Parse swallowed the `--` and the command's args were parsed as flags | GodotPilot session | fixed in 9a35fdb |
 | 15 | Several args after `--` were joined unquoted (`-- grep "a b" f` ran `grep a b f`): now shell-quoted as typed; one arg stays a shell command | inbox, while fixing 14 | fixed in 9a35fdb |
 | 16 | `submit --wait` prints a long summary (cmd, absolute cwd, key, timestamps) on every call: `--quiet`/`-q` prints the state line and last lines only | GodotPilot session | fixed in 9a35fdb |
+| 17 | Resubmitting a server (`ready_on`) or io poll/VM job attached to its old finished success (no VM started; stale `wait-ssh` result). Finished ones now always rerun; io jobs with `--output` and cpu jobs are still reused | GodotPilot session | fixed in 1813900 |
+| 18 | `curl --progress-bar` writes one 28 KB `\r`-overwritten line, so the tail was unreadable: tails keep the text after the last `\r` | GodotPilot session | fixed in 1813900 |
+| 19 | `daleq cancel` said "cancelling" while the process lived on ~1 s: cancel (CLI, MCP) now returns once it stopped, or says the signal was sent | GodotPilot session | fixed in 1813900 |
