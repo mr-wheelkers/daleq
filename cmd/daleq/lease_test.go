@@ -211,3 +211,30 @@ func TestQuieterShowsTheTailOnlyOnFailure(t *testing.T) {
 		t.Fatalf("failure keeps the tail: %d %q", code, out)
 	}
 }
+
+func TestQuieterPrintsTheTestSummary(t *testing.T) {
+	cliDaemon(t)
+	dir := t.TempDir()
+	run := func(args ...string) (int, string) {
+		code, out, _ := runCLI(t, append([]string{"submit", "--cwd", dir, "--key", "-", "--wait", "-qq"}, args...)...)
+		return code, out
+	}
+	// MTP prints its summary over several lines, with CRLF on Windows; the whole run comes back.
+	mtp := `printf 'building\r\nTest run summary: Passed!\r\n  total: 12\r\n  failed: 0\r\n  succeeded: 12\r\n  skipped: 0\r\n  duration: 1s\r\n'`
+	code, out := run("--", mtp)
+	if code != 0 || !strings.Contains(out, "succeeded") || !strings.Contains(out, "\nTest run summary: Passed!\n  total: 12\n  failed: 0\n  succeeded: 12\n  skipped: 0\n") || strings.Contains(out, "building") {
+		t.Fatalf("mtp summary: %d %q", code, out)
+	}
+	if _, out := run("--", "printf 'ok  \\tex/a\\t0.1s\\nnoise\\nok  \\tex/b\\t0.2s\\n'"); !strings.HasSuffix(out, "\nok  \tex/b\t0.2s\n") || strings.Contains(out, "ex/a") || strings.Contains(out, "noise") {
+		t.Fatalf("the last run only: %q", out)
+	}
+	if _, out := run("--", "echo nothing to see"); strings.Count(out, "\n") != 1 {
+		t.Fatalf("no summary, one line: %q", out)
+	}
+	if _, out := run("--summary", `^built \d+`, "--", "echo built 3 targets; echo ok  x y"); !strings.HasSuffix(out, "\nbuilt 3 targets\n") || strings.Contains(out, "ok  x") {
+		t.Fatalf("--summary replaces the built-in patterns: %q", out)
+	}
+	if code, _, _ := runCLI(t, "submit", "--cwd", dir, "--wait", "-qq", "--summary", "(", "--", "true"); code != 64 {
+		t.Fatalf("a bad --summary is a usage error: %d", code)
+	}
+}

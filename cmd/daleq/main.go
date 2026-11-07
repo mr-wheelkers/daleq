@@ -64,10 +64,12 @@ const usage = `daleq — run long commands for agents without blocking them
       --cwd DIR  --label TEXT  --session ID  --wait  --until-ready  --max-wait SEC  --json
       --quiet, -q         with --wait: only the state line and the last lines of output
       -qq                 with --wait: only the state line on success (plus a warning if the output looks like a
-                          failure); the last lines too when it did not succeed
+                          failure) and the test runner's summary line when it printed one (go, pytest, dotnet,
+                          cargo, jest, vitest, gtest, ctest, mocha, rspec); the last lines too when it did not succeed
+      --summary RE        with -q/-qq: the last run of output lines matching RE (RE2) instead of the built-in ones
   daleq status [REF] [--json]       one job (REF = id, key, or a unique part of an id); without REF: list
   daleq list [--all] [--limit N] [--label TEXT] [--json]   labels show in full; --label: only those containing TEXT
-  daleq wait REF [--max-wait SEC] [--until-ready] [--json | -q | -qq]
+  daleq wait REF [--max-wait SEC] [--until-ready] [--json | -q | -qq] [--summary RE]
   daleq logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]
   daleq cancel REF
   daleq pools [--json]               resource pools of plugins and the state of each slot
@@ -477,11 +479,17 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	quiet := fs.Bool("quiet", false, "")
 	fs.BoolVar(quiet, "q", false, "")
 	quieter := fs.Bool("qq", false, "")
+	summary := fs.String("summary", "", "")
 	noPipefail := fs.Bool("no-pipefail", false, "")
 	var passEnv, okExit multi
 	fs.Var(&passEnv, "pass-env", "")
 	fs.Var(&okExit, "ok-exit", "")
 	pos, err := parse(fs, args)
+	if err == nil && *summary != "" {
+		if _, rerr := regexp.Compile(*summary); rerr != nil {
+			return 64, usageError{fmt.Sprintf("--summary: %v", rerr)} // before submitting, not after
+		}
+	}
 	if err != nil {
 		return 64, err
 	}
@@ -607,7 +615,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	} else if v.Attached {
 		fmt.Fprintf(stderr, "daleq: attached to %s (%s)\n", v.ID, v.State)
 	}
-	return finishWait(cl, v.ID, time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, quietLevel(*quiet, *quieter), stdout, stderr)
+	return finishWait(cl, v.ID, time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, quietLevel(*quiet, *quieter), *summary, stdout, stderr)
 }
 
 // passes reports whether --pass-env patterns (NAME, or PREFIX*) name the variable k.
@@ -672,6 +680,47 @@ func reusedNote(v model.View) string {
 		v.State, time.Since(*v.FinishedAt).Round(time.Second))
 }
 
+// summaryLine matches the result lines of common test runners, for -qq: go test's ok lines, pytest's
+// "== 3 passed in 0.1s ==", VSTest's "Passed! - Failed: 0, Passed: 12…", MTP's "Test run summary:" and its
+// total/failed/succeeded/skipped lines, cargo's "test result:", jest's "Tests: 5 passed", vitest's "Tests 5 passed",
+// gtest's "[  PASSED  ] 5 tests", ctest's "100% tests passed", mocha's "5 passing (12ms)" and rspec's "5 examples".
+const summaryLine = `^(ok\s+\S+\s|=+ .*(\d+ (passed|failed)|no tests ran).* =+$|\s*(Passed|Failed|Skipped)!\s+-|\s*Test run summary:|\s+(total|failed|succeeded|skipped): \d+$|test result: |\s*Tests:?\s+\d+ |\[  PASSED  \] \d+ test|\d+% tests passed|\s+\d+ passing \(|\d+ examples?, \d+ failures?)`
+
+// summaryLines returns the last run of adjacent output lines matching re (MTP prints its summary over five lines),
+// at most 6: the end of the run, which a long go test ./... ends with.
+func summaryLines(cl client.Client, v model.View, re string) []string {
+	const window = 8 << 20 // the summary is at the end; don't scan a huge log from the start
+	offset := max(v.LogSize-window, 0)
+	var run []string
+	var runEnd int64 = -1
+	for {
+		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: v.ID, Offset: offset, MaxBytes: 1 << 20, Grep: re})
+		if err != nil || res.Grep == nil {
+			return run
+		}
+		for _, entry := range strings.Split(strings.TrimSuffix(res.Grep.Text, "\n"), "\n") {
+			at, line, ok := strings.Cut(entry, ": ")
+			n, err := strconv.ParseInt(at, 10, 64)
+			if !ok || err != nil {
+				continue
+			}
+			if n != runEnd && n != runEnd+1 { // +1: the grep drops a CRLF line's \r
+				run = run[:0]
+			}
+			run = append(run, strings.TrimRight(line, " \t"))
+			runEnd = n + int64(len(line)) + 1
+		}
+		if !res.Grep.More || res.Grep.NextOffset <= offset {
+			break
+		}
+		offset = res.Grep.NextOffset
+	}
+	if len(run) > 6 {
+		run = run[len(run)-6:]
+	}
+	return run
+}
+
 // quietLevel is 0 (full output), 1 (-q: state line and last lines) or 2 (-qq: the last lines only on failure).
 func quietLevel(q, qq bool) int {
 	switch {
@@ -684,7 +733,12 @@ func quietLevel(q, qq bool) int {
 }
 
 // finishWait waits for a job and prints it: in full, as JSON, or quiet (see quietLevel).
-func finishWait(cl client.Client, ref string, maxWait time.Duration, untilReady, asJSON bool, quiet int, stdout, stderr io.Writer) (int, error) {
+func finishWait(cl client.Client, ref string, maxWait time.Duration, untilReady, asJSON bool, quiet int, summary string, stdout, stderr io.Writer) (int, error) {
+	if summary != "" {
+		if _, err := regexp.Compile(summary); err != nil {
+			return 64, usageError{fmt.Sprintf("--summary: %v", err)}
+		}
+	}
 	last := ""
 	v, err := cl.WaitFor(ref, maxWait, untilReady, func(v model.View) {
 		if s := describeState(v); s != last && quiet == 0 {
@@ -702,14 +756,28 @@ func finishWait(cl client.Client, ref string, maxWait time.Duration, untilReady,
 	} else if quiet > 0 {
 		fmt.Fprintf(stdout, "%s  %s\n", v.ID, describeState(v))
 		ok := v.State == model.Succeeded || (untilReady && v.State == model.Ready)
+		shown := ""
 		switch {
 		case quiet == 1 || !ok:
 			if v.Tail != "" {
 				fmt.Fprintln(stdout, v.Tail)
+				shown = v.Tail
 			}
 		case v.State == model.Succeeded:
 			if l := mcp.FailureLine.FindString(v.Tail); l != "" { // -qq hides the tail, so never a hidden failure
 				fmt.Fprintf(stdout, "warning: exit 0, but the output has a %q line (daleq logs %s --tail 30)\n", strings.TrimSpace(l), v.ID)
+			}
+		}
+		// The summary says what a bare "succeeded" can't (12 tests passed, or none ran); with -q, unless the tail has it.
+		if v.State.Terminal() && (summary != "" || quiet == 2) {
+			re := summary
+			if re == "" {
+				re = summaryLine
+			}
+			for _, l := range summaryLines(cl, v, re) {
+				if !strings.Contains(shown, l) {
+					fmt.Fprintln(stdout, l)
+				}
 			}
 		}
 	} else {
@@ -735,11 +803,12 @@ func waitCmd(cl client.Client, args []string, stdout, stderr io.Writer) (int, er
 	quiet := fs.Bool("quiet", false, "")
 	fs.BoolVar(quiet, "q", false, "")
 	quieter := fs.Bool("qq", false, "")
+	summary := fs.String("summary", "", "")
 	pos, err := parse(fs, args)
 	if err != nil || len(pos) != 1 {
-		return 64, usageError{"usage: daleq wait REF [--max-wait SEC] [--until-ready] [--json | -q | -qq]"}
+		return 64, usageError{"usage: daleq wait REF [--max-wait SEC] [--until-ready] [--json | -q | -qq] [--summary RE]"}
 	}
-	return finishWait(cl, pos[0], time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, quietLevel(*quiet, *quieter), stdout, stderr)
+	return finishWait(cl, pos[0], time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, quietLevel(*quiet, *quieter), *summary, stdout, stderr)
 }
 
 func status(cl client.Client, args []string, stdout io.Writer) (int, error) {
