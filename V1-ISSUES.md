@@ -38,3 +38,4 @@ Status: `fixed in <commit>` · `recorded in IDEAS.md / PLAN.md` · `won't fix (w
 | 24 | The default `--max-wait` 540 s outlasts agents' shorter Bash timeouts: `DALEQ_MAX_WAIT` (already supported) documented in the skill and README | GodotPilot session | documented in 728f12f |
 | 25 | `export X=… && daleq submit -- script` ran without X, silently: `--pass-env NAME\|PREFIX*`, a submit note naming the shell's variables the job won't get (names only), skill gotcha first | GodotPilot session | fixed in 89a43f8 |
 | 26 | A script's "skipped" exit 77 showed as `failed (exit 77)`: `--ok-exit 77` (MCP `ok_exit`) | GodotPilot session | fixed in 89a43f8 |
+| 27 | A successful `submit -q --wait` still printed ~25 lines of build output: `-qq` prints only the state line on success (plus a warning if the output reads like a failure), the tail on failure; `-q` unchanged | GodotPilot session | fixed in 6696494 |
