@@ -34,3 +34,5 @@ Status: `fixed in <commit>` · `recorded in IDEAS.md / PLAN.md` · `won't fix (w
 | 20 | Editing a gitignored input the command names (`replay .pilot/s05-altered.json`) still reused the old result: the fingerprint now hashes the files a command names as inputs (not redirect/`-o` targets or declared outputs) | GodotPilot session | fixed in 534a5fb |
 | 21 | A reused result looked like a fresh one (`-q` showed only "ID succeeded"): submit prints `REUSED: … --force runs it again` on stdout | GodotPilot session | fixed in 534a5fb |
 | 22 | Jobs couldn't be found by label (`daleq list \| grep` missed it): labels shown in full, `daleq list --label TEXT` | GodotPilot session | fixed in 534a5fb |
+| 23 | `submit --wait` exited 4 "read response: EOF" when the daemon restarted for an update, though the job succeeded: waits now reconnect for 30 s and carry on | GodotPilot session | fixed in 728f12f |
+| 24 | The default `--max-wait` 540 s outlasts agents' shorter Bash timeouts: `DALEQ_MAX_WAIT` (already supported) documented in the skill and README | GodotPilot session | documented in 728f12f |
