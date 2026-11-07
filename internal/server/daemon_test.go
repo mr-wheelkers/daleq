@@ -373,6 +373,34 @@ func TestReuseNeedsAKnownUnchangedTree(t *testing.T) {
 	}
 }
 
+func TestFinishedServersAndPollsRunAgain(t *testing.T) {
+	d := newDaemon(t, Config{})
+	repo := gitRepo(t)
+	os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("dl.bin\n"), 0o644) // the download must not change the tree
+	for _, c := range []struct {
+		name  string
+		r     model.Request
+		reuse bool
+	}{
+		{"build", model.Request{Cmd: "echo built", Cwd: repo}, true},
+		{"server", model.Request{Cmd: "echo up; echo ssh ready", Cwd: repo, Kind: model.IO, ReadyOn: "ssh ready"}, false},
+		{"poll", model.Request{Cmd: "echo polled", Cwd: repo, Kind: model.IO}, false},
+		{"download", model.Request{Cmd: "echo x > dl.bin", Cwd: repo, Kind: model.IO, Outputs: []string{"dl.bin"}}, true},
+	} {
+		a, err := d.Submit(c.r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitDone(t, d, a.ID)
+		if s, _ := d.Status(a.ID); s.State != model.Succeeded {
+			t.Fatalf("%s: %s", c.name, s.State)
+		}
+		if b, _ := d.Submit(c.r); b.Attached != c.reuse {
+			t.Errorf("%s: resubmit after success attached=%v, want %v", c.name, b.Attached, c.reuse)
+		}
+	}
+}
+
 func TestShrunkBudgetDoesNotWedgeThePool(t *testing.T) {
 	d := newDaemon(t, Config{CPUBudget: 8})
 	d.mu.Lock()

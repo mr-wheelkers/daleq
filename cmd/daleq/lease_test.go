@@ -130,3 +130,19 @@ func TestSubmitPassesDashArgumentsAndQuiet(t *testing.T) {
 		t.Fatalf("an unknown flag without -- points at --: %d %q", code, errOut)
 	}
 }
+
+func TestCancelReturnsOnceStopped(t *testing.T) {
+	cliDaemon(t)
+	_, out, _ := runCLI(t, "submit", "--cwd", t.TempDir(), "--key", "-", "--kind", "io", "--", "echo up; sleep 30")
+	id := strings.TrimSpace(out)
+	for i := 0; i < 100; i++ { // until it runs
+		if _, s, _ := runCLI(t, "status", id); strings.Contains(s, "running") {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	code, out, _ := runCLI(t, "cancel", id)
+	if code != 0 || !strings.Contains(out, "cancelled") {
+		t.Fatalf("cancel should report the final state: %d %q", code, out)
+	}
+}

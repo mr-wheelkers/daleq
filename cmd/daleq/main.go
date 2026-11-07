@@ -737,6 +737,10 @@ func logs(cl client.Client, args []string, stdout, stderr io.Writer) (int, error
 	}
 }
 
+// cancelWait bounds how long cancel waits for a job's processes to exit: the supervisor's SIGTERM grace (5 s) and
+// then some.
+const cancelWait = 15 * time.Second
+
 func cancel(cl client.Client, args []string, stdout io.Writer) (int, error) {
 	if len(args) != 1 {
 		return 64, usageError{"usage: daleq cancel REF"}
@@ -745,7 +749,17 @@ func cancel(cl client.Client, args []string, stdout io.Writer) (int, error) {
 	if err != nil {
 		return 4, err
 	}
-	fmt.Fprintf(stdout, "%s %s\n", res.Job.ID, describeState(*res.Job))
+	v := *res.Job
+	if !v.State.Terminal() { // a running job: return once its process tree is gone, not when the signal is sent
+		if w, err := cl.WaitFor(v.ID, cancelWait, false, nil); err == nil {
+			v = w
+		}
+	}
+	if !v.State.Terminal() {
+		fmt.Fprintf(stdout, "%s stop signal sent; still stopping after %s (daleq status %s)\n", v.ID, cancelWait, v.ID)
+		return model.StillRunning, nil
+	}
+	fmt.Fprintf(stdout, "%s %s\n", v.ID, describeState(v))
 	return 0, nil
 }
 

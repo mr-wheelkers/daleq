@@ -66,7 +66,9 @@ agent to daleq.
   open can't hold a finished job hostage.
 - **Idempotency.** The key defaults to cmd + cwd + env, and is matched together with a fingerprint of the git
   tree (HEAD + diff + untracked files). Resubmitting attaches to a job that is still running, or that succeeded
-  on the same tree in the last 24 h. If anything changed, the command runs again. Failures always rerun. Use
+  on the same tree in the last 24 h. If anything changed, the command runs again. Failures always rerun, and so
+  do finished servers (`ready_on`) and `io` jobs without `--output` (VMs, polls): their value was the running
+  process, not a result. Use
   `--key` for your own keys, `--key -` to opt out, and `--force` to rerun.
 - **Bounded waits.**
   - A server-side `wait` blocks at most 120 s.
