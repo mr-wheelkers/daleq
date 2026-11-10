@@ -883,6 +883,9 @@ func (a *NodeAgent) observe() []NodeReport {
 			continue
 		}
 		r := NodeReport{ID: h.ID}
+		// The status comes first: a job that ends after this read is reported on the next sync, while a status read
+		// after shipping could be terminal with the job's last output not shipped.
+		st, ok, _ := a.Paths.ReadStatus(h.ID)
 		caughtUp := true
 		if a.own {
 			r.Log, caughtUp = a.shipLog(h)
@@ -890,7 +893,6 @@ func (a *NodeAgent) observe() []NodeReport {
 				a.more = true
 			}
 		}
-		st, ok, _ := a.Paths.ReadStatus(h.ID)
 		if ok {
 			if st.State.Terminal() && !caughtUp {
 				st.State, st.ExitCode, st.FinishedAt = model.Running, nil, nil // the outcome waits for the output
@@ -921,8 +923,11 @@ func (a *NodeAgent) observe() []NodeReport {
 		}
 		// The supervisor is gone. One last look: it may have written its outcome just before exiting.
 		if st, ok, _ := a.Paths.ReadStatus(h.ID); ok && st.State.Terminal() {
-			r.Status = &st
-			a.withResult(&r)
+			// It ended after the status at the top was read, so output may have followed what was shipped above.
+			// The next sync sees the outcome first and sends it with the rest.
+			out = append(out, r)
+			a.more = true
+			continue
 		} else {
 			if ok && st.ChildPID > 0 && st.ChildStartedAt != nil && proc.GroupAlive(st.ChildPID) {
 				// Nobody watches it any more; kill it only if that pid is still the process we started.
