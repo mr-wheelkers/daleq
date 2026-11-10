@@ -3,6 +3,7 @@
 package hook
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -165,7 +166,13 @@ func PreToolUse(in io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 	var h input
-	if err := json.NewDecoder(in).Decode(&h); err != nil || h.ToolName != "Bash" {
+	// Skip a UTF-8 byte order mark (Windows tools add one): undecodable input lets the command through, so a BOM
+	// would silently turn the hook off.
+	br := bufio.NewReader(in)
+	if b, err := br.Peek(3); err == nil && string(b) == "\xef\xbb\xbf" {
+		br.Discard(3)
+	}
+	if err := json.NewDecoder(br).Decode(&h); err != nil || h.ToolName != "Bash" {
 		return 0
 	}
 	why := Check(h.ToolInput.Command, h.ToolInput.RunInBackground && mode == "strict")

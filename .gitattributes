@@ -1,0 +1,5 @@
+# Keep LF everywhere, whatever core.autocrlf says: shell scripts and the fake xcodebuild/xcrun in testdata must run
+# as-is under sh (a CRLF shebang is "#!/bin/sh\r", not found), including from a Windows checkout used in WSL.
+* text=auto eol=lf
+*.exe binary
+*.png binary

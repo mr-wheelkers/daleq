@@ -66,6 +66,8 @@ type LogWriter struct {
 	seg     *os.File
 	segLeft int64
 	written int64 // logical size of the stream
+	// leftovers: a dropped segment could not be removed yet (Windows, a reader had it open); retried on rotation
+	leftovers bool
 }
 
 // OpenLog opens a job's output for appending. capBytes <= 0 means no cap.
@@ -145,8 +147,19 @@ func (w *LogWriter) rotate() error {
 	}
 	w.seg, w.segLeft = f, w.segCap
 	segs := w.paths.segments(w.id)
+	if w.leftovers { // Windows: segments renamed away while a reader still had them open (see removeSegment)
+		w.leftovers = false
+		stale, _ := filepath.Glob(filepath.Join(w.paths.JobDir(w.id), "output.*"+segSuffix+".del"))
+		for _, s := range stale {
+			if os.Remove(s) != nil {
+				w.leftovers = true
+			}
+		}
+	}
 	for i := 0; i < len(segs)-2; i++ {
-		os.Remove(segs[i].path) // may fail on Windows while a reader has it open; the next rotation retries
+		if !removeSegment(segs[i].path) {
+			w.leftovers = true
+		}
 	}
 	return nil
 }
@@ -237,7 +250,7 @@ func (p Paths) ReadLogChunk(id string, offset, max int64) (data []byte, next int
 
 // readFileAt reads up to max bytes (0 = all) of path from offset, clamped to the file's size.
 func readFileAt(path string, offset, max int64) ([]byte, int64, error) {
-	f, err := os.Open(path)
+	f, err := openRead(path)
 	if err != nil {
 		return nil, offset, err
 	}

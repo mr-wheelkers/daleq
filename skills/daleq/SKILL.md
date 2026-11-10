@@ -78,6 +78,33 @@ every job, so don't retype them: submit reports what it set (`project_env`, or `
 `env`, `kind` and so on win. When a command needs a tool path or variable every time, add it there (`{{main}}` is the
 main checkout, `{{root}}` this one; machine-only values go in the gitignored `.daleq.local.toml`), never secrets.
 
+## On Windows
+
+daleq does not paper over cmd.exe and PowerShell; write commands for the shell that will run them.
+
+- **The default shell is cmd.exe**, also when you call daleq from Claude Code's Bash tool (Git Bash). Bash syntax
+  (`;`, `$VAR`, single quotes, `| tail`, `2>/dev/null`) breaks or means something else there. Either pass
+  `"shell": "bash"` (`--shell bash`), which is Git Bash with pipefail, never WSL (`DALEQ_BASH` picks another
+  bash.exe), or write cmd: `&`/`&&` between commands, `%VAR%`, double quotes only, `exit /b 3`, `>nul`.
+  `"shell": "powershell"` (5.1) and `"pwsh"` (7) take PowerShell.
+- **cmd has no pipefail**: `go test ./... | findstr FAIL` reports findstr's status. Drop the pipe (the result
+  has the tail, `daleq_logs` has `grep`) or use `shell: bash`.
+- **`notify` and pool `heal` commands always run under cmd.exe**: `%DALEQ_ID% %DALEQ_STATE%`, `%DALEQ_SLOT%`,
+  not `$DALEQ_ID`.
+- **Non-ASCII output from cmd built-ins (`echo`, `type`, `dir`) and Windows PowerShell 5.1 is lost** (`h?llo`):
+  they write the console's OEM code page. Tools that write UTF-8 themselves (go, node, git, python) are fine.
+  Use `shell: bash` or `pwsh`, or start a cmd command with `chcp 65001 >nul & `.
+- **Stopping**: a timeout or cancel first sends CTRL_BREAK, then kills the whole tree 5 s later. Programs that
+  handle CTRL_BREAK and carry on (`ping` prints its statistics) run up to those 5 s longer. A killed job exits
+  with 1, not 137/143; `state` and `kill_reason` say why.
+- **Lines end in CRLF.** `fail_on`, `ready_on` and log `grep` match without the `\r`, so `ready$` works; raw
+  output from `daleq_logs` still has it.
+- **Paths are Windows paths**: the MCP `cwd` must be `C:\…`, not `/c/…` (from Git Bash, `cygpath -w "$PWD"` gives
+  it). The CLI is fine either way: Git Bash converts `/c/…` arguments for it, and without `--cwd` it passes the
+  current directory.
+- **Calling `daleq.exe` from Windows PowerShell 5.1**: it does not escape `"` inside arguments, so
+  `daleq submit -- 'Write-Output ("a")'` arrives broken. Use the MCP tools, or call daleq from Git Bash.
+
 ## From the shell (no MCP)
 
 Jobs run in the daemon's environment, not your shell's: `export X=1 && daleq submit -- script.sh` runs the
