@@ -85,9 +85,9 @@ func (p Paths) HomeID() string {
 		b := make([]byte, 8)
 		_, _ = rand.Read(b)
 		id := hex.EncodeToString(b)
-		_ = os.MkdirAll(p.Root, 0o755)
+		_ = os.MkdirAll(p.Root, 0o700)
 		// O_EXCL: of two processes creating it at once, exactly one wins and the other reads the winner's id.
-		fh, err := os.OpenFile(f, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		fh, err := os.OpenFile(f, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			continue
 		}
@@ -101,8 +101,14 @@ func (p Paths) HomeID() string {
 	return "unknown"
 }
 
-// Ensure creates the directories.
-func (p Paths) Ensure() error { return os.MkdirAll(p.Jobs(), 0o755) }
+// Ensure creates the directories. Job output and environments are private to the user: a jobs directory made
+// by an older daleq (world-readable) is tightened too.
+func (p Paths) Ensure() error {
+	if err := os.MkdirAll(p.Jobs(), 0o700); err != nil {
+		return err
+	}
+	return os.Chmod(p.Jobs(), 0o700)
+}
 
 // WriteJSON writes v to path atomically.
 func WriteJSON(path string, v any) error {
@@ -115,7 +121,7 @@ func WriteJSON(path string, v any) error {
 
 // WriteFileAtomic writes data to a temp file next to path and renames it into place.
 func WriteFileAtomic(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")

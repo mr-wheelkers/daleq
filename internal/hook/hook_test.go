@@ -73,3 +73,24 @@ func TestPreToolUse(t *testing.T) {
 		t.Fatal(code)
 	}
 }
+
+func TestBackgroundRunsAreBlockedOnlyWhenStrict(t *testing.T) {
+	bg := `{"tool_name":"Bash","tool_input":{"command":"go build ./...","run_in_background":true}}`
+	var out, errb bytes.Buffer
+	t.Setenv("DALEQ_HOOK", "")
+	if code := PreToolUse(strings.NewReader(bg), &out, &errb); code != 0 {
+		t.Fatalf("a short background command was blocked by default: %q", errb.String())
+	}
+	long := `{"tool_name":"Bash","tool_input":{"command":"tail -f x.log","run_in_background":true}}`
+	if code := PreToolUse(strings.NewReader(long), &out, &errb); code != 2 {
+		t.Fatal("a never-ending command must still be blocked in the background")
+	}
+	t.Setenv("DALEQ_HOOK", "strict")
+	if code := PreToolUse(strings.NewReader(bg), &out, &errb); code != 2 {
+		t.Fatal("DALEQ_HOOK=strict sends every background run to daleq")
+	}
+	t.Setenv("DALEQ_HOOK", "off")
+	if code := PreToolUse(strings.NewReader(long), &out, &errb); code != 0 {
+		t.Fatal("DALEQ_HOOK=off allows everything")
+	}
+}

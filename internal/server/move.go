@@ -55,7 +55,7 @@ func StatePatterns(full bool) []string {
 // buildState writes a state snapshot into the blob store and returns its sha.
 func (d *Daemon) buildState(full bool) (string, error) {
 	store := blob.In(d.Paths.Root)
-	if err := os.MkdirAll(store.Root, 0o755); err != nil {
+	if err := os.MkdirAll(store.Root, 0o700); err != nil {
 		return "", err
 	}
 	tmp, err := os.CreateTemp(store.Root, ".state-*")
@@ -167,7 +167,7 @@ func (d *Daemon) adoptLocked(node string, running []RunningJob, now time.Time) {
 				State:   model.Running, SubmittedAt: t, StartedAt: &t, Node: node}
 			j.AddEvent(now, "adopted from node %s (not in this coordinator's records)", node)
 			d.jobs[j.ID] = j
-			_ = os.MkdirAll(d.Paths.JobDir(j.ID), 0o755)
+			_ = os.MkdirAll(d.Paths.JobDir(j.ID), 0o700)
 		case j.State == model.Queued:
 			t := r.StartedAt.UTC()
 			j.State, j.StartedAt, j.Node = model.Running, &t, node

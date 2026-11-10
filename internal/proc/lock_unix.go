@@ -11,7 +11,7 @@ import (
 // HoldLock takes an exclusive advisory lock on path and keeps it until release (or until the process dies, which
 // is the point: a held lock proves its holder is alive, whatever pid numbers have been reused since).
 func HoldLock(path string) (release func(), err error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}

@@ -2,18 +2,89 @@
 
 *Named in homage to the Daleks: it exterminates hung processes.*
 
-A local task runner for coding agents. Agents hand it commands and get a job id back at once. A daemon runs the
-commands under watchdogs and keeps every output and outcome on disk. An agent never blocks on a process for
-hours, and a long build started before a rate-limit pause still has its result afterwards.
+Coding agents hang on long commands. A build, a test suite or a dev server ties up the session, a rate-limit pause
+or a crash loses the result, and a process that never ends blocks the agent for good. daleq is a small local daemon
+that runs those commands for the agent instead: it hands back a job id at once, runs the command under watchdogs,
+and keeps every output and outcome on disk, so a long build started before a pause still has its result afterwards.
 
-```
-daleq submit --wait -- go test ./...      # foreground, hands back after 9 min at most (exit 6 = still running)
-daleq wait 20261104-102825-2af8           # pick it up again
-```
+## What you get
 
-Claude Code sessions use it through MCP tools (`daleq_submit`, `daleq_wait`, `daleq_status`, `daleq_logs`,
-`daleq_cancel`, `daleq_list`, and `daleq_lease`/`daleq_release` for holding a device). A PreToolUse hook turns away Bash commands that wait or never end and points the
-agent to daleq.
+- **MCP tools** for Claude Code: `daleq_submit`, `daleq_wait` (bounded, at most 120 s per call), `daleq_status`,
+  `daleq_logs` (with grep), `daleq_cancel`, `daleq_list`, plus `daleq_lease`/`daleq_release` for holding a device.
+- **Watchdogs**: a wall-clock limit, a no-output limit, a regex that fails a job early, and a regex that marks a
+  server ready. A kill takes the whole process tree.
+- **Results that survive**: resubmitting the same command on an unchanged tree reuses the earlier result instead of
+  running it again.
+- **A hook** that turns away Bash commands that never end or only wait (dev servers, `tail -f`, watch modes, long
+  `sleep`s, polling loops) and points the agent to daleq instead. It is easy to turn off (below).
+- **A CLI** (`daleq submit --wait -- go test ./...`) and a live panel (`daleq top`) for people.
+
+Supported: macOS and Linux. Windows is experimental: the process handling is tested on Windows 11, the daemon is not
+yet.
+
+## Install
+
+As a Claude Code plugin:
+
+1. `/plugin marketplace add mr-wheelkers/daleq`
+2. `/plugin install daleq@daleq`
+3. `/daleq-setup`. It downloads the prebuilt `daleq` binary for your machine from the latest GitHub release, checks
+   it against the release's checksums and installs it to `~/.local/bin`. Then restart Claude Code so the MCP server
+   starts.
+
+The plugin brings the MCP server (`daleq mcp`), the hook (`daleq hook pretooluse`), the `daleq` skill that tells the
+agent when and how to use it, and `/daleq-status`.
+
+Without the plugin, install the binary yourself and add the MCP server: `claude mcp add daleq -- daleq mcp`.
+
+- Prebuilt: `scripts/install-release.sh [TAG]` (macOS and Linux; `PREFIX=…` to change where it goes). On Windows,
+  download `daleq_windows_amd64.exe` or `daleq_windows_arm64.exe` from the
+  [releases](https://github.com/mr-wheelkers/daleq/releases), rename it to `daleq.exe` and put it on PATH.
+- From source (Go 1.22+): `scripts/install.sh`. Re-run either one to update; both restart the daemon, and running
+  jobs are unaffected.
+
+`daleq version` prints the version and the build (the git revision, with `-dirty` for uncommitted changes).
+`daleq doctor` checks the install: binary on PATH, daemon running and the same build, hook found, jobs and pools.
+
+## Examples
+
+Ask the agent in plain words; the skill and the hook steer it to daleq:
+
+- "Run the full test suite and tell me what failed." The agent submits it, waits in bounded steps, and reads the
+  first failure lines daleq highlights, even above a long stack trace.
+- "Start the dev server and check the home page loads." The agent submits it as an `io` job with
+  `ready_on: "listening on"`, waits until it is ready, checks the page, and cancels it when done.
+- "Build the release, I'll be back in an hour." After the break, the same submit attaches to the finished job
+  instead of building again, and its output is still there.
+
+## Troubleshooting
+
+- **No daleq tools in Claude Code.** `daleq` is not on PATH, or Claude Code started before it was installed. Run
+  `/daleq-setup`, make sure `~/.local/bin` is on PATH, and restart Claude Code.
+- **The hook blocks a command you want to run directly.** Add `# daleq:allow` to that command. To turn the hook off
+  everywhere, set `DALEQ_HOOK=off`, for example in the `env` block of `~/.claude/settings.json`. `DALEQ_HOOK=strict`
+  does the opposite and also sends every background Bash run to daleq.
+- **Anything else.** `daleq doctor` names what is wrong. The daemon's log is `daemon.log` in daleq's home (below),
+  and each job's supervisor log is `jobs/<id>/supervisor.log`.
+
+## What it stores, and privacy
+
+daleq keeps its state in its home: `~/Library/Application Support/daleq` (macOS), `$XDG_STATE_HOME/daleq` or
+`~/.local/state/daleq` (Linux), `%LOCALAPPDATA%\daleq` (Windows), or `$DALEQ_HOME`. Each job's command, working
+directory, environment variables passed to it, output and outcome are stored there, readable only by you, and
+pruned 7 days after the job finishes (`retain_days`). daleq itself has no telemetry and makes no network
+connections, except between machines you join into a cluster yourself (below, mutual TLS).
+
+## Uninstall
+
+1. `/plugin uninstall daleq@daleq` (or `claude mcp remove daleq` without the plugin).
+2. `daleq service uninstall`, if you installed the always-on service.
+3. Delete `~/.local/bin/daleq` and daleq's home (above).
+
+## Support
+
+Report problems and ideas in [GitHub issues](https://github.com/mr-wheelkers/daleq/issues). Report security issues
+privately, as described in [SECURITY.md](SECURITY.md).
 
 ## How it works
 
@@ -83,34 +154,6 @@ agent to daleq.
 Exit codes: 0 succeeded, 1 failed, 3 timed out / idle-killed, 4 orphaned or daemon unreachable, 5 cancelled,
 6 still running.
 
-## Install
-
-Needs Go 1.22+. macOS and Linux are tested. On Windows (10 1803+), commands run through `cmd.exe`, each in its
-own Job Object: a stop sends CTRL_BREAK, then terminates the job, which takes grandchildren too, and a supervisor
-that dies takes its command tree with it. The process-tree and supervisor tests, and an end-to-end
-`submit --wait --timeout`, pass on a real Windows 11 PC; the daemon and socket tests do not run there yet
-(see [PLAN.md](PLAN.md)).
-
-```bash
-scripts/install.sh            # builds daleq into ~/.local/bin (PREFIX=… to change); re-run to update
-```
-
-`daleq version` prints the version, the protocol schema and the build: the git revision the binary was built
-from, with `-dirty` for uncommitted changes (`unknown` under `go run`). `daleq ping` shows the same for the
-running daemon, and `daleq doctor` warns when the daemon is a different build than the CLI. Two dirty builds of
-the same revision look alike; re-run `scripts/install.sh`, which restarts the daemon, when in doubt.
-
-As a Claude Code plugin: this repository is a plugin and a one-plugin marketplace. Run `/plugin marketplace add
-mr-wheelkers/daleq`, then `/plugin install daleq@daleq`, then `/daleq-setup`.
-The plugin brings:
-- the MCP server (`daleq mcp`)
-- the PreToolUse hook (`daleq hook pretooluse`; `DALEQ_HOOK=off` disables it, `# daleq:allow` in a command
-  exempts it)
-- the `daleq` skill
-- `/daleq-status`
-
-Without the plugin: `claude mcp add daleq -- daleq mcp`.
-
 ## Use
 
 ```bash
@@ -147,7 +190,7 @@ environment and starting options, so agents don't retype tool paths:
 
 ```toml
 [env]
-GODOT_BIN = "{{main}}/.tools/Godot_mono.app/Contents/MacOS/Godot"
+TOOL_BIN = "{{main}}/.tools/mytool/bin/mytool"
 
 [defaults]     # kind, weight, timeout, idle_timeout
 weight = 3
@@ -182,6 +225,11 @@ changing those. `daleq service uninstall` stops and removes it; running jobs are
 go vet ./... && go test -race ./...
 ```
 
+CI (`.github/workflows/build.yml`) vets and cross-compiles every push to `main` for macOS, Linux and Windows on amd64
+and arm64 (`scripts/dist.sh`, kept as a build artifact for 7 days); it does not run the tests, which run locally.
+Pushing a `v*` tag publishes those binaries and their `SHA256SUMS` as a GitHub release, which `/daleq-setup` and
+`scripts/install-release.sh` install from.
+
 The supervisor tests cover:
 - hangs, silent commands, chatty commands
 - commands that ignore SIGTERM
@@ -199,7 +247,7 @@ Plugins add job types and resource pools, all compiled into the one binary. A pl
 supervisor and watchdogs, leases slots from its pools, and returns a structured result. Slots left in a bad state
 (timeout, hang, crash) are healed before anyone reuses them.
 
-**iOS** (`--plugin ios`, simq's harness ported):
+**iOS** (`--plugin ios`, simulator test runs with a pool of simulators):
 
 ```bash
 cd MyApp && daleq submit --plugin ios --args '{"kind":"unit"}' --wait   # 0 passed, 1 failed, 2 build failed, 3 timeout, 4 infra
@@ -213,7 +261,8 @@ reached out of its dependency graph; xcodebuild prints no test total up front, s
 Counts only, never percentages: a percentage sits at 99% for minutes and says nothing. Plugins report them with
 `env.Progress(label, done, total)` (total 0 = unknown), usually from an `ExecOptions.OnLine` callback.
 
-It reads `.simq.toml`. Configure it in `config.json`:
+Per project it reads `.simq.toml` (the settings file of simq, the tool this plugin replaces). Configure it in
+`config.json`:
 
 ```json
 {"plugins": {"ios": {"workers": 2, "model": "iPhone 17", "runtime": "26.5"}}}

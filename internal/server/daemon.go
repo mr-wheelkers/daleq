@@ -436,7 +436,7 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	j := &model.Job{Schema: model.SchemaVersion, ID: newID(now), Seq: d.seq, Key: key, Fingerprint: fp, Request: r,
 		State: model.Queued, SubmittedAt: now.UTC()}
 	j.AddEvent(now, "submitted (%s, weight %d, priority %d)", r.Kind, r.Weight, r.Priority)
-	if err := os.MkdirAll(d.Paths.JobDir(j.ID), 0o755); err != nil {
+	if err := os.MkdirAll(d.Paths.JobDir(j.ID), 0o700); err != nil {
 		return model.View{}, err
 	}
 	d.jobs[j.ID] = j
