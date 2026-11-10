@@ -6,6 +6,6 @@
     "name": "Sviatoslav Kolesnyk"
   },
   "keywords": ["queue", "background", "watchdog", "timeout", "mcp", "tasks"],
-  "license": "MIT",
+  "license": "Apache-2.0",
   "repository": "https://github.com/mr-wheelkers/daleq"
 }
