@@ -378,9 +378,11 @@ peers once their coordinator has been quiet for twice `lease_sec`, and the jobs 
 
 ## Roadmap
 
-daleq grows into a general runner with plugins (iOS simulators from
-[simq](https://github.com/mr-wheelkers/simq), Android emulators, QEMU VMs), all in Go. See [PLAN.md](PLAN.md).
+Next: a full test pass on Windows, then plugins for Android emulators and QEMU VMs, beside the iOS one. Designs that
+are worth having but not built yet are in [IDEAS.md](IDEAS.md).
 
 ## License
 
-MIT
+daleq was created by Sviatoslav Kolesnyk and is licensed under the [Apache License 2.0](LICENSE): free to use, change
+and share. Copies and derived works must keep the [NOTICE](NOTICE) file and mark what they changed. The licence
+covers the code, not the name: a fork should use a name of its own rather than "daleq".
