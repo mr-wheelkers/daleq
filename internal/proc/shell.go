@@ -22,7 +22,14 @@ func ShellNamed(name, cmd string) (*exec.Cmd, error) {
 	case "powershell", "pwsh":
 		return exec.Command(name, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd), nil
 	case "sh", "bash":
-		return exec.Command(name, "-c", cmd), nil
+		bin := Resolve(name)
+		if bin == "" {
+			if runtime.GOOS == "windows" {
+				return nil, fmt.Errorf("shell %s: no Git Bash found (install Git for Windows, or set DALEQ_BASH to a bash.exe; the WSL launcher is not used)", name)
+			}
+			return nil, fmt.Errorf("shell %s: not found on PATH", name)
+		}
+		return exec.Command(bin, "-c", cmd), nil
 	}
 	return nil, fmt.Errorf("unknown shell %q (one of %v)", name, Shells)
 }

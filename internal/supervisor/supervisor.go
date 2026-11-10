@@ -4,6 +4,7 @@
 package supervisor
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -100,6 +101,9 @@ func (m *matcher) flush() {
 }
 
 func (m *matcher) line(l []byte) {
+	// CRLF output (cmd.exe, most Windows tools): without this, `ready$` never matched, and the \r in a kill reason
+	// sent the cursor back over "fail_on matched: …" when it was printed.
+	l = bytes.TrimSuffix(l, []byte("\r"))
 	if m.failOn != nil && m.failHit == "" && m.failOn.Match(l) {
 		s := string(l)
 		if len(s) > 200 {

@@ -19,8 +19,8 @@ and keeps every output and outcome on disk, so a long build started before a pau
   `sleep`s, polling loops) and points the agent to daleq instead. It is easy to turn off (below).
 - **A CLI** (`daleq submit --wait -- go test ./...`) and a live panel (`daleq top`) for people.
 
-Supported: macOS and Linux. Windows is experimental: the process handling is tested on Windows 11, the daemon is not
-yet.
+Supported: macOS and Linux. Windows is experimental: the process handling and the daemon are tested on Windows 11
+(see [Windows](#windows) for how cmd.exe and PowerShell behave differently).
 
 ## Install
 
@@ -361,7 +361,38 @@ daleq cluster backup-ca DIR                     # keep the CA key safe (needed t
 **Windows nodes.** A Windows machine joins like any other (`daleq.exe cluster join …`). Jobs run under `cmd.exe` by
 default; `--shell powershell|pwsh|bash|sh|cmd` picks another and sends the job to a node that has it. Each command
 tree is a Job Object, so a kill takes all of it. `daleq service install` registers a scheduled task at logon. Git
-never prompts on a node: snapshot checkouts run with Git Credential Manager set to never interactive.
+never prompts on a node: snapshot checkouts run with Git Credential Manager set to never interactive. See
+[Windows](#windows) for how jobs behave there.
+
+## Windows
+
+daleq runs commands as the Windows shells run them and does not try to make them behave like sh. What that means
+for anyone (or any agent) submitting jobs on Windows:
+
+- **Shells.** The default is `cmd.exe`, whoever submits: a command written for bash (`;`, `$VAR`, single quotes,
+  `2>/dev/null`) fails or does something else. `--shell bash` and `--shell sh` are Git for Windows' bash and sh,
+  with pipefail; they are never the WSL launcher (`C:\Windows\System32\bash.exe`), which would run the job inside
+  Linux. `DALEQ_BASH` (or Claude Code's `CLAUDE_CODE_GIT_BASH_PATH`) names another bash.exe. `--shell powershell` is
+  Windows PowerShell 5.1, `--shell pwsh` PowerShell 7. To run something in WSL, say so: `wsl -- make test`.
+- **No pipefail in cmd.exe**: a pipeline's status is its last command's.
+- **`notify` and pool `heal` commands** always run under `cmd.exe`: `%DALEQ_ID%`, `%DALEQ_SLOT%`.
+- **Text encoding.** cmd built-ins and Windows PowerShell 5.1 write piped output in the console's OEM code page, so
+  characters outside it come out as `?`. Programs that write UTF-8 themselves are unaffected; for the rest, use
+  bash or pwsh, or begin the command with `chcp 65001 >nul & `.
+- **Stopping.** A timeout, idle kill or cancel sends CTRL_BREAK to the tree, then terminates the Job Object after
+  the 5 s grace. Programs that handle CTRL_BREAK and keep going (`ping` prints statistics) run out the grace. Killed
+  jobs report exit code 1; the state and kill reason say why.
+- **CRLF.** Output keeps its `\r\n`. `fail_on`, `ready_on`, `--grep`, the tail and highlights ignore the `\r`, so
+  `$` anchors work.
+- **Paths.** A job's directory is a Windows path (`C:\src\app`). MCP's `cwd` refuses MSYS paths (`/c/src/app`);
+  the CLI gets them already converted when called from Git Bash.
+- **Calling the CLI from Windows PowerShell 5.1** loses `"` inside arguments (a PowerShell bug with native
+  programs); call it from Git Bash or cmd, or use MCP. A UTF-8 byte order mark that PowerShell puts in front of
+  piped input is ignored by `daleq mcp` and `daleq hook`.
+- **Files in use.** Windows cannot delete a file that is open, so a running job's directory stays until it ends.
+
+Tests: `go test ./...` runs on Windows as on unix; the daemon, MCP and CLI suites are written for sh and stay unix
+only (they also pass on Windows with sh routed to Git Bash, apart from cmd-only behaviour above).
 
 **Access.** Nodes also detect, locally and without reading any secret, what they can reach or sign with: `ssh-key`,
 `gh-auth` (GitHub CLI logged in), `codesign` (macOS signing identities) and `ios-profiles` (provisioning profiles).
@@ -378,7 +409,7 @@ peers once their coordinator has been quiet for twice `lease_sec`, and the jobs 
 
 ## Roadmap
 
-Next: a full test pass on Windows, then plugins for Android emulators and QEMU VMs, beside the iOS one. Designs that
+Next: plugins for Android emulators and QEMU VMs, beside the iOS one. Designs that
 are worth having but not built yet are in [IDEAS.md](IDEAS.md).
 
 ## License

@@ -120,7 +120,8 @@ func TestAttachments(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := AttachFiles(files, []TestFailure{{Test: "AppUITests/LoginTests/testLogin()", Target: "AppUITests"}, {Test: "AppTests/Unrelated/testY()"}})
-	if !reflect.DeepEqual(out[0].Attachments, []string{"/art/a.png", "/art/b.png"}) || out[1].Attachments != nil {
+	want := []string{filepath.Join("/art", "a.png"), filepath.Join("/art", "b.png")}
+	if !reflect.DeepEqual(out[0].Attachments, want) || out[1].Attachments != nil {
 		t.Fatalf("%+v", out)
 	}
 }

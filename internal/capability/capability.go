@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mr-wheelkers/daleq/internal/proc"
 )
 
 // Entry is one tool in the catalog.
@@ -143,7 +145,12 @@ func detect(e Entry) (string, bool) {
 		return "", false
 	}
 	bin := expandWin(e.Detect[0])
-	if _, err := exec.LookPath(bin); err != nil {
+	if !filepath.IsAbs(bin) {
+		// The same lookup jobs use: on Windows, "bash" is Git Bash, never the WSL launcher.
+		if bin = proc.Resolve(bin); bin == "" {
+			return "", false
+		}
+	} else if _, err := exec.LookPath(bin); err != nil {
 		return "", false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

@@ -68,6 +68,11 @@ func TestPreToolUse(t *testing.T) {
 	if code := PreToolUse(in, &out, &errb); code != 2 || !strings.Contains(errb.String(), "daleq") {
 		t.Fatalf("%d %q", code, errb.String())
 	}
+	// A byte order mark (PowerShell pipes add one) must not turn the hook off.
+	in = strings.NewReader("\xef\xbb\xbf" + `{"tool_name":"Bash","tool_input":{"command":"tail -f x.log"}}`)
+	if code := PreToolUse(in, &out, &errb); code != 2 {
+		t.Fatalf("with a BOM: %d", code)
+	}
 	in = strings.NewReader(`{"tool_name":"Read","tool_input":{}}`)
 	if code := PreToolUse(in, &out, &errb); code != 0 {
 		t.Fatal(code)

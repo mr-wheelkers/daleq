@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -99,7 +100,9 @@ func Serve(cl client.Client, in io.Reader, out io.Writer) error {
 	sc.Buffer(make([]byte, 1<<20), 16<<20)
 	var wg sync.WaitGroup
 	for sc.Scan() {
-		line := sc.Bytes()
+		// A UTF-8 byte order mark, which Windows tools (PowerShell pipes, some editors) put in front of text, would
+		// make the first request (initialize) unparseable.
+		line := bytes.TrimPrefix(sc.Bytes(), []byte("\xef\xbb\xbf"))
 		if len(strings.TrimSpace(string(line))) == 0 {
 			continue
 		}
