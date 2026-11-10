@@ -1,6 +1,6 @@
 # Ideas
 
-Designs that are worth having but not worth building yet. [PLAN.md](PLAN.md) keeps the protocol and data model
+Designs that are worth having but not worth building yet. daleq keeps the protocol and data model
 open for them (placement is a scoring function, nodes report capabilities and caches, jobs keep history), so
 each can be added without breaking clusters already running.
 

@@ -378,8 +378,8 @@ peers once their coordinator has been quiet for twice `lease_sec`, and the jobs 
 
 ## Roadmap
 
-daleq grows into a general runner with plugins (iOS simulators from
-[simq](https://github.com/mr-wheelkers/simq), Android emulators, QEMU VMs), all in Go. See [PLAN.md](PLAN.md).
+Next: a full test pass on Windows, then plugins for Android emulators and QEMU VMs, beside the iOS one. Designs that
+are worth having but not built yet are in [IDEAS.md](IDEAS.md).
 
 ## License
 
