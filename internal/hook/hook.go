@@ -157,22 +157,25 @@ func Check(cmd string, background bool) string {
 }
 
 // PreToolUse reads the hook input and exits 2 with a reason (shown to the agent) to block, 0 to allow.
-// DALEQ_HOOK=off disables it.
+// DALEQ_HOOK=off disables it. Background runs are left alone unless DALEQ_HOOK=strict: Claude Code bounds them
+// itself, and turning all of them away is more than someone who just installed daleq expects.
 func PreToolUse(in io.Reader, stdout, stderr io.Writer) int {
-	if os.Getenv("DALEQ_HOOK") == "off" {
+	mode := os.Getenv("DALEQ_HOOK")
+	if mode == "off" {
 		return 0
 	}
 	var h input
 	if err := json.NewDecoder(in).Decode(&h); err != nil || h.ToolName != "Bash" {
 		return 0
 	}
-	why := Check(h.ToolInput.Command, h.ToolInput.RunInBackground)
+	why := Check(h.ToolInput.Command, h.ToolInput.RunInBackground && mode == "strict")
 	if why == "" {
 		return 0
 	}
-	fmt.Fprintf(stderr, "Blocked: this command %s. Submit it to daleq instead, which runs it under watchdogs and "+
-		"never blocks you: the daleq_submit MCP tool (then daleq_wait, ≤120s per call), or "+
+	fmt.Fprintf(stderr, "Blocked by the daleq hook: this command %s. Submit it to daleq instead, which runs it under "+
+		"watchdogs and never blocks you: the daleq_submit MCP tool (then daleq_wait, ≤120s per call), or "+
 		"`daleq submit --wait -- <cmd>` in the foreground (hands back after 9 min with exit 6; `daleq wait ID` resumes). "+
-		"Servers: kind=io with ready_on. If this really must run directly, append `# daleq:allow`.\n", why)
+		"Servers: kind=io with ready_on. If this really must run directly, append `# daleq:allow`. "+
+		"The user can turn this hook off with DALEQ_HOOK=off.\n", why)
 	return 2
 }

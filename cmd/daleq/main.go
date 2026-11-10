@@ -218,7 +218,7 @@ func launchSupervisor(paths store.Paths, id string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	logf, err := os.OpenFile(filepath.Join(paths.JobDir(id), "supervisor.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	logf, err := os.OpenFile(filepath.Join(paths.JobDir(id), "supervisor.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return 0, err
 	}

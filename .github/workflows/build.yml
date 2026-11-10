@@ -1,0 +1,45 @@
+# Cross-compiles daleq for macOS, Linux and Windows (amd64 and arm64) on every push to main, and publishes those
+# binaries as a GitHub release when a v* tag is pushed. One Linux job, vet and build only: the test suite runs
+# locally (it is long and mostly exercises process trees, which would burn CI minutes for little gain).
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # only used by the release step, on tags
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Cross-compile
+        run: sh scripts/dist.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daleq-${{ github.sha }}
+          path: dist/*
+          retention-days: 7
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

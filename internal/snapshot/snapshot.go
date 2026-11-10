@@ -203,7 +203,7 @@ func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store 
 	repo := filepath.Join(home, "repos", hex.EncodeToString(sum[:8])+".git")
 	env := gitEnv()
 	if _, err := os.Stat(repo); err != nil {
-		if err := os.MkdirAll(filepath.Dir(repo), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(repo), 0o700); err != nil {
 			return "", err
 		}
 		if _, err := git(ctx, filepath.Dir(repo), env, "init", "-q", "--bare", repo); err != nil {

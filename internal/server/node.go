@@ -597,7 +597,7 @@ func (a *NodeAgent) SyncOnce() bool {
 		}
 	}
 	for _, id := range res.Cancel {
-		_ = os.WriteFile(a.Paths.Cancel(id), nil, 0o644)
+		_ = os.WriteFile(a.Paths.Cancel(id), nil, 0o600)
 		if a.Signal != nil && a.pids[id] > 0 {
 			a.Signal(a.pids[id])
 		}
@@ -732,7 +732,7 @@ func (a *NodeAgent) prepareAsync(o StartOrder) {
 	if a.needsCheckout(o) {
 		a.worktrees[o.ID] = o.Snapshot
 	}
-	_ = os.MkdirAll(a.Paths.JobDir(o.ID), 0o755)
+	_ = os.MkdirAll(a.Paths.JobDir(o.ID), 0o700)
 	go func() {
 		logf := func(format string, args ...any) { a.noteJob(o.ID, format, args...) }
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
@@ -805,7 +805,7 @@ func (a *NodeAgent) collectPrepared() {
 
 // noteJob writes a line of daleq's own into a job's output, before its supervisor starts.
 func (a *NodeAgent) noteJob(id, format string, args ...any) {
-	f, err := os.OpenFile(a.Paths.Log(id), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(a.Paths.Log(id), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return
 	}
@@ -848,7 +848,7 @@ func (a *NodeAgent) start(o StartOrder) *Launch {
 	if o.Spec.Plugin != "" && a.PluginConfig != nil {
 		o.Spec.PluginConfig = a.PluginConfig[o.Spec.Plugin] // plugin jobs and heals run with this node's settings
 	}
-	if err := os.MkdirAll(a.Paths.JobDir(o.ID), 0o755); err != nil {
+	if err := os.MkdirAll(a.Paths.JobDir(o.ID), 0o700); err != nil {
 		return &Launch{Err: err.Error()}
 	}
 	os.Remove(a.Paths.Status(o.ID))
@@ -1037,7 +1037,7 @@ func (a *NodeAgent) keepOutputs(id string, st *model.Status, r *NodeReport) bool
 
 func (a *NodeAgent) packOutputs(id string, spec supervisor.Spec) (map[string]model.Output, error) {
 	st := blob.In(a.Paths.Root)
-	if err := os.MkdirAll(st.Root, 0o755); err != nil {
+	if err := os.MkdirAll(st.Root, 0o700); err != nil {
 		return nil, err
 	}
 	outs := map[string]model.Output{}

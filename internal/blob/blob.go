@@ -47,7 +47,7 @@ func (s Store) Put(r io.Reader, want string) (string, int64, error) {
 	if want != "" && !Valid(want) {
 		return "", 0, fmt.Errorf("bad blob name %q", want)
 	}
-	if err := os.MkdirAll(s.Root, 0o755); err != nil {
+	if err := os.MkdirAll(s.Root, 0o700); err != nil {
 		return "", 0, err
 	}
 	tmp, err := os.CreateTemp(s.Root, ".put-*")
@@ -68,7 +68,7 @@ func (s Store) Put(r io.Reader, want string) (string, int64, error) {
 		return "", 0, ErrMismatch
 	}
 	dst := s.Path(sha)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return "", 0, err
 	}
 	if _, err := os.Stat(dst); err == nil {

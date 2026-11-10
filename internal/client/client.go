@@ -253,7 +253,7 @@ func (c Client) startDaemon() error {
 	if err := c.Paths.Ensure(); err != nil {
 		return err
 	}
-	logf, err := os.OpenFile(c.Paths.DaemonLog(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	logf, err := os.OpenFile(c.Paths.DaemonLog(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}

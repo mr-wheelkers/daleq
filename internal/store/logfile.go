@@ -70,7 +70,7 @@ type LogWriter struct {
 
 // OpenLog opens a job's output for appending. capBytes <= 0 means no cap.
 func OpenLog(p Paths, id string, capBytes int64) (*LogWriter, error) {
-	f, err := os.OpenFile(p.Log(id), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(p.Log(id), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +139,7 @@ func (w *LogWriter) rotate() error {
 		w.seg.Close()
 		w.seg = nil
 	}
-	f, err := os.OpenFile(w.paths.segPath(w.id, w.written), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(w.paths.segPath(w.id, w.written), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}

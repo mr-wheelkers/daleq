@@ -414,7 +414,7 @@ func (d *Daemon) enqueueHealLocked(ref model.SlotRef) {
 	} else {
 		j.AddEvent(now, "heal %s queued", ref)
 	}
-	if err := os.MkdirAll(d.Paths.JobDir(j.ID), 0o755); err != nil {
+	if err := os.MkdirAll(d.Paths.JobDir(j.ID), 0o700); err != nil {
 		d.Logf("heal %s: %v", ref, err)
 		return
 	}
