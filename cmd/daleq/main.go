@@ -13,7 +13,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -40,6 +42,10 @@ const usage = `daleq — run long commands for agents without blocking them
       --force             rerun even if the key matches a finished success
       --timeout SEC       wall clock (default 1800)             --idle-timeout SEC  no output → killed (default 600, 0 = off)
       --fail-on RE        output regex that ends the job as failed
+      --ok-exit N[,N]     exit codes besides 0 that mean success (e.g. 77 = skipped); repeatable
+      --pass-env NAME     give the job this variable of the submitting shell (repeatable; PREFIX* for all with
+                          the prefix). Jobs inherit the daemon's environment, not this shell's; submit notes
+                          exported variables the job won't get
       --no-pipefail       a pipeline's status is its last command's (default: any failing command fails it)
       --ready-on RE       output regex that marks the job ready (keeps running)
       --lock NAME[:shared][:cluster]  named lock, repeatable (cluster: one holder across all machines)
@@ -56,9 +62,14 @@ const usage = `daleq — run long commands for agents without blocking them
                           "claude" = resume --session headlessly with a one-line report
       --plugin NAME --args JSON   run a plugin's job type instead of CMD (e.g. --plugin ios --args '{"kind":"unit"}')
       --cwd DIR  --label TEXT  --session ID  --wait  --until-ready  --max-wait SEC  --json
+      --quiet, -q         with --wait: only the state line and the last lines of output
+      -qq                 with --wait: only the state line on success (plus a warning if the output looks like a
+                          failure) and the test runner's summary line when it printed one (go, pytest, dotnet,
+                          cargo, jest, vitest, gtest, ctest, mocha, rspec); the last lines too when it did not succeed
+      --summary RE        with -q/-qq: the last run of output lines matching RE (RE2) instead of the built-in ones
   daleq status [REF] [--json]       one job (REF = id, key, or a unique part of an id); without REF: list
-  daleq list [--all] [--limit N] [--json]
-  daleq wait REF [--max-wait SEC] [--until-ready] [--json]
+  daleq list [--all] [--limit N] [--label TEXT] [--json]   labels show in full; --label: only those containing TEXT
+  daleq wait REF [--max-wait SEC] [--until-ready] [--json | -q | -qq] [--summary RE]
   daleq logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]
   daleq cancel REF
   daleq pools [--json]               resource pools of plugins and the state of each slot
@@ -369,22 +380,60 @@ func defaultMaxWait() int {
 }
 
 // parse accepts flags anywhere before "--" (Go's flag package stops at the first positional).
+// joinCommand turns the arguments after -- into the shell command a job runs. One argument is a shell command
+// as written (`-- 'make test | tail'`). Several are a command and its arguments, each quoted where the shell
+// would split or expand it, so `-- grep "a b" f` runs grep with "a b" as one argument, as typed.
+func joinCommand(args []string) string {
+	if len(args) == 1 {
+		return args[0]
+	}
+	out := make([]string, len(args))
+	for i, a := range args {
+		out[i] = shellQuote(a)
+	}
+	return strings.Join(out, " ")
+}
+
+func shellQuote(a string) string {
+	safe := a != ""
+	for _, c := range a {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("_@%+=:,./-", c)) {
+			safe = false
+			break
+		}
+	}
+	switch {
+	case safe:
+		return a
+	case runtime.GOOS == "windows": // cmd.exe: double quotes, no expansion to guard against inside them but %VAR%
+		return `"` + strings.ReplaceAll(a, `"`, `\"`) + `"`
+	}
+	return "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+}
+
+// parse parses flags anywhere among the positional arguments, until a "--": everything after it is positional,
+// verbatim (`daleq submit --wait -- dotnet build -warnaserror`).
 func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 	fs.SetOutput(io.Discard)
 	var pos []string
 	for {
 		if err := fs.Parse(args); err != nil {
-			return nil, usageError{err.Error()}
+			msg := err.Error()
+			if strings.HasPrefix(msg, "flag provided but not defined") && len(pos) > 0 {
+				msg += " (if it is the command's, put the command after --: daleq " + fs.Name() + " [flags] -- CMD...)"
+			}
+			return nil, usageError{msg}
 		}
-		args = fs.Args()
-		if len(args) == 0 {
+		rest := fs.Args()
+		// flag.Parse consumes a "--" terminator itself; it was one if it is the token just before rest.
+		if n := len(args) - len(rest); n > 0 && args[n-1] == "--" {
+			return append(pos, rest...), nil
+		}
+		if len(rest) == 0 {
 			return pos, nil
 		}
-		if args[0] == "--" {
-			return append(pos, args[1:]...), nil
-		}
-		pos = append(pos, args[0])
-		args = args[1:]
+		pos = append(pos, rest[0])
+		args = rest[1:]
 	}
 }
 
@@ -427,8 +476,20 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	untilReady := fs.Bool("until-ready", false, "")
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
 	asJSON := fs.Bool("json", false, "")
+	quiet := fs.Bool("quiet", false, "")
+	fs.BoolVar(quiet, "q", false, "")
+	quieter := fs.Bool("qq", false, "")
+	summary := fs.String("summary", "", "")
 	noPipefail := fs.Bool("no-pipefail", false, "")
+	var passEnv, okExit multi
+	fs.Var(&passEnv, "pass-env", "")
+	fs.Var(&okExit, "ok-exit", "")
 	pos, err := parse(fs, args)
+	if err == nil && *summary != "" {
+		if _, rerr := regexp.Compile(*summary); rerr != nil {
+			return 64, usageError{fmt.Sprintf("--summary: %v", rerr)} // before submitting, not after
+		}
+	}
 	if err != nil {
 		return 64, err
 	}
@@ -444,7 +505,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		}
 		r.Args = json.RawMessage(*argsJSON)
 	}
-	r.Cmd = strings.Join(pos, " ")
+	r.Cmd = joinCommand(pos)
 	r.Kind = model.Kind(*kind)
 	if *idle >= 0 {
 		r.IdleTimeoutSec = idle
@@ -506,8 +567,29 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		}
 		r.Resources[name] += n
 	}
+	for _, c := range okExit {
+		for _, part := range strings.Split(c, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(part))
+			if err != nil || n <= 0 || n > 255 {
+				return 64, usageError{"--ok-exit wants exit codes 1-255, got " + c}
+			}
+			r.OkExit = append(r.OkExit, n)
+		}
+	}
+	for _, kv := range os.Environ() {
+		k, v, _ := strings.Cut(kv, "=")
+		if _, set := r.Env[k]; !set && passes(passEnv, k) {
+			if r.Env == nil {
+				r.Env = map[string]string{}
+			}
+			r.Env[k] = v
+		}
+	}
 	if r.Session == "" {
 		r.Session = os.Getenv("CLAUDE_SESSION_ID")
+	}
+	if cl.Remote == nil {
+		noteUnforwarded(cl, r.Env, stderr)
 	}
 	res, err := cl.Call(server.Request{Op: server.OpSubmit, Job: &r})
 	if err != nil {
@@ -518,24 +600,148 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		if *asJSON {
 			return 0, printJSON(stdout, v)
 		}
-		note := ""
-		if v.Attached {
-			note = fmt.Sprintf(" (attached to existing job, %s)", v.State)
-		}
 		fmt.Fprintln(stdout, v.ID)
-		fmt.Fprintf(stderr, "daleq: %s %s%s\n", v.ID, describeState(v), note)
+		if n := reusedNote(v); n != "" {
+			fmt.Fprintf(stderr, "daleq: %s %s\n", v.ID, n)
+		} else if v.Attached {
+			fmt.Fprintf(stderr, "daleq: %s %s (attached: the same command is already %s)\n", v.ID, describeState(v), v.State)
+		} else {
+			fmt.Fprintf(stderr, "daleq: %s %s\n", v.ID, describeState(v))
+		}
 		return 0, nil
 	}
-	if v.Attached {
+	if n := reusedNote(v); n != "" && !*asJSON {
+		fmt.Fprintf(stdout, "%s %s\n", v.ID, n) // stdout: a reused result must never pass for a fresh one
+	} else if v.Attached {
 		fmt.Fprintf(stderr, "daleq: attached to %s (%s)\n", v.ID, v.State)
 	}
-	return finishWait(cl, v.ID, time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, stdout, stderr)
+	return finishWait(cl, v.ID, time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, quietLevel(*quiet, *quieter), *summary, stdout, stderr)
 }
 
-func finishWait(cl client.Client, ref string, maxWait time.Duration, untilReady, asJSON bool, stdout, stderr io.Writer) (int, error) {
+// passes reports whether --pass-env patterns (NAME, or PREFIX*) name the variable k.
+func passes(patterns []string, k string) bool {
+	for _, p := range patterns {
+		if p == k || (strings.HasSuffix(p, "*") && strings.HasPrefix(k, strings.TrimSuffix(p, "*"))) {
+			return true
+		}
+	}
+	return false
+}
+
+// shellOnly are variables of an interactive or agent shell that no job is expected to need.
+var shellOnly = regexp.MustCompile(`^(_|PWD|OLDPWD|SHLVL|PS[1-4]|TERM|COLUMNS|LINES|SHELL|LOGNAME|USER|HOME|TMPDIR|MAIL|` +
+	`LANG|LC_\w+|(TERM|ITERM|VSCODE|SSH|XPC|TMUX|STY|CLAUDE|CLAUDECODE|ANTHROPIC|OTEL|DALEQ|Apple|COLORTERM|WINDOWID|` +
+	`DISPLAY|SECURITYSESSIONID|COMMAND_MODE|LaunchInstanceID|MallocNanoZone|CODEX|CURSOR|ENABLE|NODE_OPTIONS|BASH_FUNC|` +
+	`OLDPWD|GIT_EDITOR|EDITOR|PAGER|__\w*|_\w*)\w*)$`)
+
+// unforwarded are the names of the submitter's variables (KEY=VALUE) that a job will not get: not in the
+// daemon's environment, not passed with --env, and not shell plumbing. Sorted.
+func unforwarded(mine, daemonNames []string, env map[string]string) []string {
+	daemon := map[string]bool{}
+	for _, k := range daemonNames {
+		daemon[k] = true
+	}
+	var missing []string
+	for _, kv := range mine {
+		k, _, _ := strings.Cut(kv, "=")
+		if _, set := env[k]; !set && !daemon[k] && !shellOnly.MatchString(k) {
+			missing = append(missing, k)
+		}
+	}
+	sort.Strings(missing)
+	return missing
+}
+
+// noteUnforwarded tells the submitter which of its exported variables the job will not see: jobs inherit the
+// daemon's environment, not the submitting shell's, so `export X=1 && daleq submit -- script` runs without X.
+// Names only, never values; shell and agent plumbing is left out.
+func noteUnforwarded(cl client.Client, env map[string]string, stderr io.Writer) {
+	res, err := cl.Call(server.Request{Op: server.OpPing, All: true})
+	if err != nil || res.EnvNames == nil {
+		return // an older daemon: nothing to compare with
+	}
+	missing := unforwarded(os.Environ(), res.EnvNames, env)
+	if len(missing) == 0 {
+		return
+	}
+	if len(missing) > 8 {
+		missing = append(missing[:8], fmt.Sprintf("… %d more", len(missing)-8))
+	}
+	fmt.Fprintf(stderr, "daleq: note: the job does not get %s from this shell (jobs inherit the daemon's environment): --env K=V or --pass-env NAME\n",
+		strings.Join(missing, ", "))
+}
+
+// reusedNote says that submit returned an earlier finished run instead of running the command, or "".
+func reusedNote(v model.View) string {
+	if !v.Attached || v.FinishedAt == nil {
+		return ""
+	}
+	return fmt.Sprintf("REUSED: an earlier run of the same command on the same tree, %s %s ago; --force runs it again",
+		v.State, time.Since(*v.FinishedAt).Round(time.Second))
+}
+
+// summaryLine matches the result lines of common test runners, for -qq: go test's ok lines, pytest's
+// "== 3 passed in 0.1s ==", VSTest's "Passed! - Failed: 0, Passed: 12…", MTP's "Test run summary:" and its
+// total/failed/succeeded/skipped lines, cargo's "test result:", jest's "Tests: 5 passed", vitest's "Tests 5 passed",
+// gtest's "[  PASSED  ] 5 tests", ctest's "100% tests passed", mocha's "5 passing (12ms)" and rspec's "5 examples".
+const summaryLine = `^(ok\s+\S+\s|=+ .*(\d+ (passed|failed)|no tests ran).* =+$|\s*(Passed|Failed|Skipped)!\s+-|\s*Test run summary:|\s+(total|failed|succeeded|skipped): \d+$|test result: |\s*Tests:?\s+\d+ |\[  PASSED  \] \d+ test|\d+% tests passed|\s+\d+ passing \(|\d+ examples?, \d+ failures?)`
+
+// summaryLines returns the last run of adjacent output lines matching re (MTP prints its summary over five lines),
+// at most 6: the end of the run, which a long go test ./... ends with.
+func summaryLines(cl client.Client, v model.View, re string) []string {
+	const window = 8 << 20 // the summary is at the end; don't scan a huge log from the start
+	offset := max(v.LogSize-window, 0)
+	var run []string
+	var runEnd int64 = -1
+	for {
+		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: v.ID, Offset: offset, MaxBytes: 1 << 20, Grep: re})
+		if err != nil || res.Grep == nil {
+			return run
+		}
+		for _, entry := range strings.Split(strings.TrimSuffix(res.Grep.Text, "\n"), "\n") {
+			at, line, ok := strings.Cut(entry, ": ")
+			n, err := strconv.ParseInt(at, 10, 64)
+			if !ok || err != nil {
+				continue
+			}
+			if n != runEnd && n != runEnd+1 { // +1: the grep drops a CRLF line's \r
+				run = run[:0]
+			}
+			run = append(run, strings.TrimRight(line, " \t"))
+			runEnd = n + int64(len(line)) + 1
+		}
+		if !res.Grep.More || res.Grep.NextOffset <= offset {
+			break
+		}
+		offset = res.Grep.NextOffset
+	}
+	if len(run) > 6 {
+		run = run[len(run)-6:]
+	}
+	return run
+}
+
+// quietLevel is 0 (full output), 1 (-q: state line and last lines) or 2 (-qq: the last lines only on failure).
+func quietLevel(q, qq bool) int {
+	switch {
+	case qq:
+		return 2
+	case q:
+		return 1
+	}
+	return 0
+}
+
+// finishWait waits for a job and prints it: in full, as JSON, or quiet (see quietLevel).
+func finishWait(cl client.Client, ref string, maxWait time.Duration, untilReady, asJSON bool, quiet int, summary string, stdout, stderr io.Writer) (int, error) {
+	if summary != "" {
+		if _, err := regexp.Compile(summary); err != nil {
+			return 64, usageError{fmt.Sprintf("--summary: %v", err)}
+		}
+	}
 	last := ""
 	v, err := cl.WaitFor(ref, maxWait, untilReady, func(v model.View) {
-		if s := describeState(v); s != last {
+		if s := describeState(v); s != last && quiet == 0 {
 			fmt.Fprintf(stderr, "daleq: %s %s\n", v.ID, s)
 			last = s
 		}
@@ -546,6 +752,33 @@ func finishWait(cl client.Client, ref string, maxWait time.Duration, untilReady,
 	if asJSON {
 		if err := printJSON(stdout, v); err != nil {
 			return 4, err
+		}
+	} else if quiet > 0 {
+		fmt.Fprintf(stdout, "%s  %s\n", v.ID, describeState(v))
+		ok := v.State == model.Succeeded || (untilReady && v.State == model.Ready)
+		shown := ""
+		switch {
+		case quiet == 1 || !ok:
+			if v.Tail != "" {
+				fmt.Fprintln(stdout, v.Tail)
+				shown = v.Tail
+			}
+		case v.State == model.Succeeded:
+			if l := mcp.FailureLine.FindString(v.Tail); l != "" { // -qq hides the tail, so never a hidden failure
+				fmt.Fprintf(stdout, "warning: exit 0, but the output has a %q line (daleq logs %s --tail 30)\n", strings.TrimSpace(l), v.ID)
+			}
+		}
+		// The summary says what a bare "succeeded" can't (12 tests passed, or none ran); with -q, unless the tail has it.
+		if v.State.Terminal() && (summary != "" || quiet == 2) {
+			re := summary
+			if re == "" {
+				re = summaryLine
+			}
+			for _, l := range summaryLines(cl, v, re) {
+				if !strings.Contains(shown, l) {
+					fmt.Fprintln(stdout, l)
+				}
+			}
 		}
 	} else {
 		printView(stdout, v, true)
@@ -567,11 +800,15 @@ func waitCmd(cl client.Client, args []string, stdout, stderr io.Writer) (int, er
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
 	untilReady := fs.Bool("until-ready", false, "")
 	asJSON := fs.Bool("json", false, "")
+	quiet := fs.Bool("quiet", false, "")
+	fs.BoolVar(quiet, "q", false, "")
+	quieter := fs.Bool("qq", false, "")
+	summary := fs.String("summary", "", "")
 	pos, err := parse(fs, args)
 	if err != nil || len(pos) != 1 {
-		return 64, usageError{"usage: daleq wait REF [--max-wait SEC] [--until-ready] [--json]"}
+		return 64, usageError{"usage: daleq wait REF [--max-wait SEC] [--until-ready] [--json | -q | -qq] [--summary RE]"}
 	}
-	return finishWait(cl, pos[0], time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, stdout, stderr)
+	return finishWait(cl, pos[0], time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, quietLevel(*quiet, *quieter), *summary, stdout, stderr)
 }
 
 func status(cl client.Client, args []string, stdout io.Writer) (int, error) {
@@ -600,12 +837,27 @@ func list(cl client.Client, args []string, stdout io.Writer) (int, error) {
 	all := fs.Bool("all", false, "")
 	limit := fs.Int("limit", 10, "")
 	asJSON := fs.Bool("json", false, "")
+	label := fs.String("label", "", "")
 	if _, err := parse(fs, args); err != nil {
 		return 64, err
 	}
-	res, err := cl.Call(server.Request{Op: server.OpList, All: *all, Limit: *limit})
+	req := server.Request{Op: server.OpList, All: *all, Limit: *limit}
+	if *label != "" {
+		req.All = true // filter everything, then apply the limit
+	}
+	res, err := cl.Call(req)
 	if err != nil {
 		return 4, err
+	}
+	if *label != "" {
+		want := strings.ToLower(*label)
+		var kept []model.View
+		for _, v := range res.Jobs {
+			if strings.Contains(strings.ToLower(v.Request.Label), want) && (*all || len(kept) < *limit || v.State.Active()) {
+				kept = append(kept, v)
+			}
+		}
+		res.Jobs = kept
 	}
 	if *asJSON {
 		return 0, printJSON(stdout, res.Jobs)
@@ -614,7 +866,11 @@ func list(cl client.Client, args []string, stdout io.Writer) (int, error) {
 		fmt.Fprintln(stdout, "no jobs")
 	}
 	for _, v := range res.Jobs {
-		fmt.Fprintf(stdout, "%s  %-30s  %s\n", v.ID, describeState(v), short(v.Request.Cmd, 60))
+		what := short(v.Request.Cmd, 60)
+		if v.Request.Label != "" {
+			what = "[" + v.Request.Label + "] " + short(v.Request.Cmd, 40)
+		}
+		fmt.Fprintf(stdout, "%s  %-30s  %s\n", v.ID, describeState(v), what)
 	}
 	return 0, nil
 }
@@ -688,6 +944,10 @@ func logs(cl client.Client, args []string, stdout, stderr io.Writer) (int, error
 	}
 }
 
+// cancelWait bounds how long cancel waits for a job's processes to exit: the supervisor's SIGTERM grace (5 s) and
+// then some.
+const cancelWait = 15 * time.Second
+
 func cancel(cl client.Client, args []string, stdout io.Writer) (int, error) {
 	if len(args) != 1 {
 		return 64, usageError{"usage: daleq cancel REF"}
@@ -696,7 +956,17 @@ func cancel(cl client.Client, args []string, stdout io.Writer) (int, error) {
 	if err != nil {
 		return 4, err
 	}
-	fmt.Fprintf(stdout, "%s %s\n", res.Job.ID, describeState(*res.Job))
+	v := *res.Job
+	if !v.State.Terminal() { // a running job: return once its process tree is gone, not when the signal is sent
+		if w, err := cl.WaitFor(v.ID, cancelWait, false, nil); err == nil {
+			v = w
+		}
+	}
+	if !v.State.Terminal() {
+		fmt.Fprintf(stdout, "%s stop signal sent; still stopping after %s (daleq status %s)\n", v.ID, cancelWait, v.ID)
+		return model.StillRunning, nil
+	}
+	fmt.Fprintf(stdout, "%s %s\n", v.ID, describeState(v))
 	return 0, nil
 }
 

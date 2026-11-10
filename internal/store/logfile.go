@@ -277,6 +277,16 @@ func (p Paths) readRange(id string, from, to int64) []byte {
 	return out
 }
 
+// terminalLine is what a terminal shows for a line: a progress bar redraws itself with \r (curl --progress-bar
+// writes one 28 KB line of them), so only the text after the last \r is kept. A CRLF ending is dropped.
+func terminalLine(l string) string {
+	l = strings.TrimSuffix(l, "\r")
+	if i := strings.LastIndexByte(l, '\r'); i >= 0 {
+		return l[i+1:]
+	}
+	return l
+}
+
 // TailLines returns the last n lines of a job's output (reading at most the last 256 KiB).
 func (p Paths) TailLines(id string, n int) string {
 	size := p.LogSize(id)
@@ -288,6 +298,9 @@ func (p Paths) TailLines(id string, n int) string {
 	lines := strings.Split(text, "\n")
 	if start > 0 && len(lines) > 1 {
 		lines = lines[1:] // the first one is probably cut
+	}
+	for i, l := range lines {
+		lines[i] = terminalLine(l)
 	}
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]

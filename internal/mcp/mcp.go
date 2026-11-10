@@ -185,6 +185,8 @@ func tools() []any {
 				"cmd": str("Shell command (sh -o pipefail -c; cmd /C on Windows). Runs with stdin closed and CI=true. " +
 					"A pipeline fails when any command in it fails, so `go test ./... 2>&1 | tail -30` reports go test's failure. " +
 					"No need to pipe through tail/head: the result has the last lines and daleq_logs reads the rest."),
+				"ok_exit": map[string]any{"type": "array", "items": map[string]any{"type": "integer"},
+					"description": "Exit codes besides 0 that mean success, e.g. [77] for a script's \"skipped\""},
 				"pipefail":         boolean("Default true. false: a pipeline's status is its last command's (plain sh)"),
 				"cwd":              str("Absolute working directory; default: the project directory"),
 				"kind":             map[string]any{"type": "string", "enum": []string{"cpu", "io"}, "description": "cpu: builds/tests (weighted pool); io: downloads, servers, polling"},
@@ -315,9 +317,9 @@ type summary struct {
 	Next         string                  `json:"next,omitempty"`
 }
 
-// failureLine matches the lines test runners and compilers print when something failed. A succeeded job whose tail
+// FailureLine matches the lines test runners and compilers print when something failed. A succeeded job whose tail
 // has one probably hid a failure (`cmd; echo done`, `|| true`, a pipe with pipefail off).
-var failureLine = regexp.MustCompile(`(?m)^(FAIL\b|--- FAIL|panic: |npm ERR!|error(\[E\d+\])?: |fatal: |Traceback \(most recent call last\))`)
+var FailureLine = regexp.MustCompile(`(?m)^(FAIL\b|--- FAIL|panic: |npm ERR!|error(\[E\d+\])?: |fatal: |Traceback \(most recent call last\))`)
 
 // sec rounds a time to whole seconds: agents don't need the microseconds, and they cost tokens.
 func sec(t *time.Time) *time.Time {
@@ -347,7 +349,7 @@ func summarize(v model.View) summary {
 	case model.Ready:
 		s.Next = "ready and still running; daleq_cancel when done with it"
 	case model.Succeeded:
-		if l := failureLine.FindString(v.Tail); l != "" {
+		if l := FailureLine.FindString(v.Tail); l != "" {
 			s.Warning = fmt.Sprintf("exit 0, but the output has a %q line: a failure may be hidden (cmd; other, || true, or pipefail off)", strings.TrimSpace(l))
 		}
 	case model.Failed:
@@ -440,6 +442,8 @@ func previousRun(cl client.Client, v model.View, force bool) string {
 		why = "only successes are reused"
 	case force:
 		why = "force"
+	case !server.FinishedRunReusable(v.Request):
+		why = "a finished server (ready_on) or io job without outputs is never reused: it ran again"
 	case v.Fingerprint == "":
 		why = "cwd is not a git tree, so its source can't be compared"
 	case prev.Fingerprint != v.Fingerprint:
@@ -461,9 +465,12 @@ const maxHighlights = 10
 // error (a --- FAIL or DATA RACE far above the end of a stack trace) without paging through daleq_logs. The daemon
 // scans the whole output, the kept head and tail of a capped log included.
 func highlights(cl client.Client, v model.View) []string {
-	tailStart := v.LogSize - int64(len(v.Tail)) - 1 // lines from here on are in the tail already
-	if v.LogSize == 0 || tailStart <= 0 {
-		return nil
+	if v.LogSize == 0 || v.LogSize <= int64(len(v.Tail))+1 {
+		return nil // the tail is the whole output
+	}
+	inTail := map[string]bool{} // shown already (the tail is what a terminal shows, so compare text, not offsets)
+	for _, l := range strings.Split(v.Tail, "\n") {
+		inTail[l] = true
 	}
 	res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: v.ID, Grep: highlightLines, MaxBytes: 4096})
 	if err != nil || res.Grep == nil {
@@ -471,8 +478,8 @@ func highlights(cl client.Client, v model.View) []string {
 	}
 	var out []string
 	for _, l := range strings.Split(strings.TrimSuffix(res.Grep.Text, "\n"), "\n") {
-		off, _, ok := strings.Cut(l, ": ")
-		if n, err := strconv.ParseInt(off, 10, 64); !ok || err != nil || n >= tailStart {
+		off, line, ok := strings.Cut(l, ": ")
+		if _, err := strconv.ParseInt(off, 10, 64); !ok || err != nil || inTail[line] {
 			continue
 		}
 		if out = append(out, l); len(out) == maxHighlights {
@@ -578,7 +585,13 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		if err != nil {
 			return "", err
 		}
-		return jobText(cl, *res.Job)
+		v := *res.Job
+		if !v.State.Terminal() { // answer once the process tree is gone (SIGTERM grace is 5 s), not on the signal
+			if w, err := cl.Call(server.Request{Op: server.OpWait, Ref: v.ID, MaxWaitSec: 15}); err == nil && w.Job != nil {
+				v = *w.Job
+			}
+		}
+		return jobText(cl, v)
 	case "daleq_logs":
 		if a.MaxBytes <= 0 {
 			a.MaxBytes = 16 * 1024

@@ -276,6 +276,27 @@ func (c Client) startDaemon() error {
 	return fmt.Errorf("daemon did not come up; see %s", c.Paths.DaemonLog())
 }
 
+// ReconnectFor is how long a wait keeps trying to reach the daemon after losing it (a restart for an update, a
+// coordinator moving): the job runs on under its supervisor meanwhile.
+var ReconnectFor = 30 * time.Second
+
+// callRetrying is Call for requests that are safe to repeat: a lost connection (the daemon restarting mid-call) is
+// retried for ReconnectFor; an answer from the daemon, error or not, is returned as is.
+func (c Client) callRetrying(req server.Request) (server.Response, error) {
+	give := time.Now().Add(ReconnectFor)
+	for pause := 200 * time.Millisecond; ; pause = min(pause*2, 3*time.Second) {
+		res, err := c.Call(req)
+		var answered *Error
+		if err == nil || errors.As(err, &answered) || !time.Now().Before(give) {
+			if err != nil && answered == nil {
+				err = fmt.Errorf("%w (lost the daemon for %s while waiting; the job may still be running: daleq wait %s)", err, ReconnectFor, req.Ref)
+			}
+			return res, err
+		}
+		time.Sleep(pause)
+	}
+}
+
 // WaitFor waits up to maxWait in total (0 = no limit), in server-bounded chunks, and returns the last view.
 func (c Client) WaitFor(ref string, maxWait time.Duration, untilReady bool, progress func(model.View)) (model.View, error) {
 	var deadline time.Time
@@ -293,7 +314,7 @@ func (c Client) WaitFor(ref string, maxWait time.Duration, untilReady bool, prog
 				chunk = left
 			}
 		}
-		res, err := c.Call(server.Request{Op: server.OpWait, Ref: ref, MaxWaitSec: chunk.Seconds(), UntilReady: untilReady})
+		res, err := c.callRetrying(server.Request{Op: server.OpWait, Ref: ref, MaxWaitSec: chunk.Seconds(), UntilReady: untilReady})
 		if err != nil {
 			return model.View{}, err
 		}
@@ -428,7 +449,7 @@ func prepareHere(paths store.Paths, j model.Request) (model.Request, error) {
 			return j, err
 		}
 	}
-	j.SourceFingerprint = fingerprint.Of(j.Cwd)
+	j.SourceFingerprint = fingerprint.OfCommand(j.Cwd, j.Cmd, j.Outputs)
 	j.Prepared = true
 	return j, nil
 }

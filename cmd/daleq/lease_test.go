@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -113,5 +114,127 @@ func TestLeaseCLI(t *testing.T) {
 	}
 	if code, _, _ = runCLI(t, "lease"); code != 64 {
 		t.Fatalf("usage: %d", code)
+	}
+}
+
+func TestSubmitPassesDashArgumentsAndQuiet(t *testing.T) {
+	cliDaemon(t)
+	dir := t.TempDir()
+	code, out, errOut := runCLI(t, "submit", "--cwd", dir, "--key", "-", "--wait", "-q", "--", "printf", "[%s]", "-n", "a b", "-warnaserror")
+	if code != 0 || !strings.HasSuffix(out, "\n[-n][a b][-warnaserror]\n") || strings.Count(out, "\n") != 2 || errOut != "" {
+		t.Fatalf("code %d, out %q, stderr %q", code, out, errOut)
+	}
+	if !strings.Contains(strings.SplitN(out, "\n", 2)[0], "succeeded") {
+		t.Fatalf("first line is the state: %q", out)
+	}
+	if code, _, errOut := runCLI(t, "submit", "--cwd", dir, "printf", "-n", "x"); code != 64 || !strings.Contains(errOut, "after --") {
+		t.Fatalf("an unknown flag without -- points at --: %d %q", code, errOut)
+	}
+}
+
+func TestCancelReturnsOnceStopped(t *testing.T) {
+	cliDaemon(t)
+	_, out, _ := runCLI(t, "submit", "--cwd", t.TempDir(), "--key", "-", "--kind", "io", "--", "echo up; sleep 30")
+	id := strings.TrimSpace(out)
+	for i := 0; i < 100; i++ { // until it runs
+		if _, s, _ := runCLI(t, "status", id); strings.Contains(s, "running") {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	code, out, _ := runCLI(t, "cancel", id)
+	if code != 0 || !strings.Contains(out, "cancelled") {
+		t.Fatalf("cancel should report the final state: %d %q", code, out)
+	}
+}
+
+func TestReusedResultIsLoudAndLabelsFilter(t *testing.T) {
+	cliDaemon(t)
+	dir := t.TempDir()
+	for _, args := range [][]string{{"init", "-q"}, {"-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Skipf("git unavailable: %v %s", err, out)
+		}
+	}
+	os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("in.json\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "in.json"), []byte("7"), 0o644)
+	submit := func() string {
+		_, out, _ := runCLI(t, "submit", "--cwd", dir, "--label", "p4-live final", "--wait", "-q", "--", "cat in.json")
+		return out
+	}
+	if out := submit(); strings.Contains(out, "REUSED") || !strings.HasSuffix(out, "\n7\n") {
+		t.Fatalf("first run: %q", out)
+	}
+	if out := submit(); !strings.Contains(out, "REUSED") || !strings.Contains(out, "--force") {
+		t.Fatalf("a reused result says so on stdout, even with -q: %q", out)
+	}
+	os.WriteFile(filepath.Join(dir, "in.json"), []byte("9"), 0o644) // gitignored, but named by the command
+	if out := submit(); strings.Contains(out, "REUSED") || !strings.HasSuffix(out, "\n9\n") {
+		t.Fatalf("an edited input the command names must run again: %q", out)
+	}
+	runCLI(t, "submit", "--cwd", dir, "--key", "-", "--label", "other", "--wait", "-q", "--", "true")
+	_, out, _ := runCLI(t, "list", "--label", "LIVE FINAL")
+	if strings.Count(out, "\n") != 2 || !strings.Contains(out, "[p4-live final] cat in.json") || strings.Contains(out, "other") {
+		t.Fatalf("list --label: %q", out)
+	}
+}
+
+func TestOkExitCountsAsSuccess(t *testing.T) {
+	cliDaemon(t)
+	dir := t.TempDir()
+	code, out, _ := runCLI(t, "submit", "--cwd", dir, "--key", "-", "--ok-exit", "77", "--wait", "-q", "--", "echo skipped; exit 77")
+	if code != 0 || !strings.Contains(out, "succeeded (exit 77)") {
+		t.Fatalf("ok exit: %d %q", code, out)
+	}
+	if code, out, _ := runCLI(t, "submit", "--cwd", dir, "--key", "-", "--ok-exit", "77", "--wait", "-q", "--", "exit 3"); code != 1 || !strings.Contains(out, "failed") {
+		t.Fatalf("other codes still fail: %d %q", code, out)
+	}
+	if code, _, _ := runCLI(t, "submit", "--ok-exit", "abc", "--", "true"); code != 64 {
+		t.Fatalf("bad --ok-exit: %d", code)
+	}
+}
+
+func TestQuieterShowsTheTailOnlyOnFailure(t *testing.T) {
+	cliDaemon(t)
+	dir := t.TempDir()
+	run := func(cmd string) (int, string) {
+		code, out, _ := runCLI(t, "submit", "--cwd", dir, "--key", "-", "--wait", "-qq", "--", cmd)
+		return code, out
+	}
+	if code, out := run("echo building; echo done"); code != 0 || strings.Count(out, "\n") != 1 || !strings.Contains(out, "succeeded") {
+		t.Fatalf("success: one line: %d %q", code, out)
+	}
+	if code, out := run("echo '--- FAIL: TestX'; true"); code != 0 || !strings.Contains(out, "warning:") || !strings.Contains(out, "--- FAIL") {
+		t.Fatalf("a success that reads like a failure warns: %d %q", code, out)
+	}
+	if code, out := run("echo broke; exit 2"); code != 1 || !strings.HasSuffix(out, "\nbroke\n") {
+		t.Fatalf("failure keeps the tail: %d %q", code, out)
+	}
+}
+
+func TestQuieterPrintsTheTestSummary(t *testing.T) {
+	cliDaemon(t)
+	dir := t.TempDir()
+	run := func(args ...string) (int, string) {
+		code, out, _ := runCLI(t, append([]string{"submit", "--cwd", dir, "--key", "-", "--wait", "-qq"}, args...)...)
+		return code, out
+	}
+	// MTP prints its summary over several lines, with CRLF on Windows; the whole run comes back.
+	mtp := `printf 'building\r\nTest run summary: Passed!\r\n  total: 12\r\n  failed: 0\r\n  succeeded: 12\r\n  skipped: 0\r\n  duration: 1s\r\n'`
+	code, out := run("--", mtp)
+	if code != 0 || !strings.Contains(out, "succeeded") || !strings.Contains(out, "\nTest run summary: Passed!\n  total: 12\n  failed: 0\n  succeeded: 12\n  skipped: 0\n") || strings.Contains(out, "building") {
+		t.Fatalf("mtp summary: %d %q", code, out)
+	}
+	if _, out := run("--", "printf 'ok  \\tex/a\\t0.1s\\nnoise\\nok  \\tex/b\\t0.2s\\n'"); !strings.HasSuffix(out, "\nok  \tex/b\t0.2s\n") || strings.Contains(out, "ex/a") || strings.Contains(out, "noise") {
+		t.Fatalf("the last run only: %q", out)
+	}
+	if _, out := run("--", "echo nothing to see"); strings.Count(out, "\n") != 1 {
+		t.Fatalf("no summary, one line: %q", out)
+	}
+	if _, out := run("--summary", `^built \d+`, "--", "echo built 3 targets; echo ok  x y"); !strings.HasSuffix(out, "\nbuilt 3 targets\n") || strings.Contains(out, "ok  x") {
+		t.Fatalf("--summary replaces the built-in patterns: %q", out)
+	}
+	if code, _, _ := runCLI(t, "submit", "--cwd", dir, "--wait", "-qq", "--summary", "(", "--", "true"); code != 64 {
+		t.Fatalf("a bad --summary is a usage error: %d", code)
 	}
 }

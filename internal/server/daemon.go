@@ -347,6 +347,13 @@ func newID(at time.Time) string {
 
 // Submit queues a request, or attaches to an earlier job with the same key and source fingerprint that is still
 // active or finished successfully (unless Force).
+// FinishedRunReusable reports whether a finished success of r can stand in for running r again. A build or test
+// leaves its result behind; a server (ready_on), a VM or a poll (io without declared outputs) is worth only its
+// running process or its answer now, so resubmitting one after it ended runs it again.
+func FinishedRunReusable(r model.Request) bool {
+	return r.ReadyOn == "" && (r.Kind != model.IO || len(r.Outputs) > 0)
+}
+
 func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	r, err := d.normalize(r)
 	if err == nil && r.Plugin != "" && !r.Prepared {
@@ -359,7 +366,7 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	}
 	fp := r.SourceFingerprint
 	if !r.Prepared {
-		fp = fingerprint.Of(r.Cwd) // outside the lock: it runs git
+		fp = fingerprint.OfCommand(r.Cwd, r.Cmd, r.Outputs) // outside the lock: it runs git
 	}
 	key := r.Key
 	switch key {
@@ -409,10 +416,10 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 			}
 			// An active job is joined by key alone: two copies of one build at once is the worse mistake (and a
 			// running job may change the tree itself). A finished success is reused only for the same, known
-			// source tree.
+			// source tree, and only when its result outlives it (see FinishedRunReusable).
 			reusable := j.State.Active() ||
-				(!r.Force && fp != "" && j.Fingerprint == fp && j.State == model.Succeeded && j.FinishedAt != nil &&
-					now.Sub(*j.FinishedAt) < time.Duration(d.Config.ReuseHours)*time.Hour)
+				(!r.Force && FinishedRunReusable(r) && fp != "" && j.Fingerprint == fp && j.State == model.Succeeded &&
+					j.FinishedAt != nil && now.Sub(*j.FinishedAt) < time.Duration(d.Config.ReuseHours)*time.Hour)
 			if reusable && (match == nil || j.Seq > match.Seq) {
 				match = j
 			}
@@ -471,7 +478,7 @@ type lockState struct {
 func (d *Daemon) startLocked(j *model.Job, node string, now time.Time) {
 	r := j.Request
 	spec := supervisor.Spec{Cmd: r.Cmd, Cwd: r.Cwd, Env: r.Env, TimeoutSec: r.TimeoutSec, IdleTimeoutSec: *r.IdleTimeoutSec,
-		FailOn: r.FailOn, ReadyOn: r.ReadyOn, Path: r.Path, Plugin: r.Plugin, Args: r.Args, Shell: r.Shell}
+		FailOn: r.FailOn, ReadyOn: r.ReadyOn, OkExit: r.OkExit, Path: r.Path, Plugin: r.Plugin, Args: r.Args, Shell: r.Shell}
 	if d.Config.MaxLogMB > 0 {
 		spec.LogCapBytes = int64(d.Config.MaxLogMB) << 20
 	}

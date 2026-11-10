@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/model"
@@ -75,10 +76,13 @@ type Response struct {
 	Pools   map[string]Pool `json:"pools,omitempty"`
 	Version string          `json:"version,omitempty"`
 	Build   string          `json:"build,omitempty"` // ping: Build() of the daemon binary
-	Sync    *SyncResponse   `json:"sync,omitempty"`
-	Nodes   []NodeView      `json:"nodes,omitempty"`
-	Lease   *Lease          `json:"lease,omitempty"`
-	Leases  []Lease         `json:"leases,omitempty"`
+	// EnvNames (ping with All) are the names, never the values, of the daemon's environment variables, which
+	// jobs inherit: a client can tell which of its own a job would not get.
+	EnvNames []string      `json:"env_names,omitempty"`
+	Sync     *SyncResponse `json:"sync,omitempty"`
+	Nodes    []NodeView    `json:"nodes,omitempty"`
+	Lease    *Lease        `json:"lease,omitempty"`
+	Leases   []Lease       `json:"leases,omitempty"`
 }
 
 // Handle answers one request.
@@ -113,6 +117,13 @@ func (d *Daemon) Handle(req Request) Response {
 	case OpPing:
 		res.Version = Version
 		res.Build = Build()
+		if req.All {
+			for _, kv := range os.Environ() {
+				if k, _, ok := strings.Cut(kv, "="); ok {
+					res.EnvNames = append(res.EnvNames, k)
+				}
+			}
+		}
 		return res
 	case OpSubmit:
 		if req.Job == nil {

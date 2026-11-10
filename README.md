@@ -65,13 +65,18 @@ agent to daleq.
   Kills go to the whole process group: SIGTERM, then SIGKILL after 5 s. Grandchildren that keep the output pipe
   open can't hold a finished job hostage.
 - **Idempotency.** The key defaults to cmd + cwd + env, and is matched together with a fingerprint of the git
-  tree (HEAD + diff + untracked files). Resubmitting attaches to a job that is still running, or that succeeded
-  on the same tree in the last 24 h. If anything changed, the command runs again. Failures always rerun. Use
+  tree (HEAD + diff + untracked files) plus the contents of the files the command names as inputs, gitignored or not
+  (`replay .pilot/s05.json`; not redirect targets, `-o`/`--out` values or declared outputs). Resubmitting attaches to a job that is still running, or that succeeded
+  on the same tree in the last 24 h. If anything changed, the command runs again. Failures always rerun, and so
+  do finished servers (`ready_on`) and `io` jobs without `--output` (VMs, polls): their value was the running
+  process, not a result. A reused result says so (`REUSED: … --force runs it again`, on stdout). Use
   `--key` for your own keys, `--key -` to opt out, and `--force` to rerun.
 - **Bounded waits.**
   - A server-side `wait` blocks at most 120 s.
   - `daleq submit --wait` / `daleq wait` block at most `--max-wait`: default 540 s, under an agent's 10-minute
-    shell timeout. They exit 6 if the job is still running.
+    shell timeout (`DALEQ_MAX_WAIT` sets the default, for agents with shorter shell timeouts). They exit 6 if
+    the job is still running. A wait that loses the daemon (a restart for an update) reconnects for 30 s and
+    carries on.
   - Every response carries the job's `submitted_at`, `started_at`, `ready_at` and `finished_at` (RFC 3339, UTC),
     exit code, kill reason, queue position, output size and, once finished, the last 30 lines.
 
@@ -109,13 +114,15 @@ Without the plugin: `claude mcp add daleq -- daleq mcp`.
 ## Use
 
 ```bash
-daleq submit [flags] -- CMD...      # prints the id; --wait / --until-ready to block (bounded)
+daleq submit [flags] -- CMD...      # prints the id; --wait / --until-ready to block (bounded); -q: short result, -qq: tail only on failure (a test summary line on success; --summary RE)
+    # jobs get the daemon's environment: --env K=V, --pass-env NAME|PREFIX* for the shell's; --ok-exit 77
+    # one CMD argument is a shell command ('make test | tail'); several are quoted as typed (-- grep "a b" f)
     --kind cpu|io  --weight N  --priority N  --key K  --force
     --timeout SEC  --idle-timeout SEC  --fail-on RE  --ready-on RE
     --lock NAME[:shared]  --resource POOL[:N]  --env K=V  --cwd DIR  --label TEXT  --max-wait SEC  --json
 daleq status [REF] [--json]          # REF = id, key, or a unique part of an id
-daleq list [--all] [--limit N]
-daleq wait REF [--max-wait SEC] [--until-ready]
+daleq list [--all] [--limit N] [--label TEXT]   # --label: jobs whose label contains TEXT
+daleq wait REF [--max-wait SEC] [--until-ready] [-q]
 daleq logs REF [--tail N | --offset N] [--follow]   # --grep RE: only matching lines, as OFFSET: line
 daleq cancel REF
 daleq top [--once] [--every SEC] [--recent N]   # live panel: nodes, running/queued jobs, pools, recent outcomes

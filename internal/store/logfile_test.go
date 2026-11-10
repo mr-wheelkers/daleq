@@ -158,6 +158,20 @@ func TestReadLogBeforeAnyOutput(t *testing.T) {
 	}
 }
 
+func TestTailLinesShowsWhatATerminalWould(t *testing.T) {
+	p := newJob(t)
+	w, err := OpenLog(p, "j", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bar := strings.Repeat("##########  10%\r", 2000) + "####################  100.0%\n"
+	w.Write([]byte("downloading\r\n" + bar + "done\n"))
+	w.Close()
+	if got := p.TailLines("j", 30); got != "downloading\n####################  100.0%\ndone" {
+		t.Fatalf("%q", got)
+	}
+}
+
 func TestGrepLog(t *testing.T) {
 	p := newJob(t)
 	w, err := OpenLog(p, "j", 0)

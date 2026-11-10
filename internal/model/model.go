@@ -139,6 +139,7 @@ type Request struct {
 	IdleTimeoutSec *int   `json:"idle_timeout_sec,omitempty"` // no output for this long = hung; default 600, 0 = off
 	FailOn         string `json:"fail_on,omitempty"`          // regex on output: end the job early as failed
 	ReadyOn        string `json:"ready_on,omitempty"`         // regex on output: mark ready, keep running
+	OkExit         []int  `json:"ok_exit,omitempty"`          // exit codes besides 0 that mean success (e.g. 77 = skipped)
 	Locks          []Lock `json:"locks,omitempty"`
 
 	// Notify is a shell command the daemon runs when the job ends, with DALEQ_ID, DALEQ_STATE, DALEQ_EXIT,
