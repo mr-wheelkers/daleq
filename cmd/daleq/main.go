@@ -27,6 +27,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/mcp"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/proc"
+	"github.com/mr-wheelkers/daleq/internal/project"
 	"github.com/mr-wheelkers/daleq/internal/server"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
@@ -441,8 +442,8 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	fs := flag.NewFlagSet("submit", flag.ContinueOnError)
 	var r model.Request
 	var envs, locks, resources multi
-	kind := fs.String("kind", "cpu", "")
-	fs.IntVar(&r.Weight, "weight", 1, "")
+	kind := fs.String("kind", "", "") // unset: the project's default, then the daemon's (cpu)
+	fs.IntVar(&r.Weight, "weight", 0, "")
 	fs.IntVar(&r.Priority, "priority", 0, "")
 	fs.StringVar(&r.Key, "key", "", "")
 	fs.BoolVar(&r.Force, "force", false, "")
@@ -584,6 +585,17 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 			}
 			r.Env[k] = v
 		}
+	}
+	applied, err := project.Apply(&r)
+	if err != nil {
+		return 64, usageError{err.Error()} // don't run without the environment the project asked for
+	}
+	if len(applied.Env) > 0 && !*quieter {
+		note := "daleq: project env: " + strings.Join(applied.Env, ", ")
+		if applied.Pinned && cl.Cluster {
+			note += " (runs on this machine: the values are local paths)"
+		}
+		fmt.Fprintln(stderr, note)
 	}
 	if r.Session == "" {
 		r.Session = os.Getenv("CLAUDE_SESSION_ID")

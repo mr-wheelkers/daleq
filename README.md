@@ -142,6 +142,25 @@ Home is `$DALEQ_HOME`, else `~/Library/Application Support/daleq` (macOS), `$XDG
 `$DALEQ_SOCKET`; when the home path is too long for a unix socket (~104 bytes), daleq uses
 `/tmp/daleq-<uid>/<hash>.sock` in a directory only you can open.
 
+**Per project.** A `.daleq.toml` at the root of a repository gives every job submitted there (CLI or MCP) the same
+environment and starting options, so agents don't retype tool paths:
+
+```toml
+[env]
+GODOT_BIN = "{{main}}/.tools/Godot_mono.app/Contents/MacOS/Godot"
+
+[defaults]     # kind, weight, timeout, idle_timeout
+weight = 3
+```
+
+`{{root}}` is the checkout the job runs in and `{{main}}` the main checkout, which is what a worktree needs to reach
+gitignored tools. `.daleq.local.toml` (gitignore it) overrides the file for one machine and is read from the main
+checkout, so worktrees see it too. Anything the submit sets itself wins (`--env`, `--pass-env`, `--weight`, …). A job
+using a `{{root}}`, `{{main}}` or local value stays on the submitting machine unless it names an `--os` or `--node`. A
+mistake in either file stops the submit instead of running without the environment. Submit reports the variables it
+set, names only (`project_env` over MCP; `-qq` omits it). Values are stored with each job, so keep secrets out and use
+`--pass-env` for those.
+
 **Watching.** `daleq top` redraws a panel in place every second: each node's CPU and IO use, running jobs with
 their phase, progress counts, slots and how long they have been quiet, the queue in order, pool health (free, busy, healing,
 broken) and the last finished jobs. Ctrl-C quits. With `--once`, or when stdout is not a terminal, it prints one

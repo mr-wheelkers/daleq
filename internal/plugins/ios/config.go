@@ -9,149 +9,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
+
+	"github.com/mr-wheelkers/daleq/internal/tomlite"
 )
 
 // ConfigFile is the per-project settings file, kept compatible with simq.
 const ConfigFile = ".simq.toml"
-
-// tomlValue is a value of the subset of TOML .simq.toml uses: strings, integers, booleans, string arrays.
-type tomlValue struct {
-	str   *string
-	num   *int
-	b     *bool
-	array []string
-	isArr bool
-}
-
-func (v tomlValue) String() (string, bool) {
-	if v.str != nil {
-		return *v.str, true
-	}
-	return "", false
-}
-
-func (v tomlValue) Strings() ([]string, bool) {
-	if v.isArr {
-		return v.array, true
-	}
-	if v.str != nil {
-		return []string{*v.str}, true
-	}
-	return nil, false
-}
-
-// parseTOML reads key = value lines (with [section] prefixes) — enough for .simq.toml.
-func parseTOML(text string) (map[string]tomlValue, error) {
-	out := map[string]tomlValue{}
-	section := ""
-	for i, raw := range strings.Split(text, "\n") {
-		line := strings.TrimSpace(stripComment(raw))
-		if line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			section = strings.TrimSpace(line[1 : len(line)-1])
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		k = strings.TrimSpace(k)
-		if !ok || k == "" {
-			return nil, fmt.Errorf("line %d: expected key = value", i+1)
-		}
-		val, err := parseTOMLValue(strings.TrimSpace(v))
-		if err != nil {
-			return nil, fmt.Errorf("line %d: %v", i+1, err)
-		}
-		if section != "" {
-			k = section + "." + k
-		}
-		out[k] = val
-	}
-	return out, nil
-}
-
-func stripComment(line string) string {
-	var q rune
-	for i, c := range line {
-		switch {
-		case q != 0:
-			if c == q {
-				q = 0
-			}
-		case c == '"' || c == '\'':
-			q = c
-		case c == '#':
-			return line[:i]
-		}
-	}
-	return line
-}
-
-func unquote(t string) (string, bool) {
-	if len(t) < 2 || (t[0] != '"' && t[0] != '\'') || t[len(t)-1] != t[0] {
-		return "", false
-	}
-	inner := t[1 : len(t)-1]
-	if t[0] == '"' {
-		inner = strings.ReplaceAll(strings.ReplaceAll(inner, `\"`, `"`), `\\`, `\`)
-	}
-	return inner, true
-}
-
-func parseTOMLValue(t string) (tomlValue, error) {
-	switch t {
-	case "true", "false":
-		b := t == "true"
-		return tomlValue{b: &b}, nil
-	}
-	if n, err := strconv.Atoi(t); err == nil {
-		return tomlValue{num: &n}, nil
-	}
-	if s, ok := unquote(t); ok {
-		return tomlValue{str: &s}, nil
-	}
-	if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]") {
-		inner := strings.TrimSpace(t[1 : len(t)-1])
-		v := tomlValue{isArr: true, array: []string{}}
-		if inner == "" {
-			return v, nil
-		}
-		var items []string
-		var cur strings.Builder
-		var q rune
-		for _, c := range inner {
-			switch {
-			case q != 0:
-				cur.WriteRune(c)
-				if c == q {
-					q = 0
-				}
-			case c == '"' || c == '\'':
-				q = c
-				cur.WriteRune(c)
-			case c == ',':
-				items = append(items, cur.String())
-				cur.Reset()
-			default:
-				cur.WriteRune(c)
-			}
-		}
-		if strings.TrimSpace(cur.String()) != "" {
-			items = append(items, cur.String())
-		}
-		for _, it := range items {
-			s, ok := unquote(strings.TrimSpace(it))
-			if !ok {
-				return v, fmt.Errorf("array items must be strings: %s", strings.TrimSpace(it))
-			}
-			v.array = append(v.array, s)
-		}
-		return v, nil
-	}
-	return tomlValue{}, fmt.Errorf("cannot read value %s", t)
-}
 
 // ProjectConfig is .simq.toml plus what autodetection fills in.
 type ProjectConfig struct {
@@ -208,7 +72,7 @@ func LoadProject(dir string) (ProjectConfig, error) {
 		if err != nil {
 			return cfg, err
 		}
-		v, err := parseTOML(string(data))
+		v, err := tomlite.Parse(string(data))
 		if err != nil {
 			return cfg, fmt.Errorf("%s: %v", found, err)
 		}
@@ -223,8 +87,8 @@ func LoadProject(dir string) (ProjectConfig, error) {
 			}
 		}
 		num := func(k string, dst *int) {
-			if x := v[k]; x.num != nil {
-				*dst = *x.num
+			if n, ok := v[k].Int(); ok {
+				*dst = n
 			}
 		}
 		if w, ok := v["workdir"].String(); ok {
@@ -252,8 +116,7 @@ func LoadProject(dir string) (ProjectConfig, error) {
 		num("timeout", &cfg.Timeout)
 		num("build_timeout", &cfg.BuildTimeout)
 		num("test_timeout", &cfg.TestTimeout)
-		if x := v["idle_timeout"]; x.num != nil {
-			n := *x.num
+		if n, ok := v["idle_timeout"].Int(); ok {
 			cfg.IdleTimeout = &n
 		}
 	}
