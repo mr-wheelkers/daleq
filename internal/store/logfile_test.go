@@ -2,7 +2,9 @@ package store
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"regexp"
 	"strings"
@@ -214,5 +216,52 @@ func TestGrepLogAcrossTheDroppedMiddle(t *testing.T) {
 	if r.Matches != 3 || len(lines) != 3 || lines[0] != "0: line 00000" || !strings.Contains(lines[1], "bytes of output dropped") ||
 		lines[2] != fmt.Sprintf("%d: line 01999", len(data)-11) {
 		t.Fatalf("%+v", r)
+	}
+}
+
+// A copy follows a log that is still rotating. Whatever the timing, a dropped range must come back as a gap: the
+// reader's marker line in the copy would be taken for output and shift every offset after it.
+func TestReadLogChunkNeverCopiesTheMarker(t *testing.T) {
+	p := newJob(t)
+	w, err := OpenLog(p, "j", 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		line := bytes.Repeat([]byte("x"), 63)
+		line = append(line, '\n')
+		for i := 0; i < 40000; i++ {
+			if _, err := w.Write(line); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	var off int64
+	for {
+		data, next, gap, err := p.ReadLogChunk("j", off, 512)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // rotated away on every retry: the node's sync tries again the same way
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(data, []byte("[daleq]")) {
+			t.Fatalf("the marker came back as output at %d: %q", off, data)
+		}
+		if !gap && next != off+int64(len(data)) {
+			t.Fatalf("read %d bytes at %d but next is %d", len(data), off, next)
+		}
+		off = next
+		select {
+		case <-done:
+			if next >= p.LogSize("j") {
+				return
+			}
+		default:
+		}
 	}
 }

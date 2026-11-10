@@ -183,7 +183,7 @@ func (p Paths) LogDropped(id string) int64 {
 // falls in the dropped part, the result is a marker line and the offset of the oldest kept byte.
 func (p Paths) ReadLog(id string, offset, max int64) ([]byte, int64, error) {
 	for attempt := 0; ; attempt++ {
-		data, next, err := p.readLogOnce(id, offset, max)
+		data, next, _, err := p.readLogOnce(id, offset, max)
 		if errors.Is(err, fs.ErrNotExist) && attempt < 3 {
 			continue // a segment was rotated away between listing and opening it
 		}
@@ -191,7 +191,8 @@ func (p Paths) ReadLog(id string, offset, max int64) ([]byte, int64, error) {
 	}
 }
 
-func (p Paths) readLogOnce(id string, offset, max int64) ([]byte, int64, error) {
+// readLogOnce reads from one listing of the segments; dropped says the data is the marker line, not output.
+func (p Paths) readLogOnce(id string, offset, max int64) (data []byte, next int64, dropped bool, err error) {
 	if offset < 0 {
 		offset = 0
 	}
@@ -200,40 +201,37 @@ func (p Paths) readLogOnce(id string, offset, max int64) ([]byte, int64, error) 
 	if offset < headSize || len(segs) == 0 {
 		data, next, err := readFileAt(p.Log(id), offset, max)
 		if errors.Is(err, fs.ErrNotExist) && len(segs) == 0 {
-			return nil, 0, nil // no output yet
+			return nil, 0, false, nil // no output yet
 		}
-		return data, next, err
+		return data, next, false, err
 	}
 	if offset < segs[0].start {
 		marker := fmt.Sprintf("\n[daleq] %d bytes of output dropped here (log cap; max_log_mb)\n", segs[0].start-headSize)
-		return []byte(marker), segs[0].start, nil
+		return []byte(marker), segs[0].start, true, nil
 	}
 	for i := len(segs) - 1; i >= 0; i-- {
 		if offset >= segs[i].start {
 			data, next, err := readFileAt(segs[i].path, offset-segs[i].start, max)
-			return data, segs[i].start + next, err
+			return data, segs[i].start + next, false, err
 		}
 	}
-	return nil, offset, nil // unreachable
+	return nil, offset, false, nil // unreachable
 }
 
 // ReadLogChunk is ReadLog for copying a log elsewhere: instead of a marker, a read that falls in the dropped part
 // returns gap = true, no data, and next = the offset of the oldest kept byte, so the copy can skip the same range.
+// The gap is decided by the same listing as the read: a segment rotating away in between must not put the marker
+// into the copy as output.
 func (p Paths) ReadLogChunk(id string, offset, max int64) (data []byte, next int64, gap bool, err error) {
 	for attempt := 0; ; attempt++ {
-		if offset < 0 {
-			offset = 0
-		}
-		headSize := fileSize(p.Log(id))
-		segs := p.segments(id)
-		if offset >= headSize && len(segs) > 0 && offset < segs[0].start {
-			return nil, segs[0].start, true, nil
-		}
-		data, next, err = p.ReadLog(id, offset, max)
+		data, next, gap, err = p.readLogOnce(id, offset, max)
 		if errors.Is(err, fs.ErrNotExist) && attempt < 3 {
 			continue
 		}
-		return data, next, false, err
+		if gap {
+			data = nil
+		}
+		return data, next, gap, err
 	}
 }
 
