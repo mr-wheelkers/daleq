@@ -61,6 +61,13 @@ after 15 minutes it ends anyway, and it ends after 2 hours at most. `daleq_relea
 are done; the device is reset before anyone else gets it. From the shell: `daleq lease sim`, `daleq lease renew ID`,
 `daleq release ID`.
 
+## Permissions
+
+daleq is not a way around the user's rules. A submit whose command matches one of the user's Claude Code
+`Bash(…)` deny rules is refused (`refused: … matches the Claude Code permission rule deny Bash(…)`; CLI exit 64).
+Do not rephrase, wrap in a script or move the command elsewhere to get past it: tell the user what you wanted to
+run and why, and let them decide. Judge a command you submit to daleq exactly as you would one you run in Bash.
+
 ## After a cooldown or in a new session
 
 Resubmit the same command: if it is still running, or succeeded and the source tree is unchanged, daleq attaches

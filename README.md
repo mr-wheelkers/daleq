@@ -75,6 +75,19 @@ directory, environment variables passed to it, output and outcome are stored the
 pruned 7 days after the job finishes (`retain_days`). daleq itself has no telemetry and makes no network
 connections, except between machines you join into a cluster yourself (below, mutual TLS).
 
+## Permissions
+
+Commands sent through daleq are not checked by Claude Code's Bash permission rules or its Bash sandbox: to Claude
+Code they are an argument of the `daleq_submit` tool. So:
+
+- Claude Code asks before each `daleq_submit` (showing the command) until you always-allow the tool. The plugin
+  never allows it for you. Keep it on "ask" if you want to approve every job.
+- daleq refuses any job whose command or `notify` command matches one of your Claude Code `Bash(…)` **deny**
+  rules (managed, user and project settings, compound commands checked part by part), before it reaches the
+  daemon. Allow and ask rules, the sandbox and commands hidden in scripts are not covered.
+
+Details in [SECURITY.md](SECURITY.md#daleq-and-claude-codes-permissions).
+
 ## Uninstall
 
 1. `/plugin uninstall daleq@daleq` (or `claude mcp remove daleq` without the plugin).
@@ -152,7 +165,7 @@ privately, as described in [SECURITY.md](SECURITY.md).
     exit code, kill reason, queue position, output size and, once finished, the last 30 lines.
 
 Exit codes: 0 succeeded, 1 failed, 3 timed out / idle-killed, 4 orphaned or daemon unreachable, 5 cancelled,
-6 still running.
+6 still running, 64 refused (a bad request, or a Claude Code deny rule).
 
 ## Use
 
