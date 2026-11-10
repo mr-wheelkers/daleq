@@ -294,3 +294,32 @@ func TestMCPLeaseIsRenewedByCallsAndReleasedWhenTheSessionEnds(t *testing.T) {
 		t.Fatalf("%+v", res.Leases)
 	}
 }
+
+func TestSubmitAppliesProjectConfig(t *testing.T) {
+	cl := startDaemon(t)
+	s := newSession(t, cl)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".daleq.toml"), []byte("[env]\nPROJECT_TOOL = \"{{root}}/tool\"\n[defaults]\nweight = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, isErr := s.tool("daleq_submit", map[string]any{"cmd": "echo \"tool=$PROJECT_TOOL\"", "cwd": dir, "wait_sec": 10, "key": "-"})
+	if isErr || out["state"] != "succeeded" {
+		t.Fatalf("%v", out)
+	}
+	if !strings.Contains(out["tail"].(string), "tool="+dir+"/tool") {
+		t.Fatalf("the job did not get the project's variable: %v", out)
+	}
+	names, _ := out["project_env"].([]any)
+	if len(names) != 1 || names[0] != "PROJECT_TOOL" {
+		t.Fatalf("project_env = %v", out["project_env"])
+	}
+	if res, err := cl.Call(server.Request{Op: server.OpStatus, Ref: out["id"].(string)}); err != nil || res.Job.Request.Weight != 2 {
+		t.Fatalf("defaults not applied: %v %+v", err, res)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".daleq.toml"), []byte("[defaults]\nwieght = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, isErr := s.tool("daleq_submit", map[string]any{"cmd": "true", "cwd": dir}); !isErr {
+		t.Fatalf("a broken config must stop the submit: %v", out)
+	}
+}

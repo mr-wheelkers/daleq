@@ -71,6 +71,13 @@ files the command names, even gitignored ones; an input it can't see (read by a 
 named) needs `force`. From the shell, a reused result prints `REUSED: …`. When a submit runs the command again, the
 result's `previous` names the last run and why it was not reused (`the source changed since`, a failure, …).
 
+## Project settings
+
+A `.daleq.toml` in the repository root sets `[env]` and `[defaults]` (`kind`, `weight`, `timeout`, `idle_timeout`) for
+every job, so don't retype them: submit reports what it set (`project_env`, or `daleq: project env: …`). Your own
+`env`, `kind` and so on win. When a command needs a tool path or variable every time, add it there (`{{main}}` is the
+main checkout, `{{root}}` this one; machine-only values go in the gitignored `.daleq.local.toml`), never secrets.
+
 ## From the shell (no MCP)
 
 Jobs run in the daemon's environment, not your shell's: `export X=1 && daleq submit -- script.sh` runs the

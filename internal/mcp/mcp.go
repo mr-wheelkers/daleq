@@ -16,6 +16,7 @@ import (
 
 	"github.com/mr-wheelkers/daleq/internal/client"
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/project"
 	"github.com/mr-wheelkers/daleq/internal/server"
 )
 
@@ -216,7 +217,7 @@ func tools() []any {
 						"as": str("Directory under cwd to unpack into (default .)")}, "job", "name")},
 				"resources": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "integer", "minimum": 1},
 					"description": "Slots of plugin resource pools to lease while running, e.g. {\"sim\": 1} (daleq pools lists them); plugin jobs usually fill this in themselves"},
-				"env":      map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Extra environment variables"},
+				"env":      map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Extra environment variables, on top of the project's .daleq.toml"},
 				"label":    str("Short label shown in listings"),
 				"wait_sec": num("Wait up to this long (max 120) for the job to finish before returning"),
 				"notify":   str("Shell command run when the job ends (DALEQ_ID, DALEQ_STATE, DALEQ_EXIT… in env), retried with backoff. \"claude\" resumes your session with a one-line report (needs session)."),
@@ -311,9 +312,10 @@ type summary struct {
 	Outputs      map[string]model.Output `json:"outputs,omitempty"`
 	After        []string                `json:"after,omitempty"`
 	Result       json.RawMessage         `json:"result,omitempty"`
-	Previous     string                  `json:"previous,omitempty"`   // submit ran it again: the last run of the same key, and why it was not reused
-	Highlights   []string                `json:"highlights,omitempty"` // failed: the first failure lines above the tail, "OFFSET: line"
-	Warning      string                  `json:"warning,omitempty"`    // succeeded, yet the tail reads like a failure
+	ProjectEnv   []string                `json:"project_env,omitempty"` // submit: variables set from .daleq.toml (names only)
+	Previous     string                  `json:"previous,omitempty"`    // submit ran it again: the last run of the same key, and why it was not reused
+	Highlights   []string                `json:"highlights,omitempty"`  // failed: the first failure lines above the tail, "OFFSET: line"
+	Warning      string                  `json:"warning,omitempty"`     // succeeded, yet the tail reads like a failure
 	Next         string                  `json:"next,omitempty"`
 }
 
@@ -536,6 +538,10 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 			}
 			r.Env = env
 		}
+		applied, err := project.Apply(&r)
+		if err != nil {
+			return "", err // don't run without the environment the project asked for
+		}
 		if r.Session == "" {
 			r.Session = os.Getenv("CLAUDE_SESSION_ID")
 		}
@@ -553,10 +559,12 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 			v = *w.Job
 			v.Attached = attached
 		}
-		if !v.Attached {
-			return jobTextWith(cl, v, func(s *summary) { s.Previous = previousRun(cl, v, r.Force) })
-		}
-		return jobText(cl, v)
+		return jobTextWith(cl, v, func(s *summary) {
+			s.ProjectEnv = applied.Env
+			if !v.Attached {
+				s.Previous = previousRun(cl, v, r.Force)
+			}
+		})
 	case "daleq_wait":
 		res, err := cl.Call(server.Request{Op: server.OpWait, Ref: a.Ref, MaxWaitSec: bounded(a.MaxSeconds, 60), UntilReady: a.UntilReady})
 		if err != nil {
