@@ -658,21 +658,38 @@ var shellOnly = regexp.MustCompile(`^(_|PWD|OLDPWD|SHLVL|PS[1-4]|TERM|COLUMNS|LI
 
 // unforwarded are the names of the submitter's variables (KEY=VALUE) that a job will not get: not in the
 // daemon's environment, not passed with --env, and not shell plumbing. Sorted.
+// On Windows, variable names are case-insensitive: Git Bash spells them SYSTEMROOT, a daemon started elsewhere
+// SystemRoot, and both are the same variable.
 func unforwarded(mine, daemonNames []string, env map[string]string) []string {
+	key := func(k string) string { return k }
+	if envNamesFold {
+		key = strings.ToUpper
+	}
 	daemon := map[string]bool{}
 	for _, k := range daemonNames {
-		daemon[k] = true
+		daemon[key(k)] = true
+	}
+	for k := range env {
+		daemon[key(k)] = true // passed with --env
 	}
 	var missing []string
 	for _, kv := range mine {
 		k, _, _ := strings.Cut(kv, "=")
-		if _, set := env[k]; !set && !daemon[k] && !shellOnly.MatchString(k) {
-			missing = append(missing, k)
+		if k == "" || daemon[key(k)] || shellOnly.MatchString(k) || (envNamesFold && windowsShellOnly.MatchString(k)) {
+			continue // "" is Windows' per-drive "=C:=C:\src", which no job inherits by name
 		}
+		missing = append(missing, k)
 	}
 	sort.Strings(missing)
 	return missing
 }
+
+// envNamesFold is whether environment variable names ignore case (Windows).
+var envNamesFold = runtime.GOOS == "windows"
+
+// windowsShellOnly are variables Git Bash (MSYS2) adds for itself on Windows.
+var windowsShellOnly = regexp.MustCompile(`(?i)^(MSYSTEM\w*|EXEPATH|PLINK_PROTOCOL|MINGW_\w+|ORIGINAL_\w+|ACLOCAL_PATH|` +
+	`MANPATH|INFOPATH|PKG_CONFIG_\w+|CONFIG_SITE|HOSTNAME|SHELL|TERM)$`)
 
 // noteUnforwarded tells the submitter which of its exported variables the job will not see: jobs inherit the
 // daemon's environment, not the submitting shell's, so `export X=1 && daleq submit -- script` runs without X.

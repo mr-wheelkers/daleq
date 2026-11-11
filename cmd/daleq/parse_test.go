@@ -71,3 +71,22 @@ func TestUnforwardedNamesOnlyRealVariables(t *testing.T) {
 		t.Fatal("passes")
 	}
 }
+
+// Windows: Git Bash upper-cases names (SYSTEMROOT, COMSPEC) that a daemon started elsewhere has as SystemRoot,
+// ComSpec; they are the same variables. Git Bash's own plumbing and the per-drive "=C:" entries are not reported.
+func TestUnforwardedIgnoresCaseOnWindows(t *testing.T) {
+	mine := []string{`SYSTEMROOT=C:\Windows`, `COMSPEC=C:\Windows\system32\cmd.exe`, `ProgramFiles=C:\PF`,
+		"MSYSTEM=MINGW64", `EXEPATH=C:\Git\bin`, "PLINK_PROTOCOL=ssh", `=C:=C:\src`, "GODOT_BIN=x", "foo=1"}
+	daemon := []string{"SystemRoot", "ComSpec", "PROGRAMFILES"}
+
+	saved := envNamesFold
+	defer func() { envNamesFold = saved }()
+	envNamesFold = true
+	if got := unforwarded(mine, daemon, map[string]string{"FOO": "1"}); !reflect.DeepEqual(got, []string{"GODOT_BIN"}) {
+		t.Fatalf("windows: unforwarded = %q", got)
+	}
+	envNamesFold = false
+	if got := unforwarded([]string{"Foo=1", "FOO=2"}, []string{"FOO"}, nil); !reflect.DeepEqual(got, []string{"Foo"}) {
+		t.Fatalf("unix: names are case-sensitive: %q", got)
+	}
+}
