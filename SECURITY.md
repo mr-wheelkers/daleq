@@ -36,6 +36,16 @@ that means, and what daleq does about it:
   Matching is textual, as in Claude Code: a command hidden inside a script, `bash -c "…"` or a variable is not
   seen. Plugin jobs (`--plugin`) run the plugin's own commands and pool heal commands come from your config, so
   neither is checked.
+- **A repository's `.daleq.toml` cannot choose what runs.** The committed file sets environment variables for
+  every job from that checkout, out of sight of your approval and the deny-rule check. So it may set ordinary
+  variables and tool paths (`TOOL_BIN = "{{main}}/.tools/…"`, which a command then names), but not those that
+  change which code runs: `PATH` and the other program-lookup variables, `LD_*` and `DYLD_*`, shell, git and
+  editor hooks (`BASH_ENV`, all `GIT_*`, `PAGER`, …), configuration directories (`HOME`, `XDG_CONFIG_HOME`, …),
+  and runtime options and load paths (`*_OPTIONS`, `*_OPTS`, `PYTHONPATH`, `DOTNET_STARTUP_HOOKS`, …; the README
+  lists them all). Such a name stops the submit. `.daleq.local.toml`, read only from the main checkout and only
+  while git does not track it, may set them: it is your file, as trusted as your shell profile, so anything that
+  can write it (an agent with file access included) can change your jobs the same way. Submit names every
+  variable the project set and which ones replace an inherited value (`project_env`, `project_env_overrides`).
 - **Jobs outlive the session.** A job keeps running after the agent's turn or session ends, can wait on others
   (`--after`), and in a cluster can run on another machine you joined. `daleq list` and `daleq top` show what is
   running; `daleq cancel` stops a job's whole process tree.

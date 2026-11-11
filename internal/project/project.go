@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -27,8 +28,9 @@ const (
 
 // Applied says what the project config did to a request.
 type Applied struct {
-	Env    []string // names of the variables it set, sorted (never values)
-	Pinned bool     // it pinned the job to this machine, because a value only makes sense here
+	Env       []string // names of the variables it set, sorted (never values)
+	Overrides []string // those of Env already set in the submitter's environment, which the job would have inherited
+	Pinned    bool     // it pinned the job to this machine, because a value only makes sense here
 }
 
 type variable struct {
@@ -42,6 +44,7 @@ type config struct {
 	weight      int
 	timeout     int
 	idleTimeout *int
+	privileged  []string // variables the local file set that a committed file may not (see refused)
 }
 
 // Apply fills r from the project config of r.Cwd. What the request sets itself always wins.
@@ -59,8 +62,14 @@ func Apply(r *model.Request) (Applied, error) {
 	if err := cfg.read(filepath.Join(root, File), root, main, false); err != nil {
 		return out, err
 	}
-	if err := cfg.read(filepath.Join(main, LocalFile), root, main, true); err != nil {
+	localPath := filepath.Join(main, LocalFile)
+	if err := cfg.read(localPath, root, main, true); err != nil {
 		return out, err
+	}
+	if len(cfg.privileged) > 0 {
+		if err := ownedByUser(localPath, main, cfg.privileged); err != nil {
+			return out, err
+		}
 	}
 
 	if r.Kind == "" {
@@ -86,9 +95,13 @@ func Apply(r *model.Request) (Applied, error) {
 		}
 		r.Env[k] = v.value
 		out.Env = append(out.Env, k)
+		if _, inherited := os.LookupEnv(k); inherited {
+			out.Overrides = append(out.Overrides, k)
+		}
 		local = local || v.local
 	}
 	sort.Strings(out.Env)
+	sort.Strings(out.Overrides)
 	// A path on this machine would be wrong on another one. An explicit --node or --os is the caller's decision.
 	if local && !r.Here && r.Node == "" && r.OS == "" {
 		r.Here = true
@@ -172,6 +185,14 @@ func (c *config) set(key string, v tomlite.Value, root, main string, local bool)
 		if !envName.MatchString(name) {
 			return fmt.Errorf("%q is not a variable name", name)
 		}
+		if why := refused(name); why != "" {
+			if !local {
+				return fmt.Errorf("%s cannot be set by a committed %s: %s, so the repository would choose what "+
+					"every job runs. To set it on purpose, put it in %s, or pass it with the job "+
+					"(--env %s=…, or env over MCP)", name, File, why, filepath.Join(main, LocalFile), name)
+			}
+			c.privileged = append(c.privileged, name)
+		}
 		s, ok := v.String()
 		if !ok {
 			return fmt.Errorf("%s must be a string", key)
@@ -214,6 +235,29 @@ func (c *config) set(key string, v tomlite.Value, root, main string, local bool)
 		c.idleTimeout = &n
 	default:
 		return fmt.Errorf("unknown key %s (expected [env] variables or defaults.kind, weight, timeout, idle_timeout)", key)
+	}
+	return nil
+}
+
+// ownedByUser checks that the local file, which sets names, is the user's own and not part of the repository. In a
+// git checkout it must not be tracked: a committed .daleq.local.toml is the repository speaking, like .daleq.toml.
+// git only runs when the file sets such a variable, so ordinary submits stay free of it.
+func ownedByUser(path, main string, names []string) error {
+	if _, err := os.Lstat(filepath.Join(main, ".git")); err != nil {
+		return nil // not a git checkout: nothing to have committed it
+	}
+	sort.Strings(names)
+	list := strings.Join(names, ", ")
+	cmd := exec.Command("git", "-c", "core.fsmonitor=false", "-C", main, "ls-files", "-z", "--", LocalFile)
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("%s sets %s, but daleq could not check with git that the file is not committed (%v); "+
+			"pass the variables with the job instead (--env, or env over MCP)", path, list, err)
+	}
+	if len(out) > 0 {
+		return fmt.Errorf("%s sets %s, but the file is committed to the repository, so it is treated like %s, "+
+			"which cannot set these. Untrack it (git rm --cached %s) and gitignore it, or pass the variables with "+
+			"the job (--env, or env over MCP)", path, list, File, LocalFile)
 	}
 	return nil
 }

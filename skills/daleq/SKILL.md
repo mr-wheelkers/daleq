@@ -84,6 +84,11 @@ A `.daleq.toml` in the repository root sets `[env]` and `[defaults]` (`kind`, `w
 every job, so don't retype them: submit reports what it set (`project_env`, or `daleq: project env: …`). Your own
 `env`, `kind` and so on win. When a command needs a tool path or variable every time, add it there (`{{main}}` is the
 main checkout, `{{root}}` this one; machine-only values go in the gitignored `.daleq.local.toml`), never secrets.
+The committed file cannot set variables that change which code runs (`PATH`, `LD_*`, `GIT_*`, `HOME`,
+`*_OPTIONS`, `PYTHONPATH`, …): the submit fails naming the variable. Put the tool in its own variable and name it in
+the command (`$TOOL_BIN …`), or pass the variable with the job's `env`; don't edit `.daleq.local.toml` to get
+around it, that file is the user's. `project_env_overrides` lists project variables that replace one the job would
+have inherited.
 
 ## On Windows
 
