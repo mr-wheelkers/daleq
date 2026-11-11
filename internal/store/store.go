@@ -32,10 +32,7 @@ func DefaultRoot() string {
 	case "darwin":
 		return filepath.Join(home, "Library", "Application Support", "daleq")
 	case "windows":
-		if d := os.Getenv("LOCALAPPDATA"); d != "" {
-			return filepath.Join(d, "daleq")
-		}
-		return filepath.Join(home, "AppData", "Local", "daleq")
+		return windowsDefaultRoot() // %USERPROFILE%\.daleq, out of AppData: see home.go
 	default:
 		if d := os.Getenv("XDG_STATE_HOME"); d != "" {
 			return filepath.Join(d, "daleq")

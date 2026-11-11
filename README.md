@@ -59,8 +59,12 @@ Ask the agent in plain words; the skill and the hook steer it to daleq:
 
 ## Troubleshooting
 
-- **No daleq tools in Claude Code.** `daleq` is not on PATH, or Claude Code started before it was installed. Run
-  `/daleq-setup`, make sure `~/.local/bin` is on PATH, and restart Claude Code.
+- **No daleq tools in Claude Code.** `daleq` is not on PATH, or Claude Code started before it was installed: `/mcp`
+  then shows the daleq server as failed, often as `CONNECTION_CLOSED`, because `daleq mcp` could not be started.
+  Run `/daleq-setup`, make sure `~/.local/bin` (on Windows, the folder holding `daleq.exe`) is on PATH, and restart
+  Claude Code; the Claude desktop app reads PATH only when it starts, so quit it fully (tray icon too) and reopen
+  it. `daleq doctor` checks PATH. On Windows, a daleq older than this release could also fail inside the Claude
+  desktop app because its home was under AppData ([Windows](#windows)): `daleq doctor` names that case.
 - **The hook blocks a command you want to run directly.** Add `# daleq:allow` to that command. To turn the hook off
   everywhere, set `DALEQ_HOOK=off`, for example in the `env` block of `~/.claude/settings.json`. `DALEQ_HOOK=strict`
   does the opposite and also sends every background Bash run to daleq.
@@ -70,7 +74,7 @@ Ask the agent in plain words; the skill and the hook steer it to daleq:
 ## What it stores, and privacy
 
 daleq keeps its state in its home: `~/Library/Application Support/daleq` (macOS), `$XDG_STATE_HOME/daleq` or
-`~/.local/state/daleq` (Linux), `%LOCALAPPDATA%\daleq` (Windows), or `$DALEQ_HOME`. Each job's command, working
+`~/.local/state/daleq` (Linux), `%USERPROFILE%\.daleq` (Windows), or `$DALEQ_HOME`. Each job's command, working
 directory, environment variables passed to it, output and outcome are stored there, readable only by you, and
 pruned 7 days after the job finishes (`retain_days`). daleq itself has no telemetry and makes no network
 connections, except between machines you join into a cluster yourself (below, mutual TLS).
@@ -194,7 +198,7 @@ job, keeping head and tail; `-1` = no cap), `lease_ttl_sec` (120), `lease_lapse_
 (agent leases, below), `plugins` (per-plugin settings, below).
 
 Home is `$DALEQ_HOME`, else `~/Library/Application Support/daleq` (macOS), `$XDG_STATE_HOME/daleq` or
-`~/.local/state/daleq` (Linux), or `%LOCALAPPDATA%\daleq` (Windows). The socket is `daleq.sock` there, or
+`~/.local/state/daleq` (Linux), or `%USERPROFILE%\.daleq` (Windows; out of AppData, see [Windows](#windows)). The socket is `daleq.sock` there, or
 `$DALEQ_SOCKET`; when the home path is too long for a unix socket (~104 bytes), daleq uses
 `/tmp/daleq-<uid>/<hash>.sock` in a directory only you can open.
 
@@ -403,6 +407,18 @@ for anyone (or any agent) submitting jobs on Windows:
   programs); call it from Git Bash or cmd, or use MCP. A UTF-8 byte order mark that PowerShell puts in front of
   piped input is ignored by `daleq mcp` and `daleq hook`.
 - **Files in use.** Windows cannot delete a file that is open, so a running job's directory stays until it ends.
+- **Home, and the Claude desktop app.** daleq's home is `%USERPROFILE%\.daleq`, not under AppData. The Claude
+  desktop app is a packaged (MSIX) app, and Windows virtualizes AppData for every process it starts, `daleq mcp` and
+  the daemon included: what they create in `%LOCALAPPDATA%` really lands in
+  `%LOCALAPPDATA%\Packages\Claude_…\LocalCache\Local`, which only that app sees, and unix sockets under AppData
+  fail there (`connect: An invalid argument was supplied`), even in a folder that exists for real. The user
+  profile is not virtualized, so a daleq run from a terminal and one started by the Claude app share one daemon and
+  one set of jobs. An older daleq's home in `%LOCALAPPDATA%\daleq` moves there by itself on the first call when
+  no daemon or job runs in it (until then it stays in use); a copy of it that only the Claude app could see is
+  left alone, and `daleq doctor` says it can be deleted. Set `DALEQ_HOME` to any folder outside AppData (another
+  drive, `%TEMP%`) to put it elsewhere; `daleq doctor` fails with an explanation when the home is in a packaged
+  app's virtualized storage. `daleq service install` keeps its launcher in `%USERPROFILE%\.daleq` too; run it
+  again after upgrading so the scheduled task picks that one up.
 
 Tests: `go test ./...` runs on Windows as on unix; the daemon, MCP and CLI suites are written for sh and stay unix
 only (they also pass on Windows with sh routed to Git Bash, apart from cmd-only behaviour above).
