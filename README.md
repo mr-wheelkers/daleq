@@ -15,8 +15,9 @@ and keeps every output and outcome on disk, so a long build started before a pau
   server ready. A kill takes the whole process tree.
 - **Results that survive**: resubmitting the same command on an unchanged tree reuses the earlier result instead of
   running it again.
-- **A hook** that turns away Bash commands that never end or only wait (dev servers, `tail -f`, watch modes, long
-  `sleep`s, polling loops) and points the agent to daleq instead. It is easy to turn off (below).
+- **A hook** that turns away Bash and PowerShell commands that never end or only wait (dev servers, `tail -f` and
+  `logs -f`, watch modes, `sleep`s of a minute or more, polling loops) and points the agent to daleq instead. It is
+  easy to turn off (below).
 - **A CLI** (`daleq submit --wait -- go test ./...`) and a live panel (`daleq top`) for people.
 
 Supported: macOS and Linux. Windows is experimental: the process handling and the daemon are tested on Windows 11
@@ -67,7 +68,13 @@ Ask the agent in plain words; the skill and the hook steer it to daleq:
   desktop app because its home was under AppData ([Windows](#windows)): `daleq doctor` names that case.
 - **The hook blocks a command you want to run directly.** Add `# daleq:allow` to that command. To turn the hook off
   everywhere, set `DALEQ_HOOK=off`, for example in the `env` block of `~/.claude/settings.json`. `DALEQ_HOOK=strict`
-  does the opposite and also sends every background Bash run to daleq.
+  does the opposite and also sends every background Bash or PowerShell run to daleq.
+- **What the hook looks at.** Only code: quoted strings, heredoc bodies and comments are text, so a commit message
+  that mentions `sleep 5` or `--watch` passes. The bodies of `bash -c '…'`, `sh -c "…"` and
+  `powershell -Command '…'` are code and are checked. `sudo`, `env`, `VAR=value`, `nohup`, `npx` and subshell
+  parentheses in front of a command do not hide it; `timeout N` in front lets it through when N is under a minute.
+  `--help` and `--version` always pass, and so do `docker compose up -d` and `up --wait`. A `while`, `until` or `for`
+  loop that sleeps counts as polling; one that reads input (`while read`) does not.
 - **Anything else.** `daleq doctor` names what is wrong. The daemon's log is `daemon.log` in daleq's home (below),
   and each job's supervisor log is `jobs/<id>/supervisor.log`.
 
@@ -439,6 +446,10 @@ for anyone (or any agent) submitting jobs on Windows:
 - **Calling the CLI from Windows PowerShell 5.1** loses `"` inside arguments (a PowerShell bug with native
   programs); call it from Git Bash or cmd, or use MCP. A UTF-8 byte order mark that PowerShell puts in front of
   piped input is ignored by `daleq mcp` and `daleq hook`.
+- **The hook without Git Bash.** Claude Code runs hook commands with Git Bash, or with PowerShell when Git Bash is
+  not installed. The plugin's hook command (`daleq hook pretooluse; exit $LASTEXITCODE`) reads the same in both,
+  and the hook covers Claude Code's PowerShell tool as well as Bash. It sets `"onFailure": "continue"`, so if
+  `daleq` is not on PATH the tool call goes ahead (Claude Code reports a hook error) instead of being blocked.
 - **Files in use.** Windows cannot delete a file that is open, so a running job's directory stays until it ends.
 - **Home, and the Claude desktop app.** daleq's home is `%USERPROFILE%\.daleq`, not under AppData. The Claude
   desktop app is a packaged (MSIX) app, and Windows virtualizes AppData for every process it starts, `daleq mcp` and
