@@ -255,7 +255,7 @@ func ownedByUser(path, main string, names []string) error {
 			"pass the variables with the job instead (--env, or env over MCP)", path, list, err)
 	}
 	if len(out) > 0 {
-		return fmt.Errorf("%s sets %s, but the file is committed to the repository, so it is treated like %s, "+
+		return fmt.Errorf("%s sets %s, but git tracks the file (it is committed or staged), so it is treated like %s, "+
 			"which cannot set these. Untrack it (git rm --cached %s) and gitignore it, or pass the variables with "+
 			"the job (--env, or env over MCP)", path, list, File, LocalFile)
 	}

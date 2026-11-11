@@ -318,7 +318,7 @@ func TestACommittedLocalFileIsTheRepositorys(t *testing.T) {
 	write(t, filepath.Join(main, LocalFile), "[env]\nPATH = \"{{root}}/bin\"\n")
 	r = model.Request{Cwd: main}
 	_, err := Apply(&r)
-	if err == nil || !strings.Contains(err.Error(), "committed") || !strings.Contains(err.Error(), "PATH") {
+	if err == nil || !strings.Contains(err.Error(), "git tracks") || !strings.Contains(err.Error(), "PATH") {
 		t.Fatalf("err = %v, want one saying the local file is committed", err)
 	}
 }
