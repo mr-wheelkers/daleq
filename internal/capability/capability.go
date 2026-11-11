@@ -86,6 +86,15 @@ func Lookup(name string) (Entry, bool) {
 	return Entry{}, false
 }
 
+// Names lists the catalog's tools.
+func Names() []string {
+	out := make([]string, 0, len(Catalog))
+	for _, e := range Catalog {
+		out = append(out, e.Name)
+	}
+	return out
+}
+
 // PossibleOn reports whether a capability can exist on an OS at all.
 func PossibleOn(name, goos string) bool {
 	e, ok := Lookup(name)
@@ -135,7 +144,45 @@ func Detect() map[string]string {
 	return out
 }
 
-func detect(e Entry) (string, bool) {
+// DetectOnly detects just the named catalog tools on this machine, for a fresh answer between full detections.
+// Names outside the catalog, or impossible on this OS, are left out of both results. present[name] is false for a
+// catalog tool that is not here.
+//
+// path is the PATH to look the tools up in (a job's, so a venv's or mise's python is the one checked); "" means
+// this process's.
+func DetectOnly(names []string, path string) (versions map[string]string, present map[string]bool) {
+	versions, present = map[string]string{}, map[string]bool{}
+	for _, name := range names {
+		e, ok := Lookup(name)
+		if !ok || (len(e.OS) > 0 && !contains(e.OS, runtime.GOOS)) {
+			continue
+		}
+		if _, done := present[name]; done {
+			continue
+		}
+		v, ok := detectIn(e, path)
+		present[name] = ok
+		if ok {
+			versions[name] = v
+		}
+	}
+	return versions, present
+}
+
+// NeedNames returns the tool names of needs ("go>=1.23" → "go"), skipping malformed ones.
+func NeedNames(needs []string) []string {
+	var out []string
+	for _, n := range needs {
+		if nd, err := ParseNeed(n); err == nil {
+			out = append(out, nd.Name)
+		}
+	}
+	return out
+}
+
+func detect(e Entry) (string, bool) { return detectIn(e, "") }
+
+func detectIn(e Entry, path string) (string, bool) {
 	if len(e.Files) > 0 {
 		for _, f := range e.Files {
 			if _, err := os.Stat(expandWin(f)); err == nil {
@@ -145,17 +192,28 @@ func detect(e Entry) (string, bool) {
 		return "", false
 	}
 	bin := expandWin(e.Detect[0])
-	if !filepath.IsAbs(bin) {
+	switch {
+	case filepath.IsAbs(bin):
+		if _, err := exec.LookPath(bin); err != nil {
+			return "", false
+		}
+	case path != "" && !(runtime.GOOS == "windows" && (bin == "bash" || bin == "sh")):
+		if bin = proc.LookIn(path, bin); bin == "" {
+			return "", false
+		}
+	default:
 		// The same lookup jobs use: on Windows, "bash" is Git Bash, never the WSL launcher.
 		if bin = proc.Resolve(bin); bin == "" {
 			return "", false
 		}
-	} else if _, err := exec.LookPath(bin); err != nil {
-		return "", false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, e.Detect[1:]...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, bin, e.Detect[1:]...)
+	if path != "" { // shims (pyenv, asdf, mise) look at PATH themselves
+		cmd.Env = append(os.Environ(), "PATH="+path)
+	}
+	out, err := cmd.CombinedOutput()
 	if e.Version == "" {
 		return "", err == nil
 	}

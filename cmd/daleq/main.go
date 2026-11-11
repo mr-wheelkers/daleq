@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/client"
@@ -37,6 +38,9 @@ import (
 const usage = `daleq — run long commands for agents without blocking them
 
   daleq submit [flags] -- CMD...    queue a command; prints its id (or waits with --wait)
+  daleq run TASK [flags] [-- ARGS]  run a task of the project's .daleq.toml and wait for it (submit --wait --task;
+                                     ARGS are appended to its command)
+  daleq tasks [--json]              list the project's tasks
       --kind cpu|io       pool: cpu (builds, tests; weighted) or io (downloads, servers, polling)
       --weight N          CPU budget units (default 1)          --priority N   higher first
       --key K             idempotency key ("-" = none; default: cmd+cwd+env, plus the source fingerprint)
@@ -142,6 +146,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = supervisor.Run(paths, args[1], supervisor.DefaultOptions())
 	case "submit":
 		code, err = submit(cl, args[1:], stdout, stderr)
+	case "run":
+		if len(args) < 2 || strings.HasPrefix(args[1], "-") {
+			err = usageError{"usage: daleq run TASK [flags] [-- ARGS...]   (daleq tasks lists them)"}
+			code = 64
+			break
+		}
+		code, err = submit(cl, append([]string{"--wait", "--task", args[1]}, args[2:]...), stdout, stderr)
+	case "tasks":
+		code, err = tasksCmd(args[1:], stdout)
 	case "status":
 		code, err = status(cl, args[1:], stdout)
 	case "list", "ls":
@@ -453,6 +466,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	fs.StringVar(&r.ReadyOn, "ready-on", "", "")
 	fs.StringVar(&r.Cwd, "cwd", "", "")
 	fs.StringVar(&r.Label, "label", "", "")
+	fs.StringVar(&r.Task, "task", "", "")
 	fs.StringVar(&r.Notify, "notify", "", "")
 	fs.StringVar(&r.Plugin, "plugin", "", "")
 	argsJSON := fs.String("args", "", "")
@@ -497,7 +511,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	if *noPipefail {
 		envs = append(envs, "DALEQ_PIPEFAIL=0")
 	}
-	if len(pos) == 0 && r.Plugin == "" {
+	if len(pos) == 0 && r.Plugin == "" && r.Task == "" {
 		return 64, usageError{"usage: daleq submit [flags] -- CMD...   (or --plugin NAME --args JSON)"}
 	}
 	if *argsJSON != "" {
@@ -590,12 +604,18 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	if err != nil {
 		return 64, usageError{err.Error()} // don't run without the environment the project asked for
 	}
+	if applied.Task != "" && !*quieter {
+		fmt.Fprintf(stderr, "daleq: task %s: %s\n", applied.Task, r.Cmd)
+	}
 	if len(applied.Env) > 0 && !*quieter {
 		note := "daleq: project env: " + strings.Join(applied.Env, ", ")
 		if applied.Pinned && cl.Cluster {
 			note += " (runs on this machine: the values are local paths)"
 		}
 		fmt.Fprintln(stderr, note)
+	}
+	if len(applied.Needs) > 0 && !*quieter {
+		fmt.Fprintln(stderr, "daleq: project requires: "+strings.Join(applied.Needs, ", "))
 	}
 	if r.Session == "" {
 		r.Session = os.Getenv("CLAUDE_SESSION_ID")
@@ -608,6 +628,9 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		return 4, err
 	}
 	v := *res.Job
+	if v.ToolsChanged != "" && !v.Attached {
+		fmt.Fprintf(stderr, "daleq: running again: tools changed since the last success (%s)\n", v.ToolsChanged)
+	}
 	if !*wait && !*untilReady {
 		if *asJSON {
 			return 0, printJSON(stdout, v)
@@ -1255,4 +1278,37 @@ func fetchCmd(cl client.Client, args []string, stdout io.Writer) (int, error) {
 		return 4, err
 	}
 	return 0, nil
+}
+
+// tasksCmd lists the tasks of the project around the current directory.
+func tasksCmd(args []string, stdout io.Writer) (int, error) {
+	fs := flag.NewFlagSet("tasks", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "")
+	if _, err := parse(fs, args); err != nil {
+		return 64, err
+	}
+	dir, _ := os.Getwd()
+	tasks, err := project.Tasks(dir)
+	if err != nil {
+		return 64, usageError{err.Error()}
+	}
+	if *asJSON {
+		if tasks == nil {
+			tasks = []project.Task{}
+		}
+		return 0, printJSON(stdout, tasks)
+	}
+	if len(tasks) == 0 {
+		fmt.Fprintf(stdout, "no tasks: add [tasks.NAME] with a cmd to %s\n", project.File)
+		return 0, nil
+	}
+	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+	for _, t := range tasks {
+		about := t.Description
+		if about == "" {
+			about = t.Cmd
+		}
+		fmt.Fprintf(tw, "%s\t%s\n", t.Name, about)
+	}
+	return 0, tw.Flush()
 }

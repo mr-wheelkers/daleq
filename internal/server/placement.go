@@ -58,6 +58,7 @@ func (d *Daemon) nodesLocked() []*nodeLoad {
 		if n := d.nodes[d.NodeID]; n != nil {
 			info = n.info
 		}
+		info.Caps = d.withFresh(info.Caps)
 		out = append(out, &nodeLoad{id: d.NodeID, info: info, live: true})
 		seen[d.NodeID] = true
 	}
@@ -154,10 +155,12 @@ func (d *Daemon) staticFit(n *nodeLoad, r model.Request) (fitKind, string) {
 		if info.OS != "" && !capability.PossibleOn(nd.Name, info.OS) {
 			return never, fmt.Sprintf("%s cannot exist on %s (%s)", nd.Name, info.OS, n.id)
 		}
-		if !info.CapsKnown && n.id == d.NodeID && !d.Config.NoLocalNode && len(info.Caps) == 0 {
+		// A submit that just detected this tool here need not wait for the full detection.
+		fresh := n.id == d.NodeID && d.freshLocked(nd.Name)
+		if !fresh && !info.CapsKnown && n.id == d.NodeID && !d.Config.NoLocalNode && len(info.Caps) == 0 {
 			return unknown, n.id + " is still detecting its tools"
 		}
-		if !info.CapsKnown {
+		if !fresh && !info.CapsKnown {
 			return unknown, n.id + " has not reported its tools yet"
 		}
 		if !nd.Satisfied(info.Caps) {

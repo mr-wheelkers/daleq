@@ -122,6 +122,62 @@ type Daemon struct {
 	demote      chan struct{}               // closed when this daemon should become a node of the new coordinator
 	homeID      string                      // this home's id; nodes with another id have their own files
 	mirrors     map[string]*store.LogWriter // open log mirrors of jobs running on own-home nodes
+	// fresh holds tool versions detected on this machine at submit time (jobs that need tools), newer than the node
+	// agent's full detection, which runs every 30 minutes.
+	fresh       map[string]freshTool
+	detectCache map[detectKey]freshTool
+}
+
+// freshTool is one tool as a submit-time detection found it.
+type freshTool struct {
+	version string
+	present bool
+	at      time.Time
+}
+
+// freshFor is how long a submit-time detection overrides the node's own report.
+const freshFor = 30 * time.Minute
+
+// detectCacheFor is how long one detection answers later submits with the same PATH: a burst of submits runs
+// `go version` once.
+const detectCacheFor = 10 * time.Second
+
+type detectKey struct{ path, name string }
+
+// detectTools detects the named tools in path, from a short cache when it can.
+func (d *Daemon) detectTools(names []string, path string) (map[string]string, map[string]bool) {
+	versions, present := map[string]string{}, map[string]bool{}
+	var missing []string
+	now := d.Now()
+	d.mu.Lock()
+	for _, n := range names {
+		if c, ok := d.detectCache[detectKey{path, n}]; ok && now.Sub(c.at) < detectCacheFor {
+			present[n] = c.present
+			if c.present {
+				versions[n] = c.version
+			}
+			continue
+		}
+		missing = append(missing, n)
+	}
+	d.mu.Unlock()
+	if len(missing) == 0 {
+		return versions, present
+	}
+	v, p := capability.DetectOnly(missing, path)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.detectCache == nil {
+		d.detectCache = map[detectKey]freshTool{}
+	}
+	for n, ok := range p {
+		present[n] = ok
+		if ok {
+			versions[n] = v[n]
+		}
+		d.detectCache[detectKey{path, n}] = freshTool{version: v[n], present: ok, at: now}
+	}
+	return versions, present
 }
 
 type liveInfo struct {
@@ -368,6 +424,11 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	if !r.Prepared {
 		fp = fingerprint.OfCommand(r.Cwd, r.Cmd, r.Outputs) // outside the lock: it runs git
 	}
+	var detected map[string]string
+	var present map[string]bool
+	if names := capability.NeedNames(r.Needs); len(names) > 0 && !d.Config.NoLocalNode {
+		detected, present = d.detectTools(names, r.Path) // outside the lock: it runs the tools
+	}
 	key := r.Key
 	switch key {
 	case "-":
@@ -378,6 +439,7 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.noteFreshLocked(detected, present)
 	if t := d.movingLocked(); t != "" {
 		return model.View{}, fmt.Errorf("%w: the coordinator is moving to %s; submit again in a moment", ErrBusy, t)
 	}
@@ -408,6 +470,8 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 		return model.View{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
 	}
 	now := d.Now()
+	var latestSkipped *model.Job
+	toolsChanged := ""
 	if key != "" {
 		var match *model.Job
 		for _, j := range d.jobs {
@@ -420,6 +484,15 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 			reusable := j.State.Active() ||
 				(!r.Force && FinishedRunReusable(r) && fp != "" && j.Fingerprint == fp && j.State == model.Succeeded &&
 					j.FinishedAt != nil && now.Sub(*j.FinishedAt) < time.Duration(d.Config.ReuseHours)*time.Hour)
+			if reusable && !j.State.Active() {
+				// A result is only as good as the tools that made it: an upgraded go or python on its node reruns it.
+				if changed := d.toolsChangedLocked(j, detected, present); changed != "" {
+					if latestSkipped == nil || j.Seq > latestSkipped.Seq {
+						latestSkipped, toolsChanged = j, changed
+					}
+					reusable = false
+				}
+			}
 			if reusable && (match == nil || j.Seq > match.Seq) {
 				match = j
 			}
@@ -436,6 +509,18 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	j := &model.Job{Schema: model.SchemaVersion, ID: newID(now), Seq: d.seq, Key: key, Fingerprint: fp, Request: r,
 		State: model.Queued, SubmittedAt: now.UTC()}
 	j.AddEvent(now, "submitted (%s, weight %d, priority %d)", r.Kind, r.Weight, r.Priority)
+	for name, v := range detected { // what it will run with here, looked up in its own PATH (a remote node replaces them)
+		if v != "" {
+			if j.Tools == nil {
+				j.Tools = map[string]string{}
+			}
+			j.Tools[name] = v
+		}
+	}
+	if toolsChanged != "" {
+		j.ToolsChanged = toolsChanged
+		j.AddEvent(now, "not reusing %s: tools changed (%s)", latestSkipped.ID, toolsChanged)
+	}
 	if err := os.MkdirAll(d.Paths.JobDir(j.ID), 0o700); err != nil {
 		return model.View{}, err
 	}
@@ -503,6 +588,19 @@ func (d *Daemon) startLocked(j *model.Job, node string, now time.Time) {
 	}
 	t := now.UTC()
 	j.State, j.StartedAt, j.Node = model.Running, &t, node
+	if names := capability.NeedNames(r.Needs); len(names) > 0 && (node != d.NodeID || len(j.Tools) == 0) {
+		j.Tools = nil
+		if caps, known := d.nodeCapsLocked(node); known {
+			for _, n := range names {
+				if v, ok := caps[n]; ok && v != "" {
+					if j.Tools == nil {
+						j.Tools = map[string]string{}
+					}
+					j.Tools[n] = v
+				}
+			}
+		}
+	}
 	j.AddEvent(now, "assigned to node %s", node)
 	// On disk before the node gets it: a crash right after must not run the command twice (it ends orphaned).
 	d.saveLocked(j)
@@ -796,4 +894,107 @@ func (c Config) WithDefaults() Config { return c.withDefaults() }
 func absAnywhere(p string) bool {
 	return strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\\`) ||
 		(len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') && (p[0]|0x20 >= 'a' && p[0]|0x20 <= 'z'))
+}
+
+// noteFreshLocked records a submit-time detection of this machine's tools.
+func (d *Daemon) noteFreshLocked(versions map[string]string, present map[string]bool) {
+	if len(present) == 0 {
+		return
+	}
+	if d.fresh == nil {
+		d.fresh = map[string]freshTool{}
+	}
+	at := d.Now()
+	for name, ok := range present {
+		d.fresh[name] = freshTool{version: versions[name], present: ok, at: at}
+	}
+}
+
+// freshLocked reports whether a recent submit detected this tool here (present or not).
+func (d *Daemon) freshLocked(name string) bool {
+	f, ok := d.fresh[name]
+	return ok && d.Now().Sub(f.at) <= freshFor
+}
+
+// withFresh returns caps with this machine's recent submit-time detections laid over them.
+func (d *Daemon) withFresh(caps map[string]string) map[string]string {
+	now := d.Now()
+	var out map[string]string
+	for name, f := range d.fresh {
+		if now.Sub(f.at) > freshFor {
+			continue
+		}
+		if v, ok := caps[name]; ok == f.present && v == f.version {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string, len(caps)+1)
+			for k, v := range caps {
+				out[k] = v
+			}
+		}
+		if f.present {
+			out[name] = f.version
+		} else {
+			delete(out, name)
+		}
+	}
+	if out == nil {
+		return caps
+	}
+	return out
+}
+
+// nodeCapsLocked returns what a node reports it has (this machine's fresh detections included), and whether it
+// has reported at all.
+func (d *Daemon) nodeCapsLocked(node string) (map[string]string, bool) {
+	for _, n := range d.nodesLocked() {
+		if n.id == node {
+			return n.info.Caps, n.info.CapsKnown || len(n.info.Caps) > 0
+		}
+	}
+	return nil, false
+}
+
+// toolsChangedLocked compares the tool versions a finished job ran with to what its node has now: "go 1.23.1 →
+// 1.23.2, python3 3.12.1 → (gone)". "" when nothing changed, or when the node is unknown or has not reported.
+func (d *Daemon) toolsChangedLocked(j *model.Job, here map[string]string, present map[string]bool) string {
+	if len(j.Tools) == 0 {
+		return "" // an older job, or one that needs no versioned tool: reused as before
+	}
+	caps, known := d.nodeCapsLocked(j.Node)
+	if j.Node == d.NodeID && len(present) > 0 {
+		// This submit just looked the tools up in its own PATH: that is what a rerun here would use.
+		merged := map[string]string{}
+		for k, v := range caps {
+			merged[k] = v
+		}
+		for name, ok := range present {
+			if ok {
+				merged[name] = here[name]
+			} else {
+				delete(merged, name)
+			}
+		}
+		caps, known = merged, true
+	}
+	if !known {
+		return ""
+	}
+	names := make([]string, 0, len(j.Tools))
+	for n := range j.Tools {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var diffs []string
+	for _, n := range names {
+		now, ok := caps[n]
+		switch {
+		case !ok:
+			diffs = append(diffs, fmt.Sprintf("%s %s → (gone)", n, j.Tools[n]))
+		case now != "" && now != j.Tools[n]:
+			diffs = append(diffs, fmt.Sprintf("%s %s → %s", n, j.Tools[n], now))
+		}
+	}
+	return strings.Join(diffs, ", ")
 }

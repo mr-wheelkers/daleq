@@ -97,6 +97,7 @@ type Request struct {
 	Weight   int               `json:"weight,omitempty"` // CPU budget units (default 1); ignored for io
 	Priority int               `json:"priority,omitempty"`
 	Label    string            `json:"label,omitempty"`
+	Task     string            `json:"task,omitempty"`    // a task of the project's .daleq.toml (the client expands it into Cmd)
 	Session  string            `json:"session,omitempty"` // the submitting agent's session, for display and callbacks
 	Path     string            `json:"path,omitempty"`    // the client's PATH, so jobs find the same tools (not part of the key)
 	Origin   string            `json:"origin,omitempty"`  // the node the job was submitted from (set by the coordinator, not the client)
@@ -180,11 +181,16 @@ type Event struct {
 
 // Job is a request plus everything that happened to it.
 type Job struct {
-	Schema          int               `json:"schema"`
-	ID              string            `json:"id"`
-	Seq             int64             `json:"seq"`
-	Key             string            `json:"key"`
-	Fingerprint     string            `json:"fingerprint,omitempty"`
+	Schema      int    `json:"schema"`
+	ID          string `json:"id"`
+	Seq         int64  `json:"seq"`
+	Key         string `json:"key"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	// Tools are the versions of the tools the job needs (Request.Needs) on the node it ran on. A finished success is
+	// reused only while that node still has the same versions.
+	Tools map[string]string `json:"tools,omitempty"`
+	// ToolsChanged says why an earlier success of the same key was not reused: "go 1.23.1 → 1.23.2".
+	ToolsChanged    string            `json:"tools_changed,omitempty"`
 	Request         Request           `json:"request"`
 	State           State             `json:"state"`
 	SubmittedAt     time.Time         `json:"submitted_at"`

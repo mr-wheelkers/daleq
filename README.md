@@ -204,6 +204,47 @@ mistake in either file stops the submit instead of running without the environme
 set, names only (`project_env` over MCP; `-qq` omits it). Values are stored with each job, so keep secrets out and use
 `--pass-env` for those.
 
+**Tasks.** Name the commands a project runs, so agents and people stop retyping or guessing them:
+
+```toml
+[requires]          # checked before a job starts; a bare version is that line ("3.12" = any 3.12.x)
+go = ">=1.22"
+python3 = "3.12"
+
+[tasks.test]
+cmd = "go test ./..."
+description = "unit tests"
+weight = 4
+timeout = 1200
+fail_on = "^panic: "
+
+[tasks.serve]
+cmd = "npm run dev"
+dir = "web"         # relative to the checkout's root
+kind = "io"
+ready_on = "ready in"
+needs = ["node>=20"]
+
+[tasks.serve.env]
+PORT = "5173"
+```
+
+`daleq tasks` lists them, `daleq run test -- -run TestFoo` runs one and waits (arguments after `--` are appended to
+its command; it is `submit --wait --task test`, so every submit flag works and wins over the task). Over MCP:
+`daleq_tasks`, and `daleq_submit` with `task` and `task_args`. A task runs in its `dir` from wherever you are in the
+checkout. Its keys are `cmd` (required), `dir`, `description`, `kind`, `weight`, `timeout`, `idle_timeout`,
+`fail_on`, `ready_on`, `needs`, `locks`, `outputs` and `[tasks.NAME.env]`. `.daleq.local.toml` can change a task for
+one machine, which then keeps it on that machine. Nothing runs a task unless it is asked for by name, and the
+submit prints the command it expanded to.
+
+`[requires]` names tools of the capability catalog (git, go, python3, node, java, docker, xcode, …). It holds for
+every task, and for any other command that runs one of those tools (`go test`, `cd web && npm test`, `python -m
+pytest`), not for `git status` or a poll. A job whose tool is missing or too old fails at once with what to install,
+or goes to a node of the cluster that has it. Versions are looked up in the job's own PATH, so a virtualenv's or
+mise's python is the one checked. The versions a job ran with are kept with it, and a finished success is reused
+only while they are unchanged: after `go` goes from 1.23.1 to 1.23.2, the same `go test` runs again and says why.
+daleq checks tools; it never installs them (use mise, uv, asdf or nix for that).
+
 **Watching.** `daleq top` redraws a panel in place every second: each node's CPU and IO use, running jobs with
 their phase, progress counts, slots and how long they have been quiet, the queue in order, pool health (free, busy, healing,
 broken) and the last finished jobs. Ctrl-C quits. With `--once`, or when stdout is not a terminal, it prints one

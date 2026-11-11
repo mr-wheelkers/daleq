@@ -182,6 +182,7 @@ func PreToolUse(in io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stderr, "Blocked by the daleq hook: this command %s. Submit it to daleq instead, which runs it under "+
 		"watchdogs and never blocks you: the daleq_submit MCP tool (then daleq_wait, ≤120s per call), or "+
 		"`daleq submit --wait -- <cmd>` in the foreground (hands back after 9 min with exit 6; `daleq wait ID` resumes). "+
+		"If the project has a .daleq.toml with tasks (`daleq tasks`), `daleq run NAME` runs one. "+
 		"Servers: kind=io with ready_on. If this really must run directly, append `# daleq:allow`. "+
 		"The user can turn this hook off with DALEQ_HOOK=off.\n", why)
 	return 2
