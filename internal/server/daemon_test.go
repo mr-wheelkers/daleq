@@ -457,7 +457,7 @@ func TestOneDaemonPerHome(t *testing.T) {
 func TestPingReportsBuild(t *testing.T) {
 	d := newDaemon(t, Config{})
 	res := d.Handle(Request{Schema: model.SchemaVersion, Op: OpPing})
-	if !res.OK || res.Version != Version || res.Build != Build() || res.Schema != model.SchemaVersion {
+	if !res.OK || res.Version != Version || res.Build != Build() || res.Schema != model.SchemaVersion || res.Pid != os.Getpid() {
 		t.Fatalf("ping = %+v", res)
 	}
 }

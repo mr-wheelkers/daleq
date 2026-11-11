@@ -402,6 +402,9 @@ type summary struct {
 	Warning      string                  `json:"warning,omitempty"`     // succeeded, yet the tail reads like a failure
 	Adjusted     []string                `json:"adjusted,omitempty"`    // submit: arguments the daemon changed (a cap)
 	Next         string                  `json:"next,omitempty"`
+
+	// submit: those of project_env that replace a variable the submitter had, which the job would have inherited
+	ProjectEnvOverrides []string `json:"project_env_overrides,omitempty"`
 }
 
 // FailureLine matches the lines test runners and compilers print when something failed. A succeeded job whose tail
@@ -690,6 +693,7 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 			if !v.Attached && a.TimeoutSec > 0 && v.Request.TimeoutSec != a.TimeoutSec {
 				s.Adjusted = append(s.Adjusted, fmt.Sprintf("timeout_sec %d is over the daemon's cap: the job runs with %d", a.TimeoutSec, v.Request.TimeoutSec))
 			}
+			s.ProjectEnvOverrides = applied.Overrides
 			if !v.Attached {
 				s.Previous = previousRun(cl, v, r.Force)
 			}

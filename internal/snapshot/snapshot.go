@@ -20,11 +20,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/blob"
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/pack"
+	"github.com/mr-wheelkers/daleq/internal/proc"
 )
 
 // gitEnv keeps git quiet and never interactive: no terminal prompt, no askpass, and Git Credential Manager may use
@@ -60,7 +63,7 @@ func objectBytes(ctx context.Context, root string) int64 {
 }
 
 func git(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
-	c := exec.CommandContext(ctx, "git", append([]string{"-C", dir, "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"}, args...)...)
+	c := proc.Hidden(exec.CommandContext(ctx, "git", append([]string{"-C", dir, "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"}, args...)...))
 	c.Env = env
 	var stderr bytes.Buffer
 	c.Stderr = &stderr
@@ -192,6 +195,9 @@ type Fetch func(sha string) (io.ReadCloser, error)
 // access, when set, is told whether this node could fetch the snapshot's remote, each time it tries.
 func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store blob.Store, fetch Fetch, logf func(string, ...any),
 	access func(remote string, ok bool)) (string, error) {
+	if err := Validate(s); err != nil {
+		return "", err
+	}
 	key := s.Remote
 	if key == "" {
 		key = "bundle:" + s.Head // no remote: a repository per root commit would be nicer; this is safe
@@ -201,7 +207,7 @@ func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store 
 	}
 	sum := sha256.Sum256([]byte(key))
 	repo := filepath.Join(home, "repos", hex.EncodeToString(sum[:8])+".git")
-	env := gitEnv()
+	env := gitEnv("GIT_ALLOW_PROTOCOL=" + allowProtocols)
 	if _, err := os.Stat(repo); err != nil {
 		if err := os.MkdirAll(filepath.Dir(repo), 0o700); err != nil {
 			return "", err
@@ -218,7 +224,7 @@ func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store 
 		fctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 		defer cancel()
 		logf("fetching %s", s.Remote)
-		_, err := git(fctx, repo, env, "fetch", "-q", s.Remote, "+refs/heads/*:refs/remotes/origin/*")
+		_, err := git(fctx, repo, env, "fetch", "-q", "--", s.Remote, "+refs/heads/*:refs/remotes/origin/*")
 		if access != nil {
 			access(s.Remote, err == nil)
 		}
@@ -233,14 +239,14 @@ func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store 
 			return "", fmt.Errorf("bundle: %w", err)
 		}
 		// A small repository's bundle has all of its history; a big one's builds on remote commits.
-		if _, err := git(ctx, repo, env, "fetch", "-q", path, "HEAD:refs/daleq/"+jobID); err != nil {
+		if _, err := git(ctx, repo, env, "fetch", "-q", "--", path, "HEAD:refs/daleq/"+jobID); err != nil {
 			if s.Remote == "" {
 				return "", err
 			}
 			if ferr := fetchRemote(); ferr != nil {
 				return "", ferr
 			}
-			if _, err := git(ctx, repo, env, "fetch", "-q", path, "HEAD:refs/daleq/"+jobID); err != nil {
+			if _, err := git(ctx, repo, env, "fetch", "-q", "--", path, "HEAD:refs/daleq/"+jobID); err != nil {
 				return "", err
 			}
 		}
@@ -255,7 +261,7 @@ func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store 
 	}
 	wt := filepath.Join(home, "work", jobID)
 	os.RemoveAll(wt)
-	if _, err := git(ctx, repo, env, "worktree", "add", "-q", "--detach", "--force", wt, s.Head); err != nil {
+	if _, err := git(ctx, repo, env, "worktree", "add", "-q", "--detach", "--force", "--", wt, s.Head); err != nil {
 		return "", err
 	}
 	if s.Patch != "" {
@@ -263,12 +269,57 @@ func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store 
 		if err != nil {
 			return "", fmt.Errorf("patch: %w", err)
 		}
-		if _, err := git(ctx, wt, env, "apply", "--binary", "--whitespace=nowarn", path); err != nil {
+		if _, err := git(ctx, wt, env, "apply", "--binary", "--whitespace=nowarn", "--", path); err != nil {
 			return "", err
 		}
 	}
 	logf("checked out %s%s in %s", short(s.Head), map[bool]string{true: " + local changes", false: ""}[s.Patch != ""], wt)
 	return filepath.Join(wt, filepath.FromSlash(s.Rel)), nil
+}
+
+// allowProtocols are the transports a node's git may use for a snapshot (GIT_ALLOW_PROTOCOL): no ext::, fd:: or
+// other remote helpers that run commands.
+const allowProtocols = "file:git:http:https:ssh"
+
+var (
+	hexHead   = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+	urlRemote = regexp.MustCompile(`^(?i)(https?|ssh|git|file)://[^\s]+$`)
+	scpRemote = regexp.MustCompile(`^([A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+:[^\s]*$`) // [user@]host:path
+)
+
+// Validate checks a snapshot that came from another machine before any of it reaches git on this one: Head is a
+// full hex object id, Rel a relative path that stays inside the work tree on every OS, and Remote a URL with an
+// allowed scheme (https, http, ssh, git, file), an scp-like [user@]host:path or an absolute local path. Nothing
+// may start with "-", so no field is read as a git option.
+func Validate(s *model.Snapshot) error {
+	if s == nil {
+		return errors.New("no snapshot")
+	}
+	if !hexHead.MatchString(s.Head) {
+		return fmt.Errorf("snapshot head %q is not a commit id", s.Head)
+	}
+	if s.Rel == "" || pack.CheckRel(s.Rel) != nil {
+		return fmt.Errorf("snapshot directory %q is not inside the repository", s.Rel)
+	}
+	if s.Remote != "" && !remoteOK(s.Remote) {
+		return fmt.Errorf("snapshot remote %q is not an allowed git URL (https, ssh, git, file, host:path or a path)", s.Remote)
+	}
+	return nil
+}
+
+func remoteOK(r string) bool {
+	if strings.HasPrefix(r, "-") || strings.Contains(r, "::") || strings.ContainsAny(r, "\x00\n\r") {
+		return false
+	}
+	if strings.Contains(r, "://") {
+		return urlRemote.MatchString(r)
+	}
+	if filepath.IsAbs(r) || strings.HasPrefix(r, "/") {
+		return true // a repository on a local or mounted disk
+	}
+	// scp-like only when no slash comes before the colon (git's own rule); a Windows drive is a path, above.
+	i := strings.IndexByte(r, ':')
+	return i > 1 && !strings.ContainsAny(r[:i], "/\\") && scpRemote.MatchString(r)
 }
 
 // Remove deletes a job's worktree (the repository cache stays).

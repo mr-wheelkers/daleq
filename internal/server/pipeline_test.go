@@ -86,4 +86,19 @@ func TestPipelineFailureCancelsDownstream(t *testing.T) {
 	if _, err := d.Submit(bad); err == nil || !strings.Contains(err.Error(), "declares no output") {
 		t.Fatalf("%v", err)
 	}
+
+	// Paths that leave the cwd on any OS are refused, not only on the coordinator's: the job may run on a
+	// Windows node, where \ is a separator and C: a drive.
+	for _, p := range []string{`..\..\x`, `a\..\..\x`, `C:\x`, `\\srv\share`, "../x", "/abs"} {
+		as := req(t, "true")
+		as.Inputs = []model.Input{{Job: vm.ID, Name: "nothing-here", As: p}}
+		if _, err := d.Submit(as); err == nil || !strings.Contains(err.Error(), "as must be") {
+			t.Errorf("as %q: %v", p, err)
+		}
+		out := req(t, "true")
+		out.Outputs = []string{p}
+		if _, err := d.Submit(out); err == nil || !strings.Contains(err.Error(), "must be a path inside") {
+			t.Errorf("output %q: %v", p, err)
+		}
+	}
 }

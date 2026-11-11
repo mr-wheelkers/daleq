@@ -145,12 +145,15 @@ func (c Client) Call(req server.Request) (server.Response, error) {
 	res, err := c.send(req)
 	if err != nil && c.AutoStart && isUnreachable(err) && c.Remote == nil {
 		if serr := c.startDaemon(); serr != nil {
-			return res, fmt.Errorf("%w: %v (start failed: %v)", ErrUnavailable, err, serr)
+			return res, fmt.Errorf("%w: %v (start failed: %v)", ErrUnavailable, c.Paths.ExplainSocketError(err), serr)
 		}
 		res, err = c.send(req)
 	}
 	if err != nil {
 		if isUnreachable(err) {
+			if c.Remote == nil {
+				err = c.Paths.ExplainSocketError(err)
+			}
 			return res, fmt.Errorf("%w: %v", ErrUnavailable, err)
 		}
 		return res, err
@@ -250,6 +253,9 @@ func (c Client) ensureLocal() {
 
 func (c Client) sendUnix(req server.Request) (server.Response, error) {
 	var res server.Response
+	if err := c.Paths.CheckSocket(); err != nil {
+		return res, err
+	}
 	conn, err := net.DialTimeout("unix", c.Paths.Socket(), 3*time.Second)
 	if err != nil {
 		return res, err
@@ -285,7 +291,7 @@ func (c Client) startDaemon() error {
 		return err
 	}
 	defer logf.Close()
-	cmd := exec.Command(exe, "serve")
+	cmd := exec.Command(exe, "serve") // detached below: no console, so no window
 	cmd.Env = append(os.Environ(), "DALEQ_HOME="+c.Paths.Root)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	proc.Detach(cmd)

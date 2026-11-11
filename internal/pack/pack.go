@@ -17,7 +17,7 @@ import (
 
 // Pack writes the files matching pattern (a path or glob relative to root; a directory means all of it) to w.
 func Pack(w io.Writer, root, pattern string) (int, error) {
-	if rooted(pattern) || strings.HasPrefix(filepath.Clean(pattern), "..") {
+	if pattern == "" || CheckRel(pattern) != nil {
 		return 0, fmt.Errorf("output %q must be inside the job's directory", pattern)
 	}
 	matches, err := filepath.Glob(filepath.Join(root, pattern))
@@ -86,6 +86,13 @@ func Pack(w io.Writer, root, pattern string) (int, error) {
 }
 
 // Unpack extracts a Pack stream into dest.
+//
+// No entry is written outside dest, whatever the archive or dest already holds: names with a root, a drive or a
+// ".." segment are refused, every directory on the way to an entry must be a real directory (a symlink, a junction
+// or anything else is refused, never traversed), an existing file or link at an entry's path is replaced rather
+// than written through, and files are created exclusively. Symlinks in the archive are kept, but only when their
+// target stays inside dest by its text alone (relative, any ".." only at the start), and no later entry may pass
+// through them.
 func Unpack(r io.Reader, dest string) (int, error) {
 	gz, err := gzip.NewReader(r)
 	if err != nil {
@@ -97,9 +104,8 @@ func Unpack(r io.Reader, dest string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	inside := func(p string) bool {
-		rel, err := filepath.Rel(destAbs, p)
-		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	if err := os.MkdirAll(destAbs, 0o755); err != nil {
+		return 0, err
 	}
 	files := 0
 	for {
@@ -110,20 +116,28 @@ func Unpack(r io.Reader, dest string) (int, error) {
 		if err != nil {
 			return files, err
 		}
-		target := filepath.Join(destAbs, filepath.FromSlash(hdr.Name))
-		if rooted(hdr.Name) || !inside(target) {
+		if CheckRel(hdr.Name) != nil {
 			return files, fmt.Errorf("refusing %q: outside the destination", hdr.Name)
 		}
+		parts := segments(hdr.Name)
+		if len(parts) == 0 {
+			continue // "." or "./": the destination itself
+		}
+		parent, err := mkdirsInside(destAbs, parts[:len(parts)-1])
+		if err != nil {
+			return files, fmt.Errorf("refusing %q: %w", hdr.Name, err)
+		}
+		target := filepath.Join(parent, parts[len(parts)-1])
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return files, err
+			if _, err := mkdirsInside(parent, parts[len(parts)-1:]); err != nil {
+				return files, fmt.Errorf("refusing %q: %w", hdr.Name, err)
 			}
 		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return files, err
+			if err := clearForFile(target); err != nil {
+				return files, fmt.Errorf("refusing %q: %w", hdr.Name, err)
 			}
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fs.FileMode(hdr.Mode)&0o777|0o200)
+			f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fs.FileMode(hdr.Mode)&0o777|0o200)
 			if err != nil {
 				return files, err
 			}
@@ -136,19 +150,96 @@ func Unpack(r io.Reader, dest string) (int, error) {
 			}
 			files++
 		case tar.TypeSymlink:
-			linkTarget := hdr.Linkname
-			if rooted(linkTarget) || !inside(filepath.Join(filepath.Dir(target), filepath.FromSlash(linkTarget))) {
+			if !linkInside(hdr.Linkname, len(parts)-1) {
 				return files, fmt.Errorf("refusing link %q -> %q: points outside the destination", hdr.Name, hdr.Linkname)
 			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return files, err
+			if err := clearForFile(target); err != nil {
+				return files, fmt.Errorf("refusing %q: %w", hdr.Name, err)
 			}
-			os.Remove(target)
-			if err := os.Symlink(linkTarget, target); err != nil {
+			if err := os.Symlink(filepath.FromSlash(hdr.Linkname), target); err != nil {
 				return files, err
 			}
 		}
 	}
+}
+
+// MkdirInside makes the directories of rel (a path checked by CheckRel) under root, refusing to pass through
+// anything that is not a real directory, and returns the result. A destination for Unpack that is not root
+// itself goes through it, so a symlink already in root cannot send the unpack elsewhere.
+func MkdirInside(root, rel string) (string, error) {
+	if err := CheckRel(rel); err != nil {
+		return "", err
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(rootAbs, 0o755); err != nil {
+		return "", err
+	}
+	return mkdirsInside(rootAbs, segments(rel))
+}
+
+// mkdirsInside walks the named directories down from base, creating the missing ones; every existing one must be
+// a plain directory, not a symlink or another reparse point.
+func mkdirsInside(base string, names []string) (string, error) {
+	cur := base
+	for _, n := range names {
+		cur = filepath.Join(cur, n)
+		fi, err := os.Lstat(cur)
+		if errors.Is(err, fs.ErrNotExist) {
+			if err := os.Mkdir(cur, 0o755); err != nil {
+				return "", err
+			}
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if fi.Mode().Type() != fs.ModeDir {
+			return "", fmt.Errorf("%s is not a plain directory", cur)
+		}
+	}
+	return cur, nil
+}
+
+// clearForFile removes what is at path so a file or link can be created there: a file or a symlink (the link
+// itself, never what it points to). A directory is left alone and refused.
+func clearForFile(path string) error {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if fi.IsDir() {
+		return fmt.Errorf("%s is a directory", path)
+	}
+	return os.Remove(path)
+}
+
+// linkInside reports whether a symlink target, for a link depth directories below the destination, stays inside
+// it by its text: relative, ".." only as leading segments and no more of them than depth. Since every directory
+// Unpack walks is a real one, the leading ".." go up through real directories, and what follows only goes down.
+func linkInside(target string, depth int) bool {
+	if target == "" || rooted(target) || strings.ContainsRune(target, 0) {
+		return false
+	}
+	up, down := 0, false
+	for _, s := range strings.FieldsFunc(target, isSep) {
+		switch {
+		case s == ".":
+		case s == "..":
+			if down {
+				return false
+			}
+			up++
+		default:
+			down = true
+		}
+	}
+	return up <= depth
 }
 
 // PackPaths writes every file matching any of the patterns (relative to root) into one stream; patterns that
@@ -236,6 +327,34 @@ func UnpackFilter(r io.Reader, dest string, keep func(name string) bool) (int, e
 	}()
 	return Unpack(pr, dest)
 }
+
+// CheckRel checks that p (a path from another machine, with either separator) names something inside a
+// directory on every OS: no root, drive or UNC prefix, no ".." segment, no NUL. "" and "." are the directory
+// itself.
+func CheckRel(p string) error {
+	if rooted(p) || strings.ContainsRune(p, 0) {
+		return fmt.Errorf("%q is not a relative path", p)
+	}
+	for _, s := range strings.FieldsFunc(p, isSep) {
+		if s == ".." {
+			return fmt.Errorf("%q leaves its directory", p)
+		}
+	}
+	return nil
+}
+
+// segments splits a path checked by CheckRel into its names, dropping empty and "." ones.
+func segments(p string) []string {
+	var out []string
+	for _, s := range strings.FieldsFunc(p, isSep) {
+		if s != "." {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func isSep(r rune) bool { return r == '/' || r == '\\' }
 
 // rooted reports a path that names a root or a drive on any OS: /x, \x, C:x, \\server\share. (On Windows
 // "/etc/passwd" is not filepath.IsAbs, yet it is no path inside a destination either.)

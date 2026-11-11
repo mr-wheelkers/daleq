@@ -17,8 +17,9 @@ and keeps every output and outcome on disk, so a long build started before a pau
   server ready. A kill takes the whole process tree.
 - **Results that survive**: resubmitting the same command on an unchanged tree reuses the earlier result instead of
   running it again.
-- **A hook** that turns away Bash commands that never end or only wait (dev servers, `tail -f`, watch modes, long
-  `sleep`s, polling loops) and points the agent to daleq instead. It is easy to turn off (below).
+- **A hook** that turns away Bash and PowerShell commands that never end or only wait (dev servers, `tail -f` and
+  `logs -f`, watch modes, `sleep`s of a minute or more, polling loops) and points the agent to daleq instead. It is
+  easy to turn off (below).
 - **A CLI** (`daleq submit --wait -- go test ./...`) and a live panel (`daleq top`) for people.
 
 Supported: macOS and Linux. Windows is experimental: the process handling and the daemon are tested on Windows 11
@@ -31,8 +32,8 @@ As a Claude Code plugin:
 1. `/plugin marketplace add mr-wheelkers/daleq`
 2. `/plugin install daleq@daleq`
 3. `/daleq-setup`. It downloads the prebuilt `daleq` binary for your machine from the latest GitHub release, checks
-   it against the release's checksums and installs it to `~/.local/bin`. Then restart Claude Code so the MCP server
-   starts.
+   it against the release's checksums (and its build provenance when `gh` is signed in, below) and installs it to
+   `~/.local/bin`. Then restart Claude Code so the MCP server starts.
 
 The plugin brings the MCP server (`daleq mcp`), the hook (`daleq hook pretooluse`), the `daleq` skill that tells the
 agent when and how to use it, and `/daleq-status`.
@@ -42,8 +43,33 @@ Without the plugin, install the binary yourself and add the MCP server: `claude 
 - Prebuilt: `scripts/install-release.sh [TAG]` (macOS and Linux; `PREFIX=…` to change where it goes). On Windows,
   download `daleq_windows_amd64.exe` or `daleq_windows_arm64.exe` from the
   [releases](https://github.com/mr-wheelkers/daleq/releases), rename it to `daleq.exe` and put it on PATH.
-- From source (Go 1.22+): `scripts/install.sh`. Re-run either one to update; both restart the daemon, and running
-  jobs are unaffected.
+- From source (Go 1.22+): `scripts/install.sh`. Re-run either one to update; both stop the daemon (`daleq stop`) so
+  that the next call starts one on the new binary, and running jobs are unaffected.
+
+What `scripts/install-release.sh` checks before it installs:
+
+- **Integrity**, always: the binary must match its line in the release's `SHA256SUMS`. That file comes from the same
+  release, so this catches a damaged download, not a tampered release.
+- **Provenance**, when `gh` is installed and signed in: `gh attestation verify` checks GitHub's build provenance
+  attestation for that exact binary, which must have been signed for `mr-wheelkers/daleq` by its `build.yml`
+  workflow (whatever `DALEQ_REPO` points the download at). A binary without one is refused, except from releases
+  made before daleq published attestations (v0.1.0), or with `DALEQ_ALLOW_UNATTESTED=1`. Without `gh` only the
+  checksum is checked, and the script says so. This shows the binary was built by daleq's CI from the repository;
+  it does not vouch for the code itself.
+
+On Windows, check a download the same way: `gh attestation verify daleq_windows_amd64.exe --repo mr-wheelkers/daleq`.
+
+**Updating on Windows.** A running `daleq.exe` cannot be overwritten, and the daemon, Claude Code's MCP server
+(`daleq mcp`) and each running job's supervisor all run it. Windows does let you rename it, so:
+
+1. Rename the old one: `ren daleq.exe daleq.old.exe` in its folder.
+2. Put the new download there as `daleq.exe`.
+3. `daleq stop`, so that the next call starts the daemon on the new binary (running jobs keep going on the old one).
+4. Restart Claude Code, so that its MCP server runs the new binary.
+5. Delete `daleq.old.exe` once no job from before the update is running (`daleq list`).
+
+Without renaming: stop the daemon (`daleq stop`), quit Claude Code, wait for running jobs to finish, replace
+`daleq.exe`, and start Claude Code again.
 
 `daleq version` prints the version and the build (the git revision, with `-dirty` for uncommitted changes).
 `daleq doctor` checks the install: binary on PATH and the same file as the one running, daemon running and the same
@@ -62,19 +88,30 @@ Ask the agent in plain words; the skill and the hook steer it to daleq:
 
 ## Troubleshooting
 
-- **No daleq tools in Claude Code.** `daleq` is not on PATH, or Claude Code started before it was installed. Run
-  `/daleq-setup`, make sure `~/.local/bin` is on PATH, and restart Claude Code.
+- **No daleq tools in Claude Code.** `daleq` is not on PATH, or Claude Code started before it was installed: `/mcp`
+  then shows the daleq server as failed, often as `CONNECTION_CLOSED`, because `daleq mcp` could not be started.
+  Run `/daleq-setup`, make sure `~/.local/bin` (on Windows, the folder holding `daleq.exe`) is on PATH, and restart
+  Claude Code; the Claude desktop app reads PATH only when it starts, so quit it fully (tray icon too) and reopen
+  it. `daleq doctor` checks PATH. On Windows, a daleq older than this release could also fail inside the Claude
+  desktop app because its home was under AppData ([Windows](#windows)): `daleq doctor` names that case.
 - **The hook blocks a command you want to run directly.** Add `# daleq:allow` to that command. To turn the hook off
   everywhere, set `DALEQ_HOOK=off`, for example in the `env` block of `~/.claude/settings.json`. `DALEQ_HOOK=strict`
-  does the opposite and also sends every background Bash run to daleq.
+  does the opposite and also sends every background Bash or PowerShell run to daleq.
+- **What the hook looks at.** Only code: quoted strings, heredoc bodies and comments are text, so a commit message
+  that mentions `sleep 5` or `--watch` passes. The bodies of `bash -c '…'`, `sh -c "…"` and
+  `powershell -Command '…'` are code and are checked. `sudo`, `env`, `VAR=value`, `nohup`, `npx` and subshell
+  parentheses in front of a command do not hide it; `timeout N` in front lets it through when N is under a minute.
+  `--help` and `--version` always pass, and so do `docker compose up -d` and `up --wait`. A `while`, `until` or `for`
+  loop that sleeps counts as polling; one that reads input (`while read`) does not.
 - **Anything else.** `daleq doctor` names what is wrong. The daemon's log is `daemon.log` in daleq's home (below),
   and each job's supervisor log is `jobs/<id>/supervisor.log`.
 
 ## What it stores, and privacy
 
 daleq keeps its state in its home: `~/Library/Application Support/daleq` (macOS), `$XDG_STATE_HOME/daleq` or
-`~/.local/state/daleq` (Linux), `%LOCALAPPDATA%\daleq` (Windows), or `$DALEQ_HOME`. Each job's command, working
-directory, environment variables passed to it, output and outcome are stored there, readable only by you, and
+`~/.local/state/daleq` (Linux), `%USERPROFILE%\.daleq` (Windows), or `$DALEQ_HOME`. Each job's command, working
+directory, environment variables passed to it, output and outcome are stored there, readable only by you (on
+Windows the daemon gives its home an access list for you and SYSTEM only, rather than inheriting its parent's), and
 pruned 7 days after the job finishes (`retain_days`). daleq itself has no telemetry and makes no network
 connections, except between machines you join into a cluster yourself (below, mutual TLS).
 
@@ -183,7 +220,7 @@ Exit codes: 0 succeeded, 1 failed, 3 timed out / idle-killed, 4 orphaned or daem
 ```bash
 daleq submit [flags] -- CMD...      # prints the id; --wait / --until-ready to block (bounded); -q: short result, -qq: tail only on failure (a test summary line on success; --summary RE)
     # jobs get the daemon's environment: --env K=V, --pass-env NAME|PREFIX* for the shell's; --ok-exit 77
-    # one CMD argument is a shell command ('make test | tail'); several are quoted as typed (-- grep "a b" f)
+    # one CMD argument is a shell command ('make test | tail'); several reach the program as typed (-- grep "a b" f)
     --kind cpu|io  --weight N  --priority N  --key K  --force
     --timeout SEC  --idle-timeout SEC  --fail-on RE  --ready-on RE
     --lock NAME[:shared]  --resource POOL[:N]  --env K=V  --cwd DIR  --label TEXT  --max-wait SEC  --json
@@ -198,16 +235,29 @@ daleq prune
 daleq service install|uninstall|status   # optional: keep the daemon always on (launchd agent / systemd user unit)
 ```
 
+**Several arguments after `--`** are a program and its arguments, not shell syntax: daleq quotes each one for
+the shell that will run the job, so `$(…)`, `` ` ``, `;`, `&`, `|` and `%VAR%` inside an argument stay text. That
+shell is `--shell`, else the default of `--os` (cmd.exe on Windows, sh elsewhere). If neither is given and an
+argument needs quoting, the job is pinned to the client's own default shell (cmd.exe from Windows, sh from
+elsewhere), so in a cluster it runs on a node with that shell; with `--node` and no `--shell` or `--os`, submit
+refuses instead. cmd.exe has no safe way to receive `"`, `%`, `!` or a line break inside an argument, so under
+cmd those arguments are refused (exit 64): pass the whole command as one argument written for cmd, or use
+`--shell bash` or `--shell pwsh`. One argument is always a shell command, run as written.
+
 Configuration lives in `config.json` in daleq's home. Every key is optional: `cpu_budget`, `io_slots`,
 `aging_minutes`, `starvation_minutes`, `max_timeout_sec`, `reuse_hours`, `retain_days` (7; finished jobs and their
 logs are pruned after this), `poll_millis`, `orphan_grace_sec`, `lease_sec` (30), `no_local_node`, `max_log_mb` (200 per
 job, keeping head and tail; `-1` = no cap), `lease_ttl_sec` (120), `lease_lapse_sec` (900), `lease_max_sec` (7200)
-(agent leases, below), `plugins` (per-plugin settings, below).
+(agent leases, below), `plugins` (per-plugin settings, below), and for a cluster's coordinator `state_every_sec` (300)
+and `max_blob_mb` (4096, the largest blob a member may upload).
 
 Home is `$DALEQ_HOME`, else `~/Library/Application Support/daleq` (macOS), `$XDG_STATE_HOME/daleq` or
-`~/.local/state/daleq` (Linux), or `%LOCALAPPDATA%\daleq` (Windows). The socket is `daleq.sock` there, or
-`$DALEQ_SOCKET`; when the home path is too long for a unix socket (~104 bytes), daleq uses
-`/tmp/daleq-<uid>/<hash>.sock` in a directory only you can open.
+`~/.local/state/daleq` (Linux), or `%USERPROFILE%\.daleq` (Windows; out of AppData, see [Windows](#windows)). The
+socket is `daleq.sock` there, or `$DALEQ_SOCKET`; when the home path is too long for a unix socket (~104 bytes), daleq
+uses `<hash>.sock` in a short directory only you can open: `$XDG_RUNTIME_DIR/daleq` when that is set (a client and its
+daemon must then see the same `XDG_RUNTIME_DIR`), else `/tmp/daleq-<uid>`. Clients refuse to connect when that
+directory is not yours, is a symlink, or is open to others, since someone else could then be listening there.
+`daleq stop` stops the daemon; the next call starts it again.
 
 **Per project.** A `.daleq.toml` at the root of a repository gives every job submitted there (CLI or MCP) the same
 environment and starting options, so agents don't retype tool paths:
@@ -225,8 +275,32 @@ gitignored tools. `.daleq.local.toml` (gitignore it) overrides the file for one 
 checkout, so worktrees see it too. Anything the submit sets itself wins (`--env`, `--pass-env`, `--weight`, …). A job
 using a `{{root}}`, `{{main}}` or local value stays on the submitting machine unless it names an `--os` or `--node`. A
 mistake in either file stops the submit instead of running without the environment. Submit reports the variables it
-set, names only (`project_env` over MCP; `-qq` omits it). Values are stored with each job, so keep secrets out and use
-`--pass-env` for those.
+set, names only (`project_env` over MCP; `-qq` omits it), and which of them replace a variable the submitter already
+had (`project_env_overrides`; `(replaces the inherited …)` on the CLI). Values are stored with each job, so keep
+secrets out and use `--pass-env` for those.
+
+The committed `.daleq.toml` may not set variables that change which code a command runs, because then the
+repository, not the command you approved, would decide what every job does, even `git status`. Refused (in any
+case, on every OS):
+
+- program lookup: `PATH`, `PATHEXT`, `COMSPEC`, `SHELL`, `PSModulePath`;
+- the dynamic loader: `LD_*`, `DYLD_*`;
+- hooks that run commands: `BASH_ENV`, `ENV`, `SHELLOPTS`, `BASHOPTS`, `PROMPT_COMMAND`, `ZDOTDIR`, `EDITOR`,
+  `VISUAL`, `PAGER`, `MANPAGER`, `LESSOPEN`, `LESSCLOSE`, `BROWSER`, `SSH_ASKPASS`, `SUDO_ASKPASS`, all `GIT_*`;
+- configuration directories: `HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `XDG_CONFIG_HOME`,
+  `XDG_CONFIG_DIRS`, `APPDATA`, `LOCALAPPDATA`, `npm_config_*`;
+- runtimes and toolchains: every `*_OPTIONS` and `*_OPTS` (`NODE_OPTIONS`, `JAVA_TOOL_OPTIONS`, `MAVEN_OPTS`, …),
+  `NODE_PATH`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE`, `PYTHONEXECUTABLE`,
+  `PYTHONWARNINGS`, `PYTHONBREAKPOINT`, `PYTHONPLATLIBDIR`, `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, `RUBYOPT`,
+  `RUBYLIB`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `PERL5DB`, `CLASSPATH`, `DOTNET_STARTUP_HOOKS`,
+  `DOTNET_ADDITIONAL_DEPS`, `DOTNET_ROOT`, `CORECLR_*`, `COR_*`, `LUA_INIT`, `LUA_PATH`, `LUA_CPATH`, `PHPRC`,
+  `PHP_INI_SCAN_DIR`, `GOFLAGS`, `GOENV`, `GOROOT`, `GOTOOLCHAIN`.
+
+Such a name stops the submit with an error naming it. To set one on purpose, put it in `.daleq.local.toml` in the
+main checkout or pass it with the job (`--env`, MCP `env`), where you see it. The local file must be your own: if
+git tracks it, it counts as the repository's and may not set them either. A tool path in its own variable
+(`TOOL_BIN` above), which the command names (`$TOOL_BIN --check`), is the intended way to reach the repository's
+tools.
 
 **Watching.** `daleq top` redraws a panel in place every second: each node's CPU and IO use, running jobs with
 their phase, progress counts, slots and how long they have been quiet, the queue in order, pool health (free, busy, healing,
@@ -338,16 +412,21 @@ daleq cluster init --advertise mac.local        # on the coordinator: prints a o
 daleq cluster join mac.local:7787 TOKEN --ca FP # on each other machine
 daleq cluster status                            # role, coordinator, nodes and what each has
 daleq cluster token                             # another join command (each works once, for an hour)
-daleq cluster remove NODE                       # stop accepting a node's certificate
+daleq cluster token --for NODE                  # a join command that re-admits NODE with a new certificate
+daleq cluster remove NODE                       # revoke a node's certificates
 daleq cluster leave                             # make this machine single again
 daleq cluster backup-ca DIR                     # keep the CA key safe (needed to recover the coordinator)
 ```
 
 - **Security.** `cluster init` creates a small certificate authority. Joining sends a certificate request with
   the token over TLS pinned to the CA fingerprint in the join command, so the token never reaches an impostor.
-  From then on every call is mutual TLS (TLS 1.3): the coordinator only answers certificates its CA signed, a
-  node can only sync as itself, and a removed node is refused at once. Nothing is installed or opened beyond the
-  coordinator's listening port (`--listen`, default `:7787`).
+  A token works once, and only for a node id the cluster does not have yet; `cluster token --for NODE` makes one
+  that re-admits NODE (a machine that lost its key, or was removed) and retires its earlier certificate. From
+  then on every call is mutual TLS (TLS 1.3): the coordinator only answers certificates its CA signed, a node can
+  only sync as itself, and `cluster remove` revokes a node's certificates at once. Nothing is installed or opened
+  beyond the coordinator's listening port (`--listen`, default `:7787`). The machines of a cluster trust each
+  other: any of them can submit, cancel and read any job. [SECURITY.md](SECURITY.md#clusters) says exactly what
+  each member can see and do.
 - **Agents need no cluster knowledge.** On a joined machine, `daleq submit`, MCP and the hook talk to the
   coordinator; the local daemon only runs that machine's node. What needs the submitter's files (the cwd check,
   a plugin's `Prepare`, the source fingerprint) happens on the submitting machine.
@@ -376,7 +455,11 @@ daleq cluster backup-ca DIR                     # keep the CA key safe (needed t
   `--output` keeps a path or glob when the job succeeds (a missing one fails it); `--input JOB:OUTPUT[:DIR]` unpacks
   it into the next job's directory before it starts; `--after JOB` only orders. A downstream job waits (`after
   JOB (running)`) and is cancelled with the reason when an upstream job fails. MCP: `outputs`, `inputs`, `after`,
-  and `daleq_fetch`.
+  and `daleq_fetch`. Outputs and input directories are relative paths that stay inside the job's directory on
+  every OS (no `..`, root, drive or UNC prefix, with either slash). Unpacking, for an input or a fetch, never
+  writes outside its destination: it does not pass through a symlink, one from the archive or one already there,
+  and replaces an existing file or link instead of writing through it. Symlinks in outputs are kept when their
+  target stays inside by its text (relative, `..` only at the start).
 - **Output.** A node on another machine ships output to the coordinator in chunks by offset, and the plugin
   result with the outcome; the coordinator keeps a copy under the same log cap, so `logs`, `wait` and `status`
   work from any machine. A node that goes quiet past `lease_sec` loses its running jobs (`orphaned`), exactly as
@@ -415,7 +498,23 @@ for anyone (or any agent) submitting jobs on Windows:
 - **Calling the CLI from Windows PowerShell 5.1** loses `"` inside arguments (a PowerShell bug with native
   programs); call it from Git Bash or cmd, or use MCP. A UTF-8 byte order mark that PowerShell puts in front of
   piped input is ignored by `daleq mcp` and `daleq hook`.
+- **The hook without Git Bash.** Claude Code runs hook commands with Git Bash, or with PowerShell when Git Bash is
+  not installed. The plugin's hook command (`daleq hook pretooluse; exit $LASTEXITCODE`) reads the same in both,
+  and the hook covers Claude Code's PowerShell tool as well as Bash. It sets `"onFailure": "continue"`, so if
+  `daleq` is not on PATH the tool call goes ahead (Claude Code reports a hook error) instead of being blocked.
 - **Files in use.** Windows cannot delete a file that is open, so a running job's directory stays until it ends.
+- **Home, and the Claude desktop app.** daleq's home is `%USERPROFILE%\.daleq`, not under AppData. The Claude
+  desktop app is a packaged (MSIX) app, and Windows virtualizes AppData for every process it starts, `daleq mcp` and
+  the daemon included: what they create in `%LOCALAPPDATA%` really lands in
+  `%LOCALAPPDATA%\Packages\Claude_…\LocalCache\Local`, which only that app sees, and unix sockets under AppData
+  fail there (`connect: An invalid argument was supplied`), even in a folder that exists for real. The user
+  profile is not virtualized, so a daleq run from a terminal and one started by the Claude app share one daemon and
+  one set of jobs. An older daleq's home in `%LOCALAPPDATA%\daleq` moves there by itself on the first call when
+  no daemon or job runs in it (until then it stays in use); a copy of it that only the Claude app could see is
+  left alone, and `daleq doctor` says it can be deleted. Set `DALEQ_HOME` to any folder outside AppData (another
+  drive, `%TEMP%`) to put it elsewhere; `daleq doctor` fails with an explanation when the home is in a packaged
+  app's virtualized storage. `daleq service install` keeps its launcher in `%USERPROFILE%\.daleq` too; run it
+  again after upgrading so the scheduled task picks that one up.
 
 Tests: `go test ./...` runs on Windows as on unix; the daemon, MCP and CLI suites are written for sh and stay unix
 only (they also pass on Windows with sh routed to Git Bash, apart from cmd-only behaviour above).
@@ -425,12 +524,16 @@ only (they also pass on Windows with sh routed to Git Bash, apart from cmd-only 
 A deploy or signing step asks for them like any tool: `--needs ssh-key`, `--needs codesign`. Nodes also remember
 whether fetching a snapshot's remote worked, so a big repository's jobs (whose snapshot does not carry all of its
 history) avoid nodes without access to it. Remote URLs lose any credentials in them before they leave the machine.
+A node checks a snapshot before git sees it: the commit must be a full hex id, and the remote an `https`, `http`,
+`ssh`, `git` or `file` URL, an scp-like `host:path` or an absolute path; its git may only use those transports
+(`GIT_ALLOW_PROTOCOL`), so remote helpers such as `ext::` are refused.
 
 **Moving the coordinator.** `daleq cluster move-coordinator NODE` (on the coordinator) hands the role to another
 machine while jobs keep running: the new coordinator takes the whole state, every node follows it, and the old
 coordinator becomes one of its nodes. If the coordinator is gone for good, run `daleq cluster move-coordinator NODE
 --force --ca-key FILE` on the node taking over: it rebuilds the state from the snapshot every node keeps (refreshed
-every `state_every_sec`, 300) and the CA key from `daleq cluster backup-ca`; the other nodes find it among their
+every `state_every_sec`, 300) and the CA key from `daleq cluster backup-ca`. That snapshot keeps job environment
+variables by name only, so queued jobs that had any fail on takeover and need submitting again; the other nodes find it among their
 peers once their coordinator has been quiet for twice `lease_sec`, and the jobs they run are adopted.
 
 ## Roadmap

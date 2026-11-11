@@ -155,7 +155,7 @@ func detect(e Entry) (string, bool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, e.Detect[1:]...).CombinedOutput()
+	out, err := proc.Hidden(exec.CommandContext(ctx, bin, e.Detect[1:]...)).CombinedOutput()
 	if e.Version == "" {
 		return "", err == nil
 	}

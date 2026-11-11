@@ -49,5 +49,26 @@ func (p Paths) PrepareSocket() error {
 	if err := checkPrivateDir(dir); err != nil {
 		return fmt.Errorf("socket directory %s: %w (remove it, or set DALEQ_SOCKET)", dir, err)
 	}
+	return restrictToOwner(dir)
+}
+
+// CheckSocket is what a client checks before it connects: when the socket is the short fallback, its directory
+// must be a real directory owned by this user and closed to others, as PrepareSocket left it. Otherwise another
+// local user could have made it and be listening there, receiving our commands and their environments and
+// answering with made-up results. A missing directory is fine: then there is no socket to connect to, and the
+// daemon makes the directory when it starts.
+func (p Paths) CheckSocket() error {
+	if !p.SocketIsFallback() {
+		return nil
+	}
+	dir := ShortSocketDir()
+	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+		return nil
+	}
+	if err := checkPrivateDir(dir); err != nil {
+		return fmt.Errorf("refusing to connect to %s: socket directory %s: %v; another user could be listening "+
+			"there (remove the directory if it is not yours, or set DALEQ_SOCKET, or use a shorter DALEQ_HOME)",
+			p.Socket(), dir, err)
+	}
 	return nil
 }
