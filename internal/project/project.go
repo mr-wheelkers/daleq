@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/tomlite"
 )
 
@@ -248,7 +249,7 @@ func ownedByUser(path, main string, names []string) error {
 	}
 	sort.Strings(names)
 	list := strings.Join(names, ", ")
-	cmd := exec.Command("git", "-c", "core.fsmonitor=false", "-C", main, "ls-files", "-z", "--", LocalFile)
+	cmd := proc.Hidden(exec.Command("git", "-c", "core.fsmonitor=false", "-C", main, "ls-files", "-z", "--", LocalFile))
 	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("%s sets %s, but daleq could not check with git that the file is not committed (%v); "+
