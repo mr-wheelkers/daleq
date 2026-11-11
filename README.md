@@ -365,7 +365,11 @@ daleq cluster backup-ca DIR                     # keep the CA key safe (needed t
   `--output` keeps a path or glob when the job succeeds (a missing one fails it); `--input JOB:OUTPUT[:DIR]` unpacks
   it into the next job's directory before it starts; `--after JOB` only orders. A downstream job waits (`after
   JOB (running)`) and is cancelled with the reason when an upstream job fails. MCP: `outputs`, `inputs`, `after`,
-  and `daleq_fetch`.
+  and `daleq_fetch`. Outputs and input directories are relative paths that stay inside the job's directory on
+  every OS (no `..`, root, drive or UNC prefix, with either slash). Unpacking, for an input or a fetch, never
+  writes outside its destination: it does not pass through a symlink, one from the archive or one already there,
+  and replaces an existing file or link instead of writing through it. Symlinks in outputs are kept when their
+  target stays inside by its text (relative, `..` only at the start).
 - **Output.** A node on another machine ships output to the coordinator in chunks by offset, and the plugin
   result with the outcome; the coordinator keeps a copy under the same log cap, so `logs`, `wait` and `status`
   work from any machine. A node that goes quiet past `lease_sec` loses its running jobs (`orphaned`), exactly as
@@ -412,6 +416,9 @@ only (they also pass on Windows with sh routed to Git Bash, apart from cmd-only 
 A deploy or signing step asks for them like any tool: `--needs ssh-key`, `--needs codesign`. Nodes also remember
 whether fetching a snapshot's remote worked, so a big repository's jobs (whose snapshot does not carry all of its
 history) avoid nodes without access to it. Remote URLs lose any credentials in them before they leave the machine.
+A node checks a snapshot before git sees it: the commit must be a full hex id, and the remote an `https`, `http`,
+`ssh`, `git` or `file` URL, an scp-like `host:path` or an absolute path; its git may only use those transports
+(`GIT_ALLOW_PROTOCOL`), so remote helpers such as `ext::` are refused.
 
 **Moving the coordinator.** `daleq cluster move-coordinator NODE` (on the coordinator) hands the role to another
 machine while jobs keep running: the new coordinator takes the whole state, every node follows it, and the old

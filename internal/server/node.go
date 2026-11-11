@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -775,11 +774,16 @@ func (a *NodeAgent) stageInputs(o StartOrder, logf func(string, ...any)) error {
 				return fmt.Errorf("%s of %s: %w", in.Name, in.Job, err)
 			}
 		}
+		// The coordinator checked as; the node checks it again before use, and makes its directories without
+		// passing through a symlink already in the cwd.
+		dest, err := pack.MkdirInside(cwd, in.As)
+		if err != nil {
+			return fmt.Errorf("%s of %s: as: %w", in.Name, in.Job, err)
+		}
 		f, err := store.Open(in.Blob)
 		if err != nil {
 			return err
 		}
-		dest := filepath.Join(cwd, filepath.FromSlash(in.As))
 		n, err := pack.Unpack(f, dest)
 		f.Close()
 		if err != nil {

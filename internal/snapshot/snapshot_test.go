@@ -6,9 +6,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/mr-wheelkers/daleq/internal/blob"
+	"github.com/mr-wheelkers/daleq/internal/model"
 )
 
 func run(t *testing.T, dir string, args ...string) string {
@@ -133,5 +135,65 @@ func TestRemoteWithoutCredentials(t *testing.T) {
 	}
 	if got := withoutCredentials("git@github.com:o/r.git"); got != "git@github.com:o/r.git" {
 		t.Fatal(got)
+	}
+}
+
+// A snapshot comes from another machine: nothing in it may reach git as an option, a command-running transport
+// or a path outside the work tree.
+func TestValidate(t *testing.T) {
+	head := "0123456789abcdef0123456789abcdef01234567"
+	abs := "/srv/git/r.git"
+	if runtime.GOOS == "windows" {
+		abs = `C:\git\r.git`
+	}
+	for _, r := range []string{"", "https://github.com/o/r.git", "http://git.local/r", "ssh://git@host:22/o/r", "git://host/r",
+		"file:///srv/r.git", "git@github.com:o/r.git", "host.example:o/r", abs} {
+		if err := Validate(&model.Snapshot{Head: head, Rel: ".", Remote: r}); err != nil {
+			t.Errorf("remote %q refused: %v", r, err)
+		}
+	}
+	for _, r := range []string{"--upload-pack=touch /tmp/pwned", "-u", "ext::sh -c touch% /tmp/pwned", "fd::17", "foo::bar",
+		"evil://host/r", "https://host/r\nx", "-oProxyCommand=x:y", "a/b:c"} {
+		if err := Validate(&model.Snapshot{Head: head, Rel: ".", Remote: r}); err == nil {
+			t.Errorf("remote %q accepted", r)
+		}
+	}
+	for _, h := range []string{"", "HEAD", "--output=/tmp/x", "-1", "0123456789ABCDEF0123456789ABCDEF01234567", head[:39], head + "^{commit}"} {
+		if err := Validate(&model.Snapshot{Head: h, Rel: "."}); err == nil {
+			t.Errorf("head %q accepted", h)
+		}
+	}
+	for _, rel := range []string{".", "sub", "a/b", `a\b`} {
+		if err := Validate(&model.Snapshot{Head: head, Rel: rel}); err != nil {
+			t.Errorf("rel %q refused: %v", rel, err)
+		}
+	}
+	for _, rel := range []string{"", "..", "../x", `..\..\x`, "a/../../x", "/etc", `C:\x`, `\\srv\s`} {
+		if err := Validate(&model.Snapshot{Head: head, Rel: rel}); err == nil {
+			t.Errorf("rel %q accepted", rel)
+		}
+	}
+}
+
+// Checkout refuses a hostile snapshot before running git, so an option-shaped remote or head runs nothing.
+func TestCheckoutRefusesHostileSnapshot(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	node := t.TempDir()
+	marker := filepath.Join(node, "pwned")
+	head := "0123456789abcdef0123456789abcdef01234567"
+	for _, s := range []*model.Snapshot{
+		{Head: head, Rel: ".", Remote: "--upload-pack=touch " + marker},
+		{Head: head, Rel: ".", Remote: "ext::touch " + marker},
+		{Head: "--output=" + marker, Rel: "."},
+		{Head: head, Rel: "../../x"},
+	} {
+		if _, err := Checkout(context.Background(), node, "job", s, blob.Store{Root: filepath.Join(node, "blobs")}, nil, t.Logf, nil); err == nil {
+			t.Errorf("%+v accepted", s)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatalf("%+v ran a command", s)
+		}
 	}
 }
