@@ -81,6 +81,9 @@ type NodeReport struct {
 	Launch   *Launch       `json:"launch,omitempty"`   // the supervisor was started (or could not be)
 	Status   *model.Status `json:"status,omitempty"`   // the supervisor's status file
 	Orphaned bool          `json:"orphaned,omitempty"` // the supervisor died without an outcome; leftovers killed
+	// NeverStarted, with Orphaned: the node has no trace of the job (its start order was lost, say to a coordinator
+	// restart right after it was sent), so it never ran here.
+	NeverStarted bool `json:"never_started,omitempty"`
 	// Own-home nodes only:
 	Log    []LogPiece      `json:"log,omitempty"`    // output from the coordinator's mirror offset on
 	Result json.RawMessage `json:"result,omitempty"` // result.json, with the outcome
@@ -312,8 +315,18 @@ func (d *Daemon) applyReportLocked(j *model.Job, r NodeReport, now time.Time) {
 		}
 	}
 	if r.Orphaned {
-		d.finishLocked(j, now, model.Orphaned, nil, "supervisor gone without an outcome")
 		delete(d.live, j.ID)
+		if r.NeverStarted && j.SupervisorPID == 0 && len(j.Slots) == 0 && j.Request.HealSlot == nil && !j.CancelRequested {
+			// It never ran: the start order went astray. Run it again rather than give up on it.
+			delete(d.starts, j.ID)
+			node := j.Node
+			j.State, j.StartedAt, j.Node = model.Queued, nil, ""
+			j.AddEvent(now, "node %s never got its start order; queued again", node)
+			d.saveLocked(j)
+			d.notifyLocked()
+			return
+		}
+		d.finishLocked(j, now, model.Orphaned, nil, "supervisor gone without an outcome")
 	}
 }
 
@@ -668,6 +681,8 @@ func (a *NodeAgent) SyncOnce() bool {
 			a.Logf("node %s: ignored a start order with a malformed job id %q", a.Info.ID, o.ID)
 			continue
 		}
+		delete(a.reported, o.ID) // a job queued again after its first start order went astray starts afresh
+		delete(a.pids, o.ID)
 		if a.needsCheckout(o) || len(o.Inputs) > 0 {
 			a.prepareAsync(o) // a checkout can take a while: never in the sync loop
 			continue
@@ -1083,6 +1098,9 @@ func (a *NodeAgent) observe() []NodeReport {
 				}
 			}
 			r.Status, r.Orphaned = nil, true
+			if _, err := os.Stat(a.Paths.Spec(h.ID)); errors.Is(err, os.ErrNotExist) && !ok {
+				r.NeverStarted = true
+			}
 		}
 		out = append(out, r)
 		a.reported[h.ID] = true

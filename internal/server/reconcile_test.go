@@ -126,3 +126,36 @@ func TestWriterIsNotOvertakenByLaterReaders(t *testing.T) {
 		t.Fatalf("the later reader started at %s, before the waiting writer at %s", vr.StartedAt, vw.StartedAt)
 	}
 }
+
+// A start order lost on the way (a coordinator restarted right after sending it) leaves the job assigned to a node
+// that never heard of it. The node says so, and the coordinator queues the job again instead of orphaning it.
+func TestLostStartOrderIsQueuedAgain(t *testing.T) {
+	d, _ := coordinatorOnly(t, Config{OrphanGraceSec: 1})
+	far := ownHomeNode(t, d, "far")
+	v, err := d.Submit(req(t, "echo ran"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	if j := d.jobs[v.ID]; j.State != model.Running || j.Node != "far" {
+		d.mu.Unlock()
+		t.Fatalf("not assigned: %s on %q", j.State, j.Node)
+	}
+	delete(d.starts, v.ID) // the order went astray
+	d.mu.Unlock()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		far.SyncOnce()
+		s, _ := d.Status(v.ID)
+		if s.State.Terminal() {
+			if s.State != model.Succeeded {
+				t.Fatalf("ended %s (%s), want it run again", s.State, s.KillReason)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("still %s", s.State)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
