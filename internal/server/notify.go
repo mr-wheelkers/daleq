@@ -49,7 +49,7 @@ func notifyBackoff(attempts int) time.Duration {
 // directly, with no shell, so it works the same under sh and cmd.exe and no job text needs quoting.
 func notifyCommand(j *model.Job) *exec.Cmd {
 	if j.Request.Notify == "claude" {
-		return exec.Command("claude", "--resume", j.Request.Session, "-p", claudeReport(j))
+		return exec.Command("claude", "--resume", j.Request.Session, "-p", claudeReport(j)) // hidden by NewGroup in runNotify
 	}
 	return proc.Shell(j.Request.Notify)
 }
