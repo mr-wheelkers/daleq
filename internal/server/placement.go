@@ -347,6 +347,14 @@ func (d *Daemon) scheduleLocked() {
 					for _, l := range r.Locks {
 						reservedLocks[lockKey(n.id, l)] = true
 					}
+				} else if !byRes {
+					// A writer waiting on readers takes no more readers in the meantime: otherwise a stream of shared
+					// holders, each arriving before the last one ends, keeps it waiting until it starves.
+					for _, l := range r.Locks {
+						if s := held[lockKey(n.id, l)]; l.Mode != model.Shared && s != nil && s.shared > 0 && !s.exclusive {
+							reservedLocks[lockKey(n.id, l)] = true
+						}
+					}
 				}
 				continue
 			}

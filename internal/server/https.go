@@ -266,7 +266,7 @@ func (d *Daemon) httpRPC(w http.ResponseWriter, r *http.Request) {
 	}
 	node := cert.Subject.CommonName
 	if cluster.Refused(d.Paths, cert) {
-		fail(http.StatusForbidden, "unauthorized", "this certificate of node "+node+" was removed from the cluster or replaced")
+		fail(http.StatusForbidden, "removed", "this certificate of node "+node+" was removed from the cluster or replaced")
 		return
 	}
 	var req Request

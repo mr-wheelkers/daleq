@@ -125,6 +125,7 @@ type Daemon struct {
 	nodes       map[string]*nodeState
 	starts      map[string]StartOrder // assigned to a node, not yet handed to it
 	cancelSent  map[string]bool
+	stopSent    map[string]bool // jobs a node was told to stop because they ended here (logged once)
 	pools       map[string]*Pool
 	savedPools  map[string]*Pool  // pools.json as loaded: other nodes' pools come back from it
 	waiting     map[string]string // queued job → why it has not started (from the last scheduling pass)
@@ -208,7 +209,7 @@ func New(paths store.Paths, cfg Config, launch Launcher) (*Daemon, error) {
 	d := &Daemon{Paths: paths, Config: cfg.withDefaults(), Launch: launch, Now: time.Now,
 		Logf: func(string, ...any) {}, jobs: map[string]*model.Job{}, changed: make(chan struct{}),
 		live: map[string]*liveInfo{}, stop: make(chan struct{}), notifying: map[string]bool{},
-		NodeID: LocalNodeID(), nodes: map[string]*nodeState{}, starts: map[string]StartOrder{}, cancelSent: map[string]bool{},
+		NodeID: LocalNodeID(), nodes: map[string]*nodeState{}, starts: map[string]StartOrder{}, cancelSent: map[string]bool{}, stopSent: map[string]bool{},
 		homeID: paths.HomeID(), mirrors: map[string]*store.LogWriter{}, waiting: map[string]string{},
 		peerAddrs: map[string]string{}, demote: make(chan struct{})}
 	jobs, problems := paths.LoadAll()

@@ -766,8 +766,13 @@ func summaryLines(cl client.Client, v model.View, re string) []string {
 	offset := max(v.LogSize-window, 0)
 	var run []string
 	var runEnd int64 = -1
+	goRan, goNone := 0, 0 // in the run: go test's "ok" lines for packages whose tests ran, and where -run matched none
+	grep := re
+	if re == summaryLine {
+		grep = re + "|" + goNoTests // go test's "?" lines join its "ok" lines into one run, and are not shown
+	}
 	for {
-		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: v.ID, Offset: offset, MaxBytes: 1 << 20, Grep: re})
+		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: v.ID, Offset: offset, MaxBytes: 1 << 20, Grep: grep})
 		if err != nil || res.Grep == nil {
 			return run
 		}
@@ -779,19 +784,55 @@ func summaryLines(cl client.Client, v model.View, re string) []string {
 			}
 			if n != runEnd && n != runEnd+1 { // +1: the grep drops a CRLF line's \r
 				run = run[:0]
+				goRan, goNone = 0, 0
+			}
+			runEnd = n + int64(len(line)) + 1
+			if goNoTestsRE.MatchString(line) {
+				continue
 			}
 			run = append(run, strings.TrimRight(line, " \t"))
-			runEnd = n + int64(len(line)) + 1
+			if goOK.MatchString(line) {
+				if strings.Contains(line, "[no tests to run]") {
+					goNone++
+				} else {
+					goRan++
+				}
+			}
 		}
 		if !res.Grep.More || res.Grep.NextOffset <= offset {
 			break
 		}
 		offset = res.Grep.NextOffset
 	}
+	// A go test ./... ends with one ok line per package (separated by "?" lines for packages without tests), so its
+	// last lines say little: the last package may have had nothing matching -run while others ran. Count them.
+	if goRan+goNone > 1 && allMatch(run, goOK) {
+		line := fmt.Sprintf("go test: tests ran in %d package(s)", goRan)
+		if goNone > 0 {
+			line += fmt.Sprintf(", %d had no tests to run", goNone)
+		}
+		return []string{line}
+	}
 	if len(run) > 6 {
 		run = run[len(run)-6:]
 	}
 	return run
+}
+
+var goOK = regexp.MustCompile(`^ok\s+\S+\s`)
+
+// goNoTests is go test's line for a package without test files.
+const goNoTests = `^\?\s+\S+\s+\[no test files\]`
+
+var goNoTestsRE = regexp.MustCompile(goNoTests)
+
+func allMatch(lines []string, re *regexp.Regexp) bool {
+	for _, l := range lines {
+		if !re.MatchString(l) {
+			return false
+		}
+	}
+	return len(lines) > 0
 }
 
 // quietLevel is 0 (full output), 1 (-q: state line and last lines) or 2 (-qq: the last lines only on failure).

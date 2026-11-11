@@ -236,8 +236,10 @@ func (d *Daemon) movingLocked() string {
 
 // adoptLocked takes the jobs a node says it runs: a coordinator that just took over knows them from the state as
 // running (nothing to do) or as queued (its start order went out before the snapshot); one rebuilt from an older
-// snapshot may not know them at all.
-func (d *Daemon) adoptLocked(node string, running []RunningJob, now time.Time) {
+// snapshot may not know them at all. It returns the jobs the node must stop: ones this coordinator already ended
+// (orphaned when the node's lease lapsed, cancelled, run again elsewhere) or placed on another node. Nothing may
+// run on a node that the coordinator does not count: it would hold no budget or lock and could run twice.
+func (d *Daemon) adoptLocked(node string, running []RunningJob, now time.Time) (stop []string) {
 	for _, r := range running {
 		if !model.ValidID(r.ID) {
 			// The id names a directory here: only the form daleq gives ids is taken from a node.
@@ -259,12 +261,22 @@ func (d *Daemon) adoptLocked(node string, running []RunningJob, now time.Time) {
 			t := r.StartedAt.UTC()
 			j.State, j.StartedAt, j.Node = model.Running, &t, node
 			j.AddEvent(now, "adopted from node %s", node)
+		case j.Node != node || j.State.Terminal():
+			if !d.stopSent[r.ID] {
+				d.stopSent[r.ID] = true
+				j.AddEvent(now, "node %s still ran it after this coordinator ended it (%s): told to stop it", node, j.State)
+				d.saveLocked(j)
+				d.Logf("node %s still runs job %s, which ended here as %s: stopping it there", node, r.ID, j.State)
+			}
+			stop = append(stop, r.ID)
+			continue
 		default:
 			continue
 		}
 		d.saveLocked(j)
 		d.notifyLocked()
 	}
+	return stop
 }
 
 // notePeer records where a node's calls come from.

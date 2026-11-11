@@ -228,6 +228,11 @@ func TestQuieterPrintsTheTestSummary(t *testing.T) {
 	if _, out := run("--", "printf 'ok  \\tex/a\\t0.1s\\nnoise\\nok  \\tex/b\\t0.2s\\n'"); !strings.HasSuffix(out, "\nok  \tex/b\t0.2s\n") || strings.Contains(out, "ex/a") || strings.Contains(out, "noise") {
 		t.Fatalf("the last run only: %q", out)
 	}
+	// go test ./...: one ok line per package, "?" lines between; the last package may have had nothing to run.
+	gotest := "printf 'ok  \\tex/a\\t0.1s\\n?   \\tex/b\\t[no test files]\\nok  \\tex/c\\t0.1s\\nok  \\tex/d\\t0.1s [no tests to run]\\n'"
+	if _, out := run("--", gotest); !strings.HasSuffix(out, "\ngo test: tests ran in 2 package(s), 1 had no tests to run\n") {
+		t.Fatalf("go test summary: %q", out)
+	}
 	if _, out := run("--", "echo nothing to see"); strings.Count(out, "\n") != 1 {
 		t.Fatalf("no summary, one line: %q", out)
 	}

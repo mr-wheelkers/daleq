@@ -121,10 +121,18 @@ func clusterCmd(paths store.Paths, args []string, stdout, stderr io.Writer) (int
 		fmt.Fprintf(stdout, "node %s removed: its certificates are revoked and its name refused from now on (its running jobs end orphaned when its lease lapses; daleq cluster token --for %s lets it back)\n", args[1], args[1])
 		return 0, nil
 	case "leave":
+		// Jobs running here were the cluster's: no coordinator counts them once this home leaves.
+		stopped := 0
+		if cfg, err := cluster.Load(paths); err == nil && cfg.Role == cluster.Node {
+			stopped = server.StopLocalJobs(paths)
+		}
 		if err := cluster.Leave(paths); err != nil {
 			return 4, err
 		}
 		fmt.Fprintln(stdout, "left the cluster; this machine is a single-machine daleq again (ask the coordinator to `daleq cluster remove` it)")
+		if stopped > 0 {
+			fmt.Fprintf(stdout, "stopped %d job(s) the cluster ran here\n", stopped)
+		}
 		restartDaemon(paths, stderr)
 		return 0, nil
 	case "move-coordinator":

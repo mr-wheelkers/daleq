@@ -1,0 +1,124 @@
+//go:build !windows
+
+package server
+
+import (
+	"os"
+	"testing"
+	"time"
+
+	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/supervisor"
+)
+
+// A node that comes back after its lease lapsed still runs the job the coordinator orphaned meanwhile. The
+// coordinator asks it what it runs and tells it to stop that job: nothing runs where no coordinator counts it.
+func TestNodeBackAfterLapseStopsTheJobItStillRuns(t *testing.T) {
+	d, _ := coordinatorOnly(t, Config{LeaseSec: 1})
+	far := ownHomeNode(t, d, "far")
+	v, err := d.Submit(req(t, "sleep 30"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	far.SyncOnce() // start order
+	far.SyncOnce() // launch report
+	if s, _ := d.Status(v.ID); s.State != model.Running {
+		t.Fatalf("not running: %s", s.State)
+	}
+
+	// The node goes quiet past its lease (a frozen daemon, a closed lid): the coordinator orphans the job.
+	d.mu.Lock()
+	d.nodes["far"].lastSync = time.Now().Add(-time.Minute)
+	d.expireLeasesLocked(d.Now())
+	d.mu.Unlock()
+	if s, _ := d.Status(v.ID); s.State != model.Orphaned {
+		t.Fatalf("after the lapse: %s", s.State)
+	}
+
+	// Back: the first answer asks for the node's inventory, the next one tells it to stop the job.
+	far.SyncOnce()
+	far.SyncOnce()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		far.SyncOnce()
+		if st, ok, _ := far.Paths.ReadStatus(v.ID); ok && st.State.Terminal() {
+			if st.State != model.Cancelled {
+				t.Fatalf("the leftover ended %s, want cancelled", st.State)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the job the coordinator orphaned still runs on the node")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if s, _ := d.Status(v.ID); s.State != model.Orphaned {
+		t.Fatalf("the coordinator's record changed: %s", s.State)
+	}
+}
+
+// A cancel that reaches the node while the job is still being prepared (checkout, inputs) is kept: the start
+// that follows must not remove the cancel file, so the supervisor stops the job at once.
+func TestCancelBeforeTheStartIsKept(t *testing.T) {
+	d, _ := coordinatorOnly(t, Config{})
+	far := ownHomeNode(t, d, "far")
+	if far.pids == nil {
+		far.pids, far.reported = map[string]int{}, map[string]bool{}
+	}
+	id := "20260101-000000-c0de"
+	far.cancelReq = map[string]bool{id: true}
+	if err := os.MkdirAll(far.Paths.JobDir(id), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(far.Paths.Cancel(id), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l := far.start(StartOrder{ID: id, Spec: supervisor.Spec{Cmd: "sleep 30", Cwd: t.TempDir()}})
+	if l.Err != "" {
+		t.Fatal(l.Err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if st, ok, _ := far.Paths.ReadStatus(id); ok && st.State.Terminal() {
+			if st.State != model.Cancelled {
+				t.Fatalf("ended %s, want cancelled", st.State)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a job cancelled before its start ran on")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// A writer waiting on readers of a shared lock is not overtaken by readers that come after it.
+func TestWriterIsNotOvertakenByLaterReaders(t *testing.T) {
+	d, a := coordinatorOnly(t, Config{})
+	lock := func(mode model.LockMode) []model.Lock { return []model.Lock{{Name: "db", Mode: mode}} }
+	sub := func(cmd string, mode model.LockMode) string {
+		r := req(t, cmd)
+		r.Locks = lock(mode)
+		v, err := d.Submit(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.ID
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	a.Every = 20 * time.Millisecond
+	go a.Run(stop)
+	r1 := sub("sleep 1", model.Shared)
+	time.Sleep(300 * time.Millisecond) // r1 holds the lock
+	w := sub("echo writer", model.Exclusive)
+	r2 := sub("echo late reader", model.Shared)
+	for _, id := range []string{r1, w, r2} {
+		waitDone(t, d, id)
+	}
+	vw, _ := d.Status(w)
+	vr, _ := d.Status(r2)
+	if vr.StartedAt.Before(*vw.StartedAt) {
+		t.Fatalf("the later reader started at %s, before the waiting writer at %s", vr.StartedAt, vw.StartedAt)
+	}
+}

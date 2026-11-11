@@ -18,7 +18,13 @@ import (
 // them could be listening there in the daemon's place: the client must refuse rather than send it anything.
 func TestClientRefusesOpenFallbackSocketDir(t *testing.T) {
 	t.Setenv("DALEQ_SOCKET", "")
-	runtime := t.TempDir()
+	// A short directory: t.TempDir() is under /var/folders/… on macOS, too long for a socket path, so the
+	// fallback would rightly skip XDG_RUNTIME_DIR.
+	runtime, err := os.MkdirTemp("/tmp", "dq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(runtime) })
 	if err := os.Chmod(runtime, 0o700); err != nil {
 		t.Fatal(err)
 	}

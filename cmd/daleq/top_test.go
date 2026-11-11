@@ -127,3 +127,11 @@ func TestCompactDur(t *testing.T) {
 		}
 	}
 }
+
+func TestHeldFor(t *testing.T) {
+	for d, want := range map[time.Duration]string{0: "0s", 45 * time.Second: "45s", 12 * time.Minute: "12m", 72*time.Minute + 20*time.Second: "1h12m"} {
+		if got := heldFor(d); got != want {
+			t.Errorf("%s: %q, want %q", d, got, want)
+		}
+	}
+}
