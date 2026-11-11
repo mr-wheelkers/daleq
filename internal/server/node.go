@@ -731,6 +731,12 @@ func (a *NodeAgent) needsCheckout(o StartOrder) bool {
 	if o.Snapshot == nil || o.OriginHost == "" {
 		return false
 	}
+	return !a.onOrigin(o)
+}
+
+// onOrigin reports whether this node runs on the machine the job was submitted from (WSL and its Windows host are
+// two machines: they share a hostname, not an OS).
+func (a *NodeAgent) onOrigin(o StartOrder) bool {
 	info := a.Info
 	if info.Hostname == "" {
 		info.Hostname, _ = os.Hostname()
@@ -738,7 +744,7 @@ func (a *NodeAgent) needsCheckout(o StartOrder) bool {
 	if info.OS == "" {
 		info.OS = runtime.GOOS
 	}
-	return !sameMachine(info, o.OriginHost, o.OriginOS)
+	return sameMachine(info, o.OriginHost, o.OriginOS)
 }
 
 // prepareAsync checks out a job's snapshot and then launches it, reporting "checking out" until then.
@@ -910,6 +916,9 @@ func (a *NodeAgent) start(o StartOrder) *Launch {
 	}
 	if o.Spec.Cwd == "" {
 		o.Spec.Cwd = a.Paths.Root // jobs with no directory of their own (heals) run in the node's home
+	}
+	if !a.onOrigin(o) {
+		o.Spec.Path = "" // the submitter's PATH names its own machine's tools: here the job runs with this node's
 	}
 	if o.Spec.Plugin != "" && a.PluginConfig != nil {
 		o.Spec.PluginConfig = a.PluginConfig[o.Spec.Plugin] // plugin jobs and heals run with this node's settings

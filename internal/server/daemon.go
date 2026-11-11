@@ -444,7 +444,10 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	}
 	var detected map[string]string
 	var present map[string]bool
-	if names := capability.NeedNames(r.Needs); len(names) > 0 && !d.Config.NoLocalNode {
+	// Only a submit from this machine can be probed here: another machine's PATH names its tools, not ours, and
+	// placement judges remote nodes by the capabilities they report.
+	local := r.Origin == "" || r.Origin == d.NodeID
+	if names := capability.NeedNames(r.Needs); len(names) > 0 && !d.Config.NoLocalNode && local {
 		detected, present = d.detectTools(names, r.Path) // outside the lock: it runs the tools
 	}
 	key := r.Key
