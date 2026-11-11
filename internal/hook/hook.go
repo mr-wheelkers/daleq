@@ -1,5 +1,9 @@
-// Package hook is a Claude Code PreToolUse hook for Bash: it turns away commands that wait or never end
-// (sleep loops, watchers, dev servers, background runs) and tells the agent to submit them to daleq instead.
+// Package hook is a Claude Code PreToolUse hook for the Bash and PowerShell tools: it turns away commands that wait
+// or never end (sleep loops, watchers, dev servers, followed logs) and tells the agent to submit them to daleq.
+//
+// It reads commands the way a shell would, roughly: heredoc bodies, quoted strings and comments are text, not
+// commands, so a commit message that mentions `sleep 5` or `--watch` passes. The bodies of `bash -c '…'`,
+// `sh -c "…"` and `powershell -Command '…'` are code, so they are checked like the command around them.
 package hook
 
 import (
@@ -21,57 +25,252 @@ type input struct {
 	} `json:"tool_input"`
 }
 
-// segments splits a shell command at unquoted ; & && || | and newlines. Rough, but quotes and backslashes are
-// respected, which is what matters for telling `daleq submit -- 'a; b'` apart from `a; b`.
-func segments(cmd string) []string {
-	var out []string
-	var cur strings.Builder
-	var quote rune
-	flush := func() {
-		if s := strings.TrimSpace(cur.String()); s != "" {
-			out = append(out, s)
-		}
-		cur.Reset()
+// lang is the language a command is written in.
+type lang int
+
+const (
+	sh   lang = iota // bash, sh and the like
+	pwsh             // Windows PowerShell or PowerShell 7
+)
+
+// Quoted strings are replaced by \x01N\x02, N indexing the string's contents.
+const qOpen, qClose = '\x01', '\x02'
+
+var heredocRe = regexp.MustCompile(`<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))`)
+
+// shellBeforeHeredoc matches a line that feeds its heredoc to a shell (`bash <<EOF`), whose body is code.
+var shellBeforeHeredoc = regexp.MustCompile(`(^|[\s;&|(])(ba|z|da|k)?sh(\.exe)?(\s+-\w+)*\s*$`)
+
+// dropHeredocs removes heredoc bodies (sh only): they are input to a program, not commands. A body fed to a shell
+// is kept.
+func dropHeredocs(cmd string) string {
+	type doc struct {
+		word string
+		dash bool // <<- strips leading tabs
+		keep bool
 	}
+	var out []string
+	var pending []doc
+	for _, line := range strings.Split(cmd, "\n") {
+		if len(pending) > 0 {
+			d := pending[0]
+			t := strings.TrimRight(line, "\r")
+			if d.dash {
+				t = strings.TrimLeft(t, "\t")
+			}
+			if t == d.word {
+				pending = pending[1:]
+				out = append(out, "")
+			} else if d.keep {
+				out = append(out, line)
+			} else {
+				out = append(out, "")
+			}
+			continue
+		}
+		for _, m := range heredocRe.FindAllStringSubmatchIndex(line, -1) {
+			if m[0] > 0 && line[m[0]-1] == '<' { // <<< is a here-string
+				continue
+			}
+			var word string
+			for g := 2; g <= 4; g++ {
+				if m[2*g] >= 0 {
+					word = line[m[2*g]:m[2*g+1]]
+				}
+			}
+			pending = append(pending, doc{word: word, dash: m[3] > m[2], keep: shellBeforeHeredoc.MatchString(line[:m[0]])})
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
+// scrub replaces quoted strings with placeholders (their contents go to quoted) and drops comments, so that only
+// code is left to match against.
+func scrub(cmd string, l lang) (code string, quoted []string) {
+	var b, q strings.Builder
 	rs := []rune(cmd)
+	wordStart := func(i int) bool {
+		if i == 0 {
+			return true
+		}
+		switch rs[i-1] {
+		case ' ', '\t', '\n', '\r', ';', '&', '|', '(', ')':
+			return true
+		case '{', '}': // ${#var} is a length in sh, not a comment
+			return l == pwsh
+		}
+		return false
+	}
+	esc := '\\'
+	if l == pwsh {
+		esc = '`'
+	}
+	emit := func() {
+		b.WriteRune(qOpen)
+		b.WriteString(strconv.Itoa(len(quoted)))
+		b.WriteRune(qClose)
+		quoted = append(quoted, q.String())
+		q.Reset()
+	}
 	for i := 0; i < len(rs); i++ {
 		r := rs[i]
 		switch {
-		case quote != 0:
-			if r == quote {
-				quote = 0
-			} else if r == '\\' && quote == '"' && i+1 < len(rs) {
-				cur.WriteRune(r)
-				i++
-				r = rs[i]
+		case l == pwsh && r == '@' && i+2 < len(rs) && (rs[i+1] == '\'' || rs[i+1] == '"') &&
+			(rs[i+2] == '\n' || rs[i+2] == '\r'):
+			// A here-string runs to a line that starts with the closing quote and @.
+			end := string(rs[i+1]) + "@"
+			rest := string(rs[i+2:])
+			j := strings.Index(rest, "\n"+end)
+			if j < 0 {
+				q.WriteString(rest)
+				i = len(rs)
+			} else {
+				q.WriteString(rest[:j])
+				i += 2 + len([]rune(rest[:j+1+len(end)])) - 1
 			}
-			cur.WriteRune(r)
-		case r == '\'' || r == '"':
-			quote = r
-			cur.WriteRune(r)
-		case r == '\\' && i+1 < len(rs):
-			cur.WriteRune(r)
+			emit()
+		case l == pwsh && r == '<' && i+1 < len(rs) && rs[i+1] == '#':
+			if j := strings.Index(string(rs[i:]), "#>"); j >= 0 {
+				i += len([]rune(string(rs[i:])[:j+2])) - 1
+			} else {
+				i = len(rs)
+			}
+		case r == '#' && wordStart(i):
+			for i+1 < len(rs) && rs[i+1] != '\n' {
+				i++
+			}
+		case r == esc && i+1 < len(rs):
 			i++
-			cur.WriteRune(rs[i])
-		case r == ';' || r == '&' || r == '|' || r == '\n':
-			flush()
+			b.WriteRune(rs[i])
+		case r == '\'':
+			for i++; i < len(rs); i++ {
+				if rs[i] == '\'' {
+					if l == pwsh && i+1 < len(rs) && rs[i+1] == '\'' { // '' is a quote inside
+						q.WriteRune('\'')
+						i++
+						continue
+					}
+					break
+				}
+				q.WriteRune(rs[i])
+			}
+			emit()
+		case r == '"':
+			for i++; i < len(rs); i++ {
+				if rs[i] == esc && i+1 < len(rs) {
+					i++
+					if l == sh && !strings.ContainsRune("\"\\$`\n", rs[i]) {
+						q.WriteRune(esc)
+					}
+					q.WriteRune(rs[i])
+					continue
+				}
+				if rs[i] == '"' {
+					break
+				}
+				q.WriteRune(rs[i])
+			}
+			emit()
 		default:
-			cur.WriteRune(r)
+			b.WriteRune(r)
 		}
 	}
-	flush()
-	return out
+	return b.String(), quoted
 }
 
-var envPrefix = regexp.MustCompile(`^(\w+=\S*\s+)+`)
+// segments splits scrubbed code into simple commands at ; & | newlines, parentheses and backticks (and braces in
+// PowerShell, where they delimit blocks).
+func segments(code string, l lang) []string {
+	return strings.FieldsFunc(code, func(r rune) bool {
+		switch r {
+		case ';', '&', '|', '\n', '(', ')', '`':
+			return true
+		case '{', '}':
+			return l == pwsh
+		}
+		return false
+	})
+}
 
-// command strips leading VAR=value assignments and wrappers that do not change what runs long.
-func command(seg string) string {
-	seg = envPrefix.ReplaceAllString(seg, "")
-	for _, w := range []string{"exec ", "time ", "nohup ", "command "} {
-		seg = strings.TrimPrefix(seg, w)
+// Prefixes that do not change what runs: keywords, privilege and environment wrappers, package runners.
+var prefixes = []*regexp.Regexp{
+	regexp.MustCompile(`^[{!]\s*`),
+	regexp.MustCompile(`^(do|then|else|elif|if|while|until|exec|time|nohup|command|builtin|stdbuf(\s+-\S+)*)\s+`),
+	regexp.MustCompile(`^(\w+=\S*\s+)+`),
+	regexp.MustCompile(`^sudo(\s+(-[ugpChDRT]\s*[^-\s]\S*|--\w[\w-]*(=\S+)?|-\w+))*\s+`),
+	regexp.MustCompile(`^env(\s+(-[uSC]\s*\S+|--\w[\w-]*(=\S+)?|-\w*|\w+=\S*))*\s+`),
+	regexp.MustCompile(`^(nice|ionice)(\s+-n\s*-?\d+|\s+-[a-z]?-?\d+)*\s+`),
+	regexp.MustCompile(`^(npx|bunx|pnpx|(npm|pnpm)\s+exec|(pnpm|yarn)\s+dlx)(\s+(-y|--yes|--no-install|-p\s+\S+|--package(=|\s+)\S+|--))*\s+`),
+	regexp.MustCompile(`^(bundle\s+exec|poetry\s+run|uv\s+run|pipenv\s+run)\s+`),
+	// `python -m X` runs X; `python script.py` stays as it is.
+	regexp.MustCompile(`^(py|python[\d.]*)(\.exe)?\s+(-\w+\s+)*?-m\s+`),
+}
+
+var timeoutRe = regexp.MustCompile(`^timeout(\s+(-[sk]\s*\S+|--\w[\w-]*(=\S+)?|-\w+))*\s+(\d+(?:\.\d+)?)([smhd]?)\s+`)
+
+// command strips prefixes from a segment. bounded is true when `timeout` stops it in under a minute.
+func command(seg string) (c string, bounded bool) {
+	c = strings.TrimSpace(seg)
+	for changed := true; changed; {
+		changed = false
+		if m := timeoutRe.FindStringSubmatch(c); m != nil {
+			if seconds(m[4], m[5]) < 60 {
+				return "", true
+			}
+			c = strings.TrimSpace(c[len(m[0]):])
+			changed = true
+		}
+		for _, p := range prefixes {
+			if loc := p.FindStringIndex(c); loc != nil && loc[1] > 0 {
+				c = strings.TrimSpace(c[loc[1]:])
+				changed = true
+			}
+		}
 	}
-	return strings.TrimSpace(seg)
+	return c, false
+}
+
+func seconds(n, unit string) float64 {
+	if n == "infinity" {
+		return 1e18
+	}
+	f, _ := strconv.ParseFloat(n, 64)
+	switch strings.ToLower(unit) {
+	case "m":
+		f *= 60
+	case "h":
+		f *= 3600
+	case "d":
+		f *= 86400
+	}
+	return f
+}
+
+var (
+	sleepSh = regexp.MustCompile(`^sleep\s+(infinity|\d+(?:\.\d+)?)([smhd]?)(\s|$)`)
+	sleepPs = regexp.MustCompile(`(?i)^(start-sleep|sleep)(\s+-(seconds|s|milliseconds|m|duration))?[\s:]+(\d+(?:\.\d+)?)(\s|$)`)
+	isSleep = regexp.MustCompile(`(?i)^(sleep|start-sleep)(\s|$)`)
+)
+
+// sleepSeconds is how long a sleep segment sleeps, or 0.
+func sleepSeconds(c string, l lang) float64 {
+	if l == pwsh {
+		m := sleepPs.FindStringSubmatch(c)
+		if m == nil {
+			return 0
+		}
+		n, _ := strconv.ParseFloat(m[4], 64)
+		if p := strings.ToLower(m[3]); p == "milliseconds" || p == "m" {
+			n /= 1000
+		}
+		return n
+	}
+	m := sleepSh.FindStringSubmatch(c)
+	if m == nil {
+		return 0
+	}
+	return seconds(m[1], m[2])
 }
 
 type rule struct {
@@ -79,82 +278,204 @@ type rule struct {
 	why string
 }
 
-// Rules on one command segment, anchored at the command word where it matters.
-var segmentRules = []rule{
-	{regexp.MustCompile(`^watch\s`), "runs watch, which never ends"},
-	{regexp.MustCompile(`^tail\b.*\s(-[a-zA-Z0-9]*[fF]\b|--follow)`), "follows a file, which never ends"},
-	{regexp.MustCompile(`\s--watch(All)?(\s|$)`), "runs in watch mode, which never ends"},
-	{regexp.MustCompile(`^(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start|serve|preview)(\s|$)`), "starts a dev server, which never ends"},
-	{regexp.MustCompile(`^(npx\s+)?(serve|http-server|live-server|vite|next\s+dev|nodemon)(\s|$)`), "starts a server, which never ends"},
-	{regexp.MustCompile(`^(python3?\s+-m\s+http\.server|rails\s+s(erver)?|flask\s+run|uvicorn|gunicorn|php\s+-S|hugo\s+server|jekyll\s+serve)(\s|$)`), "starts a server, which never ends"},
-	{regexp.MustCompile(`^docker[\s-]compose\b.*\sup(\s|$)`), "brings up containers in the foreground"},
-	{regexp.MustCompile(`^gh\s+run\s+watch\b`), "watches a CI run"},
-	{regexp.MustCompile(`^(kubectl|oc)\s+.*\s(-w|--watch)(\s|$)`), "watches resources, which never ends"},
+func r(re, why string) rule { return rule{regexp.MustCompile(`(?i)` + re), why} }
+
+const (
+	never  = "never ends"
+	server = "starts a server, which never ends"
+)
+
+// Rules on one command with its prefixes stripped. All are case-insensitive (PowerShell is).
+var rules = []rule{
+	r(`^watch\s`, "runs watch, which "+never),
+	r(`^tail\s(.*\s)?(-[a-z0-9]*f[a-z0-9]*|--follow(=\S*)?)(\s|$)`, "follows a file, which "+never),
+	r(`^((docker|podman)(\s+compose|-compose)?|kubectl|oc)\s(.*\s)?logs\s(.*\s)?(-[a-z]*f[a-z]*|--follow(=true)?)(\s|$)`,
+		"follows logs, which "+never),
+	r(`^journalctl\s(.*\s)?(-[a-z]*f[a-z]*|--follow)(\s|$)`, "follows the journal, which "+never),
+	r(`^(get-content|gc|cat|type)\s(.*\s)?-wait(\s|$)`, "follows a file, which "+never),
+	r(`^wait-(process|job|event)(\s|$)`, "waits on something else to finish"),
+	r(`\s--watch(all)?(=true)?(\s|$)`, "runs in watch mode, which "+never),
+	r(`^tsc\s(.*\s)?-w(\s|$)`, "runs in watch mode, which "+never),
+	r(`^(cargo|dotnet)\s+watch(\s|$)`, "runs in watch mode, which "+never),
+	r(`^(kubectl|oc)\s(.*\s)?(-w|--watch-only)(\s|$)`, "watches resources, which "+never),
+	r(`^(kubectl|oc)\s+port-forward(\s|$)`, "forwards a port, which "+never),
+	r(`^gh\s+run\s+watch(\s|$)`, "watches a CI run"),
+	r(`^(serve|http-server|live-server|nodemon|webpack-dev-server|start-storybook)(\.cmd)?(\s|$)`, server),
+	r(`^(ng|webpack)\s+serve(\s|$)`, server),
+	r(`^(next|nuxt|nuxi|astro|remix|wrangler|vercel|netlify)\s+dev(\s|$)`, server),
+	r(`^(next|react-scripts|expo)\s+start(\s|$)`, server),
+	r(`^storybook\s+dev(\s|$)`, server),
+	r(`^vite(\s+(dev|serve|preview)(\s|$)|\s+-|\s*$)`, server),
+	r(`^http\.server(\s|$)`, server),
+	r(`^((py|python[\d.]*)(\.exe)?\s+(-\S+\s+)*)?(\S*manage\.py|django(-admin)?)\s+(.*\s)?runserver(\s|$)`, server),
+	r(`^((bin/)?rails)\s+s(erver)?(\s|$)`, server),
+	r(`^flask\s(.*\s)?run(\s|$)`, server),
+	r(`^(uvicorn|gunicorn|hypercorn|daphne|waitress-serve)(\s|$)`, server),
+	r(`^php\s+(-S|artisan\s+serve)(\s|$)`, server),
+	r(`^(hugo\s+server|jekyll\s+serve|mkdocs\s+serve|streamlit\s+run|jupyter\s+(notebook|lab))(\s|$)`, server),
+	r(`^((docker|podman)(\s+compose|-compose))\s(.*\s)?up(\s|$)`, "brings up containers in the foreground"),
 }
 
 var (
-	sleepRe = regexp.MustCompile(`^sleep\s+(\d+(?:\.\d+)?)([smhd]?)(\s|$)`)
-	loopRe  = regexp.MustCompile(`(^|[\s;&|(])(while|until)\s`)
-	readRe  = regexp.MustCompile(`(while|until)\s+(IFS=\S*\s+)?read\b`)
-	sleepIn = regexp.MustCompile(`(^|[\s;&|(])sleep\s`)
-	detach  = regexp.MustCompile(`\s(-d|--detach)(\s|$)`)
+	helpRe     = regexp.MustCompile(`\s(--help|--version)(\s|$)`)
+	detachRe   = regexp.MustCompile(`\s(-d|--detach|--wait(=\S+)?)(\s|$)`)
+	waitTimeRe = regexp.MustCompile(`(?i)\s-timeout[\s:]`)
+	pmRe       = regexp.MustCompile(`^(npm|pnpm|yarn|bun)(\.cmd|\.exe)?\s`)
+	scriptRe   = regexp.MustCompile(`^(dev|start|serve|preview|watch)(:\S+)?$`)
+	// Package manager subcommands that do not run a script, so `npm install serve` is not a server.
+	pmOther = map[string]bool{"install": true, "i": true, "add": true, "remove": true, "rm": true, "uninstall": true,
+		"un": true, "update": true, "upgrade": true, "up": true, "ci": true, "create": true, "init": true,
+		"info": true, "view": true, "why": true, "ls": true, "list": true, "outdated": true, "publish": true,
+		"pack": true, "link": true, "config": true, "audit": true, "help": true, "search": true, "cache": true}
 )
 
-func sleepSeconds(seg string) float64 {
-	m := sleepRe.FindStringSubmatch(seg)
-	if m == nil {
-		return 0
+// devScript reports whether a package manager command runs a dev, start, serve, preview or watch script.
+func devScript(c string) bool {
+	if !pmRe.MatchString(c) {
+		return false
 	}
-	n, _ := strconv.ParseFloat(m[1], 64)
-	switch m[2] {
-	case "m":
-		n *= 60
-	case "h":
-		n *= 3600
-	case "d":
-		n *= 86400
+	words := strings.Fields(c)[1:]
+	for _, w := range words {
+		if w == "--" {
+			break
+		}
+		if pmOther[w] {
+			return false
+		}
 	}
-	return n
+	for _, w := range words {
+		if w == "--" {
+			break
+		}
+		if scriptRe.MatchString(w) {
+			return true
+		}
+	}
+	return false
 }
 
-// Check returns why cmd should go through daleq, or "".
-func Check(cmd string, background bool) string {
+// ruleFor is why one command (prefixes stripped) should go through daleq, or "".
+func ruleFor(c string, l lang) string {
+	if s := sleepSeconds(c, l); s >= 60 {
+		return "sleeps a minute or more"
+	}
+	if helpRe.MatchString(c) {
+		return ""
+	}
+	if devScript(c) {
+		return "starts a dev server, which " + never
+	}
+	for _, r := range rules {
+		if !r.re.MatchString(c) {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(r.why, "brings up containers") && detachRe.MatchString(c):
+			continue
+		case strings.HasPrefix(r.why, "waits on") && waitTimeRe.MatchString(c):
+			continue
+		}
+		return r.why
+	}
+	return ""
+}
+
+var (
+	shellBody = regexp.MustCompile(`(?:^|[\s/\\])(?:(ba|z|da|k)?sh|(powershell|pwsh)|cmd)(?:\.exe)?\s+(?:-\S+\s+)*?` +
+		`(?i:-[a-z]*c[a-z]*|-command|/c|/k)\s+\x01(\d+)\x02`)
+	loopSh     = regexp.MustCompile(`^(while|until|for|select)(\s|$)`)
+	loopPs     = regexp.MustCompile(`(?i)^(while|until|for|foreach|do|foreach-object|%)(\s|$)`)
+	readLoop   = regexp.MustCompile(`^(while|until)\s+(\w+=\S*\s+)*read(\s|$)`)
+	foreverSh  = regexp.MustCompile(`^(while\s+(true|:)|until\s+false)\s*$`)
+	foreverPs  = regexp.MustCompile(`(?i)(^|[\s;{}])(while\s*\(\s*\$true\s*\)|for\s*\(\s*;\s*;\s*\))`)
+	doneRe     = regexp.MustCompile(`^done(\s|$)`)
+	daleqRe    = regexp.MustCompile(`(?i)^daleq(\.exe)?(\s|$)`)
+	maxNesting = 4
+)
+
+// check returns why cmd should go through daleq, or "". depth counts nested shell bodies.
+func check(cmd string, l lang, depth int) string {
+	if l == sh {
+		cmd = dropHeredocs(cmd)
+	}
+	code, quoted := scrub(cmd, l)
+	if l == pwsh && foreverPs.MatchString(code) {
+		return "loops until something breaks out of it"
+	}
+	var loops []bool // open sh loops; true for one that reads input (`while read`)
+	anyLoop, anySleep := false, false
+	for _, seg := range segments(code, l) {
+		seg = strings.TrimSpace(seg)
+		head := strings.TrimSpace(strings.TrimLeft(seg, "{! "))
+		if l == sh {
+			switch {
+			case foreverSh.MatchString(head):
+				return "loops until something breaks out of it"
+			case loopSh.MatchString(head):
+				loops = append(loops, readLoop.MatchString(head))
+			case doneRe.MatchString(head) && len(loops) > 0:
+				loops = loops[:len(loops)-1]
+			}
+		} else if loopPs.MatchString(head) {
+			anyLoop = true
+		}
+		c, bounded := command(seg)
+		if bounded || c == "" || daleqRe.MatchString(c) {
+			continue
+		}
+		if isSleep.MatchString(c) {
+			anySleep = true
+			if l == sh {
+				for _, reads := range loops {
+					if !reads {
+						return "is a polling loop"
+					}
+				}
+			}
+		}
+		if why := ruleFor(c, l); why != "" {
+			return why
+		}
+		if depth < maxNesting {
+			for _, m := range shellBody.FindAllStringSubmatch(c, -1) {
+				i, _ := strconv.Atoi(m[3])
+				inner := sh
+				if m[2] != "" {
+					inner = pwsh
+				}
+				if why := check(quoted[i], inner, depth+1); why != "" {
+					return why
+				}
+			}
+		}
+	}
+	if l == pwsh && anyLoop && anySleep {
+		return "is a polling loop"
+	}
+	return ""
+}
+
+// Check returns why a Bash command should go through daleq, or "".
+func Check(cmd string, background bool) string { return checkTool(cmd, sh, background) }
+
+// CheckPowerShell returns why a PowerShell command should go through daleq, or "".
+func CheckPowerShell(cmd string, background bool) string { return checkTool(cmd, pwsh, background) }
+
+func checkTool(cmd string, l lang, background bool) string {
 	if strings.Contains(cmd, "# daleq:allow") {
 		return ""
 	}
-	segs := segments(cmd)
-	var rest []string // segments not handed to daleq
-	for _, s := range segs {
-		if c := command(s); c != "daleq" && !strings.HasPrefix(c, "daleq ") {
-			rest = append(rest, c)
+	if background {
+		// Anything but a daleq call: in strict mode, background runs go through daleq.
+		code, _ := scrub(cmd, l)
+		for _, seg := range segments(code, l) {
+			if c, _ := command(seg); c != "" && !daleqRe.MatchString(c) {
+				return "would run in the background, where nothing bounds how long you end up waiting on it"
+			}
 		}
-	}
-	if len(rest) == 0 {
 		return ""
 	}
-	if background {
-		return "would run in the background, where nothing bounds how long you end up waiting on it"
-	}
-	// A polling loop: while/until that sleeps (a `while read` over input is fine).
-	joined := strings.Join(rest, "; ")
-	if loopRe.MatchString(joined) && sleepIn.MatchString(joined) && !readRe.MatchString(joined) {
-		return "is a polling loop"
-	}
-	for _, c := range rest {
-		if sleepSeconds(c) >= 60 {
-			return "sleeps a minute or more"
-		}
-		for _, r := range segmentRules {
-			if !r.re.MatchString(c) {
-				continue
-			}
-			if strings.HasPrefix(r.why, "brings up containers") && detach.MatchString(c) {
-				continue
-			}
-			return r.why
-		}
-	}
-	return ""
+	return check(cmd, l, 0)
 }
 
 // PreToolUse reads the hook input and exits 2 with a reason (shown to the agent) to block, 0 to allow.
@@ -172,18 +493,43 @@ func PreToolUse(in io.Reader, stdout, stderr io.Writer) int {
 	if b, err := br.Peek(3); err == nil && string(b) == "\xef\xbb\xbf" {
 		br.Discard(3)
 	}
-	if err := json.NewDecoder(br).Decode(&h); err != nil || h.ToolName != "Bash" {
+	if err := json.NewDecoder(br).Decode(&h); err != nil {
 		return 0
 	}
-	why := Check(h.ToolInput.Command, h.ToolInput.RunInBackground && mode == "strict")
+	var l lang
+	switch h.ToolName {
+	case "Bash":
+		l = sh
+	case "PowerShell":
+		l = pwsh
+	default:
+		return 0
+	}
+	strict := h.ToolInput.RunInBackground && mode == "strict"
+	why := checkTool(h.ToolInput.Command, l, strict)
+	if why == "" && strict {
+		// A background run that only calls daleq: still check what it runs directly.
+		why = checkTool(h.ToolInput.Command, l, false)
+	}
 	if why == "" {
 		return 0
 	}
-	fmt.Fprintf(stderr, "Blocked by the daleq hook: this command %s. Submit it to daleq instead, which runs it under "+
-		"watchdogs and never blocks you: the daleq_submit MCP tool (then daleq_wait, ≤120s per call), or "+
-		"`daleq submit --wait -- <cmd>` in the foreground (hands back after 9 min with exit 6; `daleq wait ID` resumes). "+
-		"If the project has a .daleq.toml with tasks (`daleq tasks`), `daleq run NAME` runs one. "+
-		"Servers: kind=io with ready_on. If this really must run directly, append `# daleq:allow`. "+
-		"The user can turn this hook off with DALEQ_HOOK=off.\n", why)
+	fmt.Fprint(stderr, Message(why, h.ToolName))
 	return 2
+}
+
+// Message is what the agent reads when a command is turned away.
+func Message(why, tool string) string {
+	s := fmt.Sprintf("Blocked by the daleq hook: this command %s. Submit it to daleq instead, which runs it under "+
+		"watchdogs and never blocks you: the daleq_submit MCP tool (then daleq_wait, ≤120s per call), or "+
+		"`daleq submit --wait -- <cmd>` in the foreground with a %s timeout of 600000 ms (it hands back after 9 min "+
+		"with exit 6; `daleq wait ID` resumes; with a shorter timeout, add `--max-wait 110`). "+
+		"If the project has a .daleq.toml with tasks (`daleq tasks`), `daleq run NAME` runs one. "+
+		"Servers: kind=io with ready_on. ", why, tool)
+	if tool == "PowerShell" {
+		s += "From PowerShell, prefer the MCP tools: Windows PowerShell 5.1 drops `\"` inside arguments to native " +
+			"programs, and daleq runs the command with cmd.exe unless you pass `--shell powershell`. "
+	}
+	return s + "If this really must run directly, append `# daleq:allow`. " +
+		"The user can turn this hook off with DALEQ_HOOK=off.\n"
 }

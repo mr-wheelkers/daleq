@@ -5,7 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"time"
 
@@ -41,7 +40,7 @@ func leaseCmd(cl client.Client, args []string, stdout, stderr io.Writer) (int, e
 	}
 	r.Pool = pos[0]
 	if r.Holder == "" {
-		r.Holder = os.Getenv("CLAUDE_SESSION_ID")
+		r.Holder = client.SessionID()
 	}
 	res, err := cl.Call(server.Request{Op: server.OpLease, LeaseReq: &r, MaxWaitSec: *wait})
 	if err != nil {

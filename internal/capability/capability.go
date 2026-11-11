@@ -209,7 +209,7 @@ func detectIn(e Entry, path string) (string, bool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, e.Detect[1:]...)
+	cmd := proc.Hidden(exec.CommandContext(ctx, bin, e.Detect[1:]...))
 	if path != "" { // shims (pyenv, asdf, mise) look at PATH themselves
 		cmd.Env = append(os.Environ(), "PATH="+path)
 	}

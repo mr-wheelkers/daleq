@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/awake"
 	"github.com/mr-wheelkers/daleq/internal/blob"
 	"github.com/mr-wheelkers/daleq/internal/capability"
 	"github.com/mr-wheelkers/daleq/internal/fingerprint"
@@ -53,6 +54,12 @@ type Config struct {
 	Tags    []string                   `json:"tags,omitempty"`    // this machine's node tags, for jobs that ask for them
 	// StateEverySec is how often a cluster's coordinator refreshes the state snapshot nodes keep (default 300).
 	StateEverySec int `json:"state_every_sec,omitempty"`
+	// MaxBlobMB caps one blob a cluster member uploads to the coordinator (job outputs, snapshots); default 4096.
+	MaxBlobMB int `json:"max_blob_mb,omitempty"`
+	// KeepAwake: "auto" (default) keeps this machine from idle-sleeping while it has work that ends by itself;
+	// "off" never. KeepAwakeMaxHours caps one unbroken hold (default 12).
+	KeepAwake         string `json:"keep_awake,omitempty"`
+	KeepAwakeMaxHours int    `json:"keep_awake_max_hours,omitempty"`
 }
 
 func (c Config) withDefaults() Config {
@@ -72,9 +79,11 @@ func (c Config) withDefaults() Config {
 	def(&c.OrphanGraceSec, 10)
 	def(&c.LeaseSec, 30)
 	def(&c.StateEverySec, 300)
+	def(&c.MaxBlobMB, 4096)
 	def(&c.LeaseTTLSec, 120)
 	def(&c.LeaseLapseSec, 900)
 	def(&c.LeaseMaxSec, 7200)
+	def(&c.KeepAwakeMaxHours, 12)
 	if c.MaxLogMB == 0 {
 		c.MaxLogMB = 200
 	}
@@ -105,6 +114,10 @@ type Daemon struct {
 	notifying   map[string]bool // callbacks in flight
 	releaseLock func()          // the daemon lock, once serving
 
+	// Awake holds this machine awake while jobs that count are active (nil = never; tests leave it nil).
+	Awake awake.Holder
+	awake awakeState
+
 	// NodeID names this machine's node (its hostname by default).
 	NodeID string
 	// ClusterPort is the port this coordinator serves the cluster on ("" = not in a cluster).
@@ -122,6 +135,7 @@ type Daemon struct {
 	demote      chan struct{}               // closed when this daemon should become a node of the new coordinator
 	homeID      string                      // this home's id; nodes with another id have their own files
 	mirrors     map[string]*store.LogWriter // open log mirrors of jobs running on own-home nodes
+	joins       joinLimiter                 // join attempts per address (the one call without a certificate)
 	// fresh holds tool versions detected on this machine at submit time (jobs that need tools), newer than the node
 	// agent's full detection, which runs every 30 minutes.
 	fresh       map[string]freshTool
@@ -243,6 +257,7 @@ func (d *Daemon) Start() {
 				return
 			case <-t.C:
 				d.poll()
+				d.keepAwake()
 				if time.Since(lastPrune) > time.Hour {
 					lastPrune = time.Now()
 					d.Prune()
@@ -252,8 +267,11 @@ func (d *Daemon) Start() {
 	}()
 }
 
-// Stop ends the background loop (running supervisors are not touched).
-func (d *Daemon) Stop() { close(d.stop) }
+// Stop ends the background loop (running supervisors are not touched) and lets the machine sleep again.
+func (d *Daemon) Stop() {
+	close(d.stop)
+	d.releaseAwake()
+}
 
 func (d *Daemon) notifyLocked() {
 	close(d.changed)
@@ -474,9 +492,19 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	toolsChanged := ""
 	if key != "" {
 		var match *model.Job
+		userKey := r.Key != "" // auto keys already include cmd and cwd
 		for _, j := range d.jobs {
 			if j.Key != key || j.CancelRequested {
 				continue
+			}
+			// A key the caller chose belongs to one directory: another repository (or worktree) using the same
+			// name gets a job of its own instead of attaching to this one.
+			if userKey && (j.Request.Cwd != r.Cwd || j.Request.Origin != r.Origin) {
+				continue
+			}
+			if userKey && j.State.Active() && j.Request.Cmd != r.Cmd {
+				return model.View{}, fmt.Errorf("%w: key %q is held by %s job %s, which runs a different command (%q); "+
+					"use another key, or cancel that job first", ErrBadRequest, key, j.State, j.ID, j.Request.Cmd)
 			}
 			// An active job is joined by key alone: two copies of one build at once is the worse mistake (and a
 			// running job may change the tree itself). A finished success is reused only for the same, known
@@ -502,6 +530,8 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 			d.saveLocked(match)
 			v := d.viewLocked(match)
 			v.Attached = true
+			// Joined a run that started from another source tree: it does not test the caller's changes.
+			v.SourceChanged = match.State.Active() && fp != "" && match.Fingerprint != "" && match.Fingerprint != fp
 			return v, nil
 		}
 	}
@@ -605,7 +635,7 @@ func (d *Daemon) startLocked(j *model.Job, node string, now time.Time) {
 	// On disk before the node gets it: a crash right after must not run the command twice (it ends orphaned).
 	d.saveLocked(j)
 	spec.Outputs = r.Outputs
-	o := StartOrder{ID: j.ID, Spec: spec, Inputs: d.stageInputsLocked(j)}
+	o := StartOrder{ID: j.ID, Spec: spec, Inputs: d.stageInputsLocked(j), KeepAwake: CountsForAwake(r)}
 	if r.Snapshot != nil && !r.Here {
 		o.Snapshot, o.OriginHost, o.OriginOS = r.Snapshot, r.OriginHost, r.OriginOS
 	}

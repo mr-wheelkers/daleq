@@ -76,6 +76,7 @@ type Response struct {
 	Pools   map[string]Pool `json:"pools,omitempty"`
 	Version string          `json:"version,omitempty"`
 	Build   string          `json:"build,omitempty"` // ping: Build() of the daemon binary
+	Pid     int             `json:"pid,omitempty"`   // ping: the daemon's process id (daleq stop)
 	// EnvNames (ping with All) are the names, never the values, of the daemon's environment variables, which
 	// jobs inherit: a client can tell which of its own a job would not get.
 	EnvNames []string      `json:"env_names,omitempty"`
@@ -83,6 +84,8 @@ type Response struct {
 	Nodes    []NodeView    `json:"nodes,omitempty"`
 	Lease    *Lease        `json:"lease,omitempty"`
 	Leases   []Lease       `json:"leases,omitempty"`
+	// Awake (ping): whether this daemon keeps its machine from sleeping.
+	Awake *model.AwakeStatus `json:"awake,omitempty"`
 }
 
 // Handle answers one request.
@@ -117,6 +120,9 @@ func (d *Daemon) Handle(req Request) Response {
 	case OpPing:
 		res.Version = Version
 		res.Build = Build()
+		res.Pid = os.Getpid()
+		st := d.AwakeStatus()
+		res.Awake = &st
 		if req.All {
 			for _, kv := range os.Environ() {
 				if k, _, ok := strings.Cut(kv, "="); ok {
@@ -267,7 +273,23 @@ func (d *Daemon) Serve(path string) (net.Listener, error) {
 			go d.serveConn(c)
 		}
 	}()
+	if err := checkReachable(l, path); err != nil {
+		return nil, err
+	}
 	return l, nil
+}
+
+// checkReachable connects to the socket just bound. On Windows, bind can succeed where connect then fails (a
+// folder a packaged app virtualizes); a daemon that nobody can reach must say so and exit, not log "serving".
+func checkReachable(l net.Listener, path string) error {
+	c, err := net.DialTimeout("unix", path, 3*time.Second)
+	if err != nil {
+		l.Close()
+		os.Remove(path)
+		return fmt.Errorf("listening on %s, but connecting to it fails: %w", path, err)
+	}
+	c.Close()
+	return nil
 }
 
 func (d *Daemon) serveConn(c net.Conn) {

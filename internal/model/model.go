@@ -113,6 +113,9 @@ type Request struct {
 	// submitting machine instead.
 	Snapshot *Snapshot `json:"snapshot,omitempty"`
 	Here     bool      `json:"here,omitempty"`
+	// KeepAwake: true holds the machine awake while this job is active, false never; nil = the default (jobs whose
+	// result outlives them: not servers, not io jobs without outputs).
+	KeepAwake *bool `json:"keep_awake,omitempty"`
 
 	// Pipelines: Outputs are paths (or globs) relative to the cwd kept when the job succeeds; Inputs are other
 	// jobs' outputs unpacked into the cwd before it starts; After holds it until those jobs succeed (a failed
@@ -259,7 +262,9 @@ type View struct {
 	DurationSec  *float64   `json:"duration_sec,omitempty"`
 	Tail         string     `json:"tail,omitempty"`     // last lines of output, on finished jobs
 	Attached     bool       `json:"attached,omitempty"` // submit matched an existing job by key
-	Waiting      string     `json:"waiting,omitempty"`  // queued: why it has not started yet
+	// SourceChanged: submit attached to an active job that started from another source tree than the caller's.
+	SourceChanged bool   `json:"source_changed,omitempty"`
+	Waiting       string `json:"waiting,omitempty"` // queued: why it has not started yet
 }
 
 // NotifyState tracks the completion callback of a finished job.
@@ -309,4 +314,33 @@ type Output struct {
 	Blob  string `json:"blob"`
 	Size  int64  `json:"size"`
 	Files int    `json:"files"`
+}
+
+// ValidID reports whether id has the form daleq gives job ids (20261110-215550-55d3): ids that come from the
+// network name directories, so nothing else is accepted.
+func ValidID(id string) bool {
+	if len(id) != 20 || id[8] != '-' || id[15] != '-' {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch {
+		case i == 8 || i == 15:
+		case i < 15 && c >= '0' && c <= '9':
+		case i > 15 && (c >= '0' && c <= '9' || c >= 'a' && c <= 'f'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// AwakeStatus is whether a daemon or node is keeping its machine from sleeping, and why.
+type AwakeStatus struct {
+	State     string     `json:"state"`            // held, idle, off, capped, unsupported, failed
+	Reason    string     `json:"reason,omitempty"` // e.g. "3 job(s): 20261111-…, …"
+	Since     *time.Time `json:"since,omitempty"`
+	Until     *time.Time `json:"until,omitempty"` // the cap
+	Error     string     `json:"error,omitempty"`
+	LastSleep string     `json:"last_sleep,omitempty"` // "slept 2h14m, until Nov 11 03:12" (detected from the clocks)
 }

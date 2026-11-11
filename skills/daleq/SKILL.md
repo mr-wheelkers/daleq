@@ -11,17 +11,21 @@ clock, and keeps every job's output and outcome on disk, so a rate-limit pause o
 
 **Do not** run these directly in Bash: anything that may take more than a minute, never ends on its own (dev
 servers, watchers, `tail -f`), or waits for something (`sleep`, `while/until` loops, `gh run watch`). Do not use
-Bash `run_in_background` for them either. A hook turns most of these away and points here.
+Bash `run_in_background` for them either. A hook turns most of these away (in Bash and PowerShell) and points here.
 
 ## With the MCP tools (preferred)
 
-1. `daleq_submit {"cmd": "...", "kind": "cpu"|"io", ...}` → `{id, state, ...}` immediately.
-   Add `"wait_sec": 60` to wait inline for short jobs.
+1. `daleq_submit {"cmd": "...", "cwd": "<absolute path of your checkout>", "kind": "cpu"|"io", ...}` →
+   `{id, state, cwd, ...}` immediately. **Always pass `cwd`**: without it the job runs where the daleq MCP server
+   started, which in a worktree is another tree. Check `cwd` in the result. Add `"wait_sec": 60` to wait inline
+   for short jobs. An argument the tool does not know is an error listing the valid names: fix the name, don't drop
+   it.
 2. `daleq_wait {"ref": id, "max_seconds": 120}` → returns when done, or after at most 120s with the current state.
    While `state` is `queued` or `running`, do other work or call it again. Never loop faster than that.
-3. Done: `exit_code`, `finished_at`, `kill_reason` and the last 30 lines (`tail`) are in the result. A failed
-   job also has `highlights`: up to 10 of the first failure lines above the tail (`--- FAIL`, `panic:`,
-   `WARNING: DATA RACE`, `file.go:12:3:`, `error:`), each as `OFFSET: line`.
+3. Done: `exit_code`, `finished_at`, `kill_reason` and the last 30 lines (`tail`, each line cut at 500 bytes,
+   8 KiB in all) are in the result. A failed job also has `highlights`: up to 10 of the first failure lines above
+   the tail (`--- FAIL`, `panic:`, `WARNING: DATA RACE`, `error:`, then `file.go:12:3:`; compiler warnings and
+   notes are left out), each as `OFFSET: line`.
    `daleq_logs {"ref": id, "tail_lines": 200}` or `{"offset": N}` (continue from `next_offset`) for more.
    `{"grep": "FAIL|panic|error:"}` returns only the matching lines, each as `OFFSET: line`, to find a failure
    far above the tail; then read around it with `{"offset": OFFSET}`.
@@ -45,8 +49,9 @@ tool's ignore option.
 | --- | --- |
 | build / test suite | `kind: cpu`, `weight` 2–4 for heavy builds, 1 for lint/unit tests |
 | download, install, API polling | `kind: io` |
-| dev server, emulator, anything you use while it runs | `kind: io`, `ready_on: "listening on|ready in"`, then `daleq_wait` with `until_ready: true`; `daleq_cancel` when done |
+| dev server, emulator, anything you use while it runs | `kind: io`, `ready_on: "listening on|ready in"`, then `daleq_wait` with `until_ready: true`; `daleq_cancel` when done. The wall clock (`timeout_sec`, default 1800) stops it even when ready (`stops_at` in the result): pass up to `timeout_sec: 21600` for a server you need longer |
 | fail fast on a known fatal line | `fail_on: "FATAL|npm ERR!|error: linker"` |
+| long build or suite (over 30 min) | `timeout_sec` up to 21600; a larger value is lowered to that (`adjusted` in the result says so) |
 | legitimately silent for long (big link step, model download without progress) | `idle_timeout_sec: 1800` (0 = off) |
 | two jobs must not touch the same thing at once | `locks: [{"name": "repo/node_modules"}]` (`mode: shared` for readers) |
 | urgent | `priority: 10` (waiting jobs gain priority over time anyway) |
@@ -61,10 +66,20 @@ after 15 minutes it ends anyway, and it ends after 2 hours at most. `daleq_relea
 are done; the device is reset before anyone else gets it. From the shell: `daleq lease sim`, `daleq lease renew ID`,
 `daleq release ID`.
 
+## Permissions
+
+daleq is not a way around the user's rules. A submit whose command matches one of the user's Claude Code
+`Bash(…)` deny rules is refused (`refused: … matches the Claude Code permission rule deny Bash(…)`; CLI exit 64).
+Do not rephrase, wrap in a script or move the command elsewhere to get past it: tell the user what you wanted to
+run and why, and let them decide. Judge a command you submit to daleq exactly as you would one you run in Bash.
+
 ## After a cooldown or in a new session
 
 Resubmit the same command: if it is still running, or succeeded and the source tree is unchanged, daleq attaches
-to that job (`"attached": true`) instead of running it again. Or `daleq_list` and `daleq_status` by id. Pass
+to that job (`"attached": true`) instead of running it again. A running job is attached to even when you changed
+the source since it started; then `next` says the run does not test your changes: `daleq_cancel` it and submit
+again when you need them tested. A `key` you choose applies within `cwd`: another repository or worktree with the
+same key gets its own job. Or `daleq_list` and `daleq_status` by id. Pass
 `force: true` to rerun a success on purpose. Failed jobs always rerun, and so do finished servers (`ready_on`)
 and `io` jobs without outputs: only a running one is attached to. The fingerprint covers the git tree and the
 files the command names, even gitignored ones; an input it can't see (read by a script, or under a directory you
@@ -77,6 +92,17 @@ A `.daleq.toml` in the repository root sets `[env]` and `[defaults]` (`kind`, `w
 every job, so don't retype them: submit reports what it set (`project_env`, or `daleq: project env: …`). Your own
 `env`, `kind` and so on win. When a command needs a tool path or variable every time, add it there (`{{main}}` is the
 main checkout, `{{root}}` this one; machine-only values go in the gitignored `.daleq.local.toml`), never secrets.
+The committed file cannot set variables that change which code runs (`PATH`, `LD_*`, `GIT_*`, `HOME`,
+`*_OPTIONS`, `PYTHONPATH`, …): the submit fails naming the variable. Put the tool in its own variable and name it in
+the command (`$TOOL_BIN …`), or pass the variable with the job's `env`; don't edit `.daleq.local.toml` to get
+around it, that file is the user's. `project_env_overrides` lists project variables that replace one the job would
+have inherited.
+
+## Keeping the machine awake
+
+daleq keeps the machine from idle-sleeping while builds and tests are queued or running, on its own. Servers and
+`io` jobs without outputs don't count: pass `keep_awake: true` if one must survive the user walking away, and
+`keep_awake: false` for a long job that should not hold a laptop awake. It cannot stop a closed lid.
 
 **Tasks.** When the project defines tasks (`daleq_tasks`, or `daleq tasks`), run them by name instead of guessing
 the command: `daleq_submit {"task": "test", "task_args": "-run TestFoo"}`, or `daleq run test -- -run TestFoo`. A
@@ -97,13 +123,14 @@ daleq does not paper over cmd.exe and PowerShell; write commands for the shell t
 - **cmd has no pipefail**: `go test ./... | findstr FAIL` reports findstr's status. Drop the pipe (the result
   has the tail, `daleq_logs` has `grep`) or use `shell: bash`.
 - **`notify` and pool `heal` commands always run under cmd.exe**: `%DALEQ_ID% %DALEQ_STATE%`, `%DALEQ_SLOT%`,
-  not `$DALEQ_ID`.
+  not `$DALEQ_ID`. `notify: "claude"` needs no shell and works as on other systems.
 - **Non-ASCII output from cmd built-ins (`echo`, `type`, `dir`) and Windows PowerShell 5.1 is lost** (`h?llo`):
   they write the console's OEM code page. Tools that write UTF-8 themselves (go, node, git, python) are fine.
   Use `shell: bash` or `pwsh`, or start a cmd command with `chcp 65001 >nul & `.
 - **Stopping**: a timeout or cancel first sends CTRL_BREAK, then kills the whole tree 5 s later. Programs that
-  handle CTRL_BREAK and carry on (`ping` prints its statistics) run up to those 5 s longer. A killed job exits
-  with 1, not 137/143; `state` and `kill_reason` say why.
+  handle CTRL_BREAK and carry on (`ping` prints its statistics) run up to those 5 s longer. A killed job's exit
+  code is the shell's, not 137/143: 1 under cmd.exe, 3221225786 (0xC000013A) under `shell: bash`. Go by `state`
+  and `kill_reason`, not the exit code.
 - **Lines end in CRLF.** `fail_on`, `ready_on` and log `grep` match without the `\r`, so `ready$` works; raw
   output from `daleq_logs` still has it.
 - **Paths are Windows paths**: the MCP `cwd` must be `C:\…`, not `/c/…` (from Git Bash, `cygpath -w "$PWD"` gives
@@ -126,6 +153,10 @@ daleq wait ID                            # exit 6 = still running: run it again
 daleq logs ID --tail 100
 daleq cancel ID
 ```
+
+`daleq submit -- 'make test | tail'` (one argument) is a shell command. Several arguments (`-- grep "a b" f`)
+reach the program as typed, quoted for the job's shell; under cmd.exe (the Windows default) an argument with
+`"`, `%`, `!` or a line break is refused (exit 64): write the command as one cmd string, or add `--shell bash`.
 
 Run these in the foreground with a 600000 ms Bash timeout: `--wait` hands back after 540 s at most. If your Bash
 calls use a shorter timeout (a command that outlives it is moved to the background), wait less than that:

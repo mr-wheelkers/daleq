@@ -37,7 +37,7 @@ func ServeNodeSocket(path, coordinator string) (net.Listener, error) {
 				var req Request
 				res := Response{Schema: model.SchemaVersion}
 				if json.Unmarshal(line, &req) == nil && req.Op == OpPing {
-					res.OK, res.Version = true, Version
+					res.OK, res.Version, res.Pid = true, Version, os.Getpid()
 				} else {
 					res.Error, res.Code = "this machine is a node; its coordinator is "+coordinator, "bad_request"
 				}
@@ -46,6 +46,9 @@ func ServeNodeSocket(path, coordinator string) (net.Listener, error) {
 			}(c)
 		}
 	}()
+	if err := checkReachable(l, path); err != nil {
+		return nil, err
+	}
 	return l, nil
 }
 

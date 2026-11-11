@@ -11,7 +11,92 @@ Fixes go into the next release, and the report is credited unless you ask otherw
 
 - It runs only the commands its clients submit, as your user, with the daemon's environment plus what the submit
   passes. It never runs anything on its own, except the heal commands you configure for device pools.
-- Its state (commands, environments, output) is stored in its home directory, readable only by your user.
-- The daemon listens on a unix socket in its home, not on the network. A cluster coordinator listens on one TCP
-  port, and every call to it uses mutual TLS with certificates from the cluster's own CA.
+- Its state (commands, environments, output) is stored in its home directory, readable only by your user. On Windows,
+  where a new directory inherits its parent's access list, the daemon sets an explicit one on the home (your user
+  and SYSTEM, protected from inheritance), and warns in `daemon.log` if it cannot.
+- The daemon listens on a unix socket in its home, not on the network. When the home path is too long for one, the
+  socket goes in a short per-user directory (`$XDG_RUNTIME_DIR/daleq` or `/tmp/daleq-<uid>`); the daemon and every
+  client check that this directory is a real directory owned by you and closed to others before using it, so another
+  local user cannot stand in for the daemon. A cluster coordinator listens on one TCP port, and every call to it
+  except a join uses mutual TLS with certificates from the cluster's own CA (see [Clusters](#clusters)).
+- `daleq stop`, and the install scripts through it, only stop a process they can tie to the daemon: the pid the
+  daemon reports over its socket, or, from an older daemon, `daemon.pid` while the daemon lock is held and only if
+  that process is older than the file. A stale pid left by a crash or a reboot is never signalled.
 - It has no telemetry.
+
+## Verifying a download
+
+Releases are built by the repository's `build.yml` workflow, which publishes a `SHA256SUMS` file and a GitHub build
+provenance attestation for each binary. `scripts/install-release.sh` (and so `/daleq-setup`) always checks the
+checksum, which only catches a damaged download since the file comes from the same release; when `gh` is installed
+and signed in it also runs `gh attestation verify --repo mr-wheelkers/daleq` and refuses a binary without a valid
+attestation (v0.1.0 predates them). That ties the binary to daleq's CI and repository; it is not a review of the code.
+To check by hand: `gh attestation verify <file> --repo mr-wheelkers/daleq`.
+
+## Clusters
+
+The machines of a cluster are one trust domain. Join only machines, and users on them, that you would let run
+commands as you on every other member.
+
+**What any member can do.** A node certificate is accepted for every call over `/v1/rpc`, not only for its own
+node's work. Any member (and anyone who can use daleq as its user on that machine) can submit jobs, which may run on
+any node, the coordinator's machine included; cancel any job; and read any job's status and output, including its
+command, directory and environment variables with their values. It can upload blobs to the coordinator and fetch
+any blob whose sha256 it knows (job outputs and snapshots of source trees).
+
+**What every member keeps.** Every few minutes the coordinator sends all nodes a state snapshot (for
+`move-coordinator --force`), and each node keeps the latest one as `cluster/state.tgz`: every job's record
+(command, directory, labels, outcome, and the *names* of its environment variables, never their values), the
+device pools, the CA certificate, and the membership records (hashes of unused join tokens, certificate serials,
+removed node names). It holds no log, no CA key and no private key. A removed node keeps the last snapshot it got
+until `daleq cluster leave` deletes it.
+
+**What daleq enforces.**
+
+- A node's identity is the name in its certificate. A join token works exactly once, even when several joins race
+  with it, and only for a node id the cluster does not have: not the coordinator's, not a member's, not a removed
+  node's. `daleq cluster token --for NODE` is the one way to reuse an id; it revokes that id's earlier
+  certificates when the node joins.
+- `daleq cluster remove NODE` revokes every certificate the coordinator signed for NODE, by serial, and refuses
+  the name, which also covers certificates issued before the coordinator kept serials (`members.json`).
+- Only the target of `move-coordinator` can fetch the full state (it holds the CA key), and the coordinator
+  deletes it from its blob store once the target has it.
+- Job ids that come from the network must have daleq's own form (`20261110-215550-55d3`) before they name a
+  directory, on the coordinator and on nodes.
+- The coordinator's HTTPS port wants request headers within 10 s and cuts off request bodies that stall for a
+  minute; join requests must arrive within 30 s, and each address gets 5 join attempts, then one more every 12 s;
+  a blob upload is capped at `max_blob_mb` (4096). Nothing caps how much a member stores in total.
+
+## daleq and Claude Code's permissions
+
+A command an agent submits to daleq is an argument of an MCP tool call (`daleq_submit`), or the tail of a
+`daleq submit -- …` Bash command. Either way it does not pass through Claude Code's check of Bash commands. What
+that means, and what daleq does about it:
+
+- **You approve daleq itself.** The plugin grants itself no permissions: Claude Code asks before each
+  `daleq_submit` and shows the command, until you choose to always allow the tool. If you want to see every job
+  before it runs, keep `mcp__daleq__daleq_submit` on "ask" (or out of your allow list).
+- **Bash deny rules still hold.** Before a job is sent to the daemon, daleq reads Claude Code's settings (managed
+  policy, `~/.claude/settings.json` and `settings.local.json` or `$CLAUDE_CONFIG_DIR`, and `.claude/settings.json`
+  and `settings.local.json` in the job's directory, the submitter's directory and every directory above them) and
+  refuses a job whose command or `notify` command matches a `Bash(…)` deny rule, part by part for compound
+  commands (`cd x && rm -rf y` is caught by `Bash(rm:*)`). A settings file that exists but cannot be parsed refuses
+  every job until it is fixed, rather than dropping its rules. There is no override in daleq: change the rule.
+- **What is not covered.** Allow and ask rules (daleq cannot ask you anything mid-job; approving the daleq tool
+  call is the ask), Claude Code's Bash sandbox (jobs run outside it, as your user), and rules for other tools.
+  Matching is textual, as in Claude Code: a command hidden inside a script, `bash -c "…"` or a variable is not
+  seen. Plugin jobs (`--plugin`) run the plugin's own commands and pool heal commands come from your config, so
+  neither is checked.
+- **A repository's `.daleq.toml` cannot choose what runs.** The committed file sets environment variables for
+  every job from that checkout, out of sight of your approval and the deny-rule check. So it may set ordinary
+  variables and tool paths (`TOOL_BIN = "{{main}}/.tools/…"`, which a command then names), but not those that
+  change which code runs: `PATH` and the other program-lookup variables, `LD_*` and `DYLD_*`, shell, git and
+  editor hooks (`BASH_ENV`, all `GIT_*`, `PAGER`, …), configuration directories (`HOME`, `XDG_CONFIG_HOME`, …),
+  and runtime options and load paths (`*_OPTIONS`, `*_OPTS`, `PYTHONPATH`, `DOTNET_STARTUP_HOOKS`, …; the README
+  lists them all). Such a name stops the submit. `.daleq.local.toml`, read only from the main checkout and only
+  while git does not track it, may set them: it is your file, as trusted as your shell profile, so anything that
+  can write it (an agent with file access included) can change your jobs the same way. Submit names every
+  variable the project set and which ones replace an inherited value (`project_env`, `project_env_overrides`).
+- **Jobs outlive the session.** A job keeps running after the agent's turn or session ends, can wait on others
+  (`--after`), and in a cluster can run on another machine you joined. `daleq list` and `daleq top` show what is
+  running; `daleq cancel` stops a job's whole process tree.

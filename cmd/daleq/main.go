@@ -22,6 +22,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/awake"
 	"github.com/mr-wheelkers/daleq/internal/client"
 	"github.com/mr-wheelkers/daleq/internal/cluster"
 	"github.com/mr-wheelkers/daleq/internal/hook"
@@ -58,6 +59,8 @@ const usage = `daleq — run long commands for agents without blocking them
       --needs CAP[>=VER]  capability on the machine, repeatable (e.g. go>=1.23, docker, xcode)
       --os OS  --arch ARCH  --node NODE  --tag TAG  --memory MB    where it may run
       --here              run on this machine only (no snapshot of the source for another machine)
+      --keep-awake / --no-keep-awake   hold the machine awake while the job is active, or never (default: builds
+                          and tests do, servers and io jobs without outputs don't; keep_awake in config.json)
       --shell SH          sh, bash, cmd, powershell or pwsh (default: sh, cmd.exe on Windows); places it on a node that has it
       --output PATH       keep a path or glob (relative to the cwd) when the job succeeds, repeatable
       --after REF         start only after that job succeeded (cancelled if it fails), repeatable
@@ -101,6 +104,8 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq hook pretooluse              Claude Code PreToolUse hook: send long/waiting Bash commands to daleq
   daleq serve [--standby]            run the daemon in the foreground (normally started on demand); --standby
                                      waits for a running daemon to exit instead of failing
+  daleq stop                         stop the daemon (after an update; the next call starts one on the new
+                                     binary). Running jobs keep going under their supervisors
   daleq service install|uninstall|status
                                      keep the daemon always on as a launchd agent (macOS) or systemd user unit
                                      (Linux); optional, since any call starts the daemon anyway
@@ -127,6 +132,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
+	if args[0] != "supervise" && args[0] != "serve" {
+		// Windows: an older daleq's home in %LOCALAPPDATA% moves out of AppData (see store/home.go). The daemon and
+		// supervisors get DALEQ_HOME from whoever started them, so the move happens in a client, before it starts one.
+		if from, to, err := store.MigrateLegacyHome(); err != nil {
+			fmt.Fprintf(stderr, "daleq: %v (keeping the old home for now)\n", err)
+		} else if from != "" {
+			fmt.Fprintf(stderr, "daleq: moved daleq's home from %s to %s, out of AppData, where processes started by "+
+				"packaged apps such as the Claude desktop app cannot use it\n", from, to)
+		}
+	}
 	paths := store.Paths{Root: store.DefaultRoot()}
 	cl, cerr := client.ForHome(paths, true)
 	if cerr != nil {
@@ -139,6 +154,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		code, err = serve(paths, args[1:], stderr)
 	case "service":
 		code, err = serviceCmd(paths, args[1:], stdout)
+	case "stop":
+		code, err = stopCmd(paths, args[1:], stdout)
 	case "supervise":
 		if len(args) != 2 {
 			return 64
@@ -236,7 +253,7 @@ func launchSupervisor(paths store.Paths, id string) (int, error) {
 		return 0, err
 	}
 	defer logf.Close()
-	cmd := exec.Command(exe, "supervise", id)
+	cmd := exec.Command(exe, "supervise", id) // detached below: no console, so no window
 	cmd.Env = append(os.Environ(), "DALEQ_HOME="+paths.Root)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	proc.Detach(cmd)
@@ -257,6 +274,9 @@ func serve(paths store.Paths, args []string, stderr io.Writer) (int, error) {
 	signal.Notify(sigs, syscall.SIGTERM, os.Interrupt)
 	if err := paths.Ensure(); err != nil {
 		return 4, err
+	}
+	if err := paths.SecureHome(); err != nil {
+		fmt.Fprintf(stderr, "daleq: warning: %v; other users of this machine may be able to read job environments\n", err)
 	}
 	release, err := proc.HoldLock(paths.DaemonLock())
 	for *standby && errors.Is(err, proc.ErrLocked) {
@@ -312,6 +332,7 @@ func serveCoordinator(paths store.Paths, cfg server.Config, ccfg cluster.Config,
 		return false, 4, err
 	}
 	d.Logf = logf
+	d.Awake = awake.System
 	if inCluster {
 		d.NodeID = ccfg.NodeID
 		if _, port, err := net.SplitHostPort(ccfg.Listen); err == nil {
@@ -324,7 +345,7 @@ func serveCoordinator(paths store.Paths, cfg server.Config, ccfg cluster.Config,
 	}
 	l, err := d.Serve(paths.Socket())
 	if err != nil {
-		return false, 4, err
+		return false, 4, paths.ExplainSocketError(err)
 	}
 	var hl net.Listener
 	if inCluster {
@@ -393,38 +414,6 @@ func defaultMaxWait() int {
 	return 540
 }
 
-// parse accepts flags anywhere before "--" (Go's flag package stops at the first positional).
-// joinCommand turns the arguments after -- into the shell command a job runs. One argument is a shell command
-// as written (`-- 'make test | tail'`). Several are a command and its arguments, each quoted where the shell
-// would split or expand it, so `-- grep "a b" f` runs grep with "a b" as one argument, as typed.
-func joinCommand(args []string) string {
-	if len(args) == 1 {
-		return args[0]
-	}
-	out := make([]string, len(args))
-	for i, a := range args {
-		out[i] = shellQuote(a)
-	}
-	return strings.Join(out, " ")
-}
-
-func shellQuote(a string) string {
-	safe := a != ""
-	for _, c := range a {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("_@%+=:,./-", c)) {
-			safe = false
-			break
-		}
-	}
-	switch {
-	case safe:
-		return a
-	case runtime.GOOS == "windows": // cmd.exe: double quotes, no expansion to guard against inside them but %VAR%
-		return `"` + strings.ReplaceAll(a, `"`, `\"`) + `"`
-	}
-	return "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
-}
-
 // parse parses flags anywhere among the positional arguments, until a "--": everything after it is positional,
 // verbatim (`daleq submit --wait -- dotnet build -warnaserror`).
 func parse(fs *flag.FlagSet, args []string) ([]string, error) {
@@ -482,6 +471,8 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	fs.StringVar(&r.Node, "node", "", "")
 	fs.IntVar(&r.MemoryMB, "memory", 0, "")
 	fs.BoolVar(&r.Here, "here", false, "")
+	keepAwake := fs.Bool("keep-awake", false, "")
+	noKeepAwake := fs.Bool("no-keep-awake", false, "")
 	fs.StringVar(&r.Shell, "shell", "", "")
 	var after, inputs, outputs multi
 	fs.Var(&after, "after", "")
@@ -508,6 +499,13 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	if err != nil {
 		return 64, err
 	}
+	if *keepAwake && *noKeepAwake {
+		return 64, usageError{"--keep-awake and --no-keep-awake contradict each other"}
+	}
+	if *keepAwake || *noKeepAwake {
+		v := *keepAwake
+		r.KeepAwake = &v
+	}
 	if *noPipefail {
 		envs = append(envs, "DALEQ_PIPEFAIL=0")
 	}
@@ -520,7 +518,16 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		}
 		r.Args = json.RawMessage(*argsJSON)
 	}
-	r.Cmd = joinCommand(pos)
+	if len(pos) > 0 {
+		cmd, pin, qerr := commandFor(pos, r.Shell, r.OS, r.Node)
+		if qerr != nil {
+			return 64, usageError{qerr.Error()}
+		}
+		r.Cmd = cmd
+		if pin != "" {
+			r.Shell = pin
+		}
+	}
 	r.Kind = model.Kind(*kind)
 	if *idle >= 0 {
 		r.IdleTimeoutSec = idle
@@ -609,6 +616,9 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	}
 	if len(applied.Env) > 0 && !*quieter {
 		note := "daleq: project env: " + strings.Join(applied.Env, ", ")
+		if len(applied.Overrides) > 0 {
+			note += " (replaces the inherited " + strings.Join(applied.Overrides, ", ") + ")"
+		}
 		if applied.Pinned && cl.Cluster {
 			note += " (runs on this machine: the values are local paths)"
 		}
@@ -618,7 +628,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		fmt.Fprintln(stderr, "daleq: project requires: "+strings.Join(applied.Needs, ", "))
 	}
 	if r.Session == "" {
-		r.Session = os.Getenv("CLAUDE_SESSION_ID")
+		r.Session = client.SessionID()
 	}
 	if cl.Remote == nil {
 		noteUnforwarded(cl, r.Env, stderr)
@@ -643,6 +653,9 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		} else {
 			fmt.Fprintf(stderr, "daleq: %s %s\n", v.ID, describeState(v))
 		}
+		if v.SourceChanged {
+			fmt.Fprintf(stderr, "daleq: %s\n", staleAttachNote(v.ID))
+		}
 		return 0, nil
 	}
 	if n := reusedNote(v); n != "" && !*asJSON {
@@ -650,7 +663,15 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	} else if v.Attached {
 		fmt.Fprintf(stderr, "daleq: attached to %s (%s)\n", v.ID, v.State)
 	}
+	if v.SourceChanged {
+		fmt.Fprintf(stderr, "daleq: %s\n", staleAttachNote(v.ID))
+	}
 	return finishWait(cl, v.ID, time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, quietLevel(*quiet, *quieter), *summary, stdout, stderr)
+}
+
+// staleAttachNote warns that submit joined a run that started before the caller's latest changes.
+func staleAttachNote(id string) string {
+	return "attached to a run started before your changes, so it does not test them; daleq cancel " + id + " and submit again to test them"
 }
 
 // passes reports whether --pass-env patterns (NAME, or PREFIX*) name the variable k.
@@ -671,21 +692,38 @@ var shellOnly = regexp.MustCompile(`^(_|PWD|OLDPWD|SHLVL|PS[1-4]|TERM|COLUMNS|LI
 
 // unforwarded are the names of the submitter's variables (KEY=VALUE) that a job will not get: not in the
 // daemon's environment, not passed with --env, and not shell plumbing. Sorted.
+// On Windows, variable names are case-insensitive: Git Bash spells them SYSTEMROOT, a daemon started elsewhere
+// SystemRoot, and both are the same variable.
 func unforwarded(mine, daemonNames []string, env map[string]string) []string {
+	key := func(k string) string { return k }
+	if envNamesFold {
+		key = strings.ToUpper
+	}
 	daemon := map[string]bool{}
 	for _, k := range daemonNames {
-		daemon[k] = true
+		daemon[key(k)] = true
+	}
+	for k := range env {
+		daemon[key(k)] = true // passed with --env
 	}
 	var missing []string
 	for _, kv := range mine {
 		k, _, _ := strings.Cut(kv, "=")
-		if _, set := env[k]; !set && !daemon[k] && !shellOnly.MatchString(k) {
-			missing = append(missing, k)
+		if k == "" || daemon[key(k)] || shellOnly.MatchString(k) || (envNamesFold && windowsShellOnly.MatchString(k)) {
+			continue // "" is Windows' per-drive "=C:=C:\src", which no job inherits by name
 		}
+		missing = append(missing, k)
 	}
 	sort.Strings(missing)
 	return missing
 }
+
+// envNamesFold is whether environment variable names ignore case (Windows).
+var envNamesFold = runtime.GOOS == "windows"
+
+// windowsShellOnly are variables Git Bash (MSYS2) adds for itself on Windows.
+var windowsShellOnly = regexp.MustCompile(`(?i)^(MSYSTEM\w*|EXEPATH|PLINK_PROTOCOL|MINGW_\w+|ORIGINAL_\w+|ACLOCAL_PATH|` +
+	`MANPATH|INFOPATH|PKG_CONFIG_\w+|CONFIG_SITE|HOSTNAME|SHELL|TERM)$`)
 
 // noteUnforwarded tells the submitter which of its exported variables the job will not see: jobs inherit the
 // daemon's environment, not the submitting shell's, so `export X=1 && daleq submit -- script` runs without X.
@@ -1147,7 +1185,7 @@ func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <
 	}
 	l, err := server.ServeNodeSocket(paths.Socket(), ccfg.Coordinator)
 	if err != nil {
-		return false, 4, err
+		return false, 4, paths.ExplainSocketError(err)
 	}
 	remote := client.NewRemote(ccfg.Coordinator, tlsCfg)
 	coord := client.Coordinator{Client: client.Client{Paths: paths, Remote: remote}}
@@ -1156,7 +1194,11 @@ func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <
 		Info: server.NodeInfo{ID: ccfg.NodeID, Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH,
 			CPUBudget: cfg.CPUBudget, IOSlots: cfg.IOSlots, Version: server.Version, Home: paths.HomeID(), Tags: cfg.Tags},
 		Detect: true, PluginConfig: cfg.Plugins, ReportPools: true,
-		Coord: coord, Every: time.Duration(cfg.PollMillis) * time.Millisecond, Promoted: make(chan struct{})}
+		Coord: coord, Every: time.Duration(cfg.PollMillis) * time.Millisecond, Promoted: make(chan struct{}),
+		Awake: awake.System, AwakeMode: cfg.KeepAwake, AwakeMaxHours: cfg.KeepAwakeMaxHours}
+	if agent.AwakeMaxHours <= 0 {
+		agent.AwakeMaxHours = 12
+	}
 	follow := func(addr string) {
 		remote.SetAddr(addr)
 		ccfg.Coordinator = addr
@@ -1227,7 +1269,7 @@ func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <
 	_ = store.WriteFileAtomic(paths.PIDFile(), []byte(strconv.Itoa(os.Getpid())+"\n"))
 	stop := make(chan struct{})
 	done := make(chan struct{})
-	go func() { agent.Run(stop); close(done) }()
+	go func() { agent.Run(stop); agent.ReleaseAwake(); close(done) }()
 	logf("daleq %s: node %s of the cluster at %s (cpu budget %d, io slots %d)", server.Version, ccfg.NodeID, ccfg.Coordinator, cfg.CPUBudget, cfg.IOSlots)
 	again := false
 	select {

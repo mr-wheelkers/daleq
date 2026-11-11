@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/blob"
+	"github.com/mr-wheelkers/daleq/internal/claudeperm"
 	"github.com/mr-wheelkers/daleq/internal/cluster"
 	"github.com/mr-wheelkers/daleq/internal/fingerprint"
 	"github.com/mr-wheelkers/daleq/internal/model"
@@ -111,6 +112,11 @@ var ErrUnavailable = errors.New("daleq daemon unavailable")
 
 // Call sends one request and returns the response. A response with ok=false becomes an error.
 func (c Client) Call(req server.Request) (server.Response, error) {
+	if req.Op == server.OpSubmit && req.Job != nil {
+		if err := checkClaudeDeny(*req.Job); err != nil {
+			return server.Response{}, err
+		}
+	}
 	req.Schema = model.SchemaVersion
 	if req.Op != server.OpRenew && req.Op != server.OpSync {
 		req.Leases = append(req.Leases, c.heldLeases()...)
@@ -139,12 +145,15 @@ func (c Client) Call(req server.Request) (server.Response, error) {
 	res, err := c.send(req)
 	if err != nil && c.AutoStart && isUnreachable(err) && c.Remote == nil {
 		if serr := c.startDaemon(); serr != nil {
-			return res, fmt.Errorf("%w: %v (start failed: %v)", ErrUnavailable, err, serr)
+			return res, fmt.Errorf("%w: %v (start failed: %v)", ErrUnavailable, c.Paths.ExplainSocketError(err), serr)
 		}
 		res, err = c.send(req)
 	}
 	if err != nil {
 		if isUnreachable(err) {
+			if c.Remote == nil {
+				err = c.Paths.ExplainSocketError(err)
+			}
 			return res, fmt.Errorf("%w: %v", ErrUnavailable, err)
 		}
 		return res, err
@@ -168,7 +177,7 @@ func (c Client) Call(req server.Request) (server.Response, error) {
 
 // Error is an error the daemon answered with.
 type Error struct {
-	Code string // not_found, bad_request, internal
+	Code string // not_found, bad_request, denied (a Claude Code deny rule), internal
 	Msg  string
 }
 
@@ -177,7 +186,28 @@ func (e *Error) Error() string { return e.Msg }
 // IsUsage reports whether err is the caller's mistake (unknown job, invalid request) rather than daleq's.
 func IsUsage(err error) bool {
 	var e *Error
-	return errors.As(err, &e) && (e.Code == "not_found" || e.Code == "bad_request")
+	return errors.As(err, &e) && (e.Code == "not_found" || e.Code == "bad_request" || e.Code == "denied")
+}
+
+// checkClaudeDeny refuses a job whose command or notify command matches one of Claude Code's Bash deny rules.
+// A command handed to daleq never passes Claude Code's own Bash check, so this is where the user's rules hold.
+// It runs where the job is submitted (the agent's machine), with the settings of the job's directory and of the
+// submitter's (Claude Code starts the MCP server in its project).
+func checkClaudeDeny(j model.Request) error {
+	wd, _ := os.Getwd()
+	rules, err := claudeperm.Load(j.Cwd, wd)
+	if err != nil {
+		return &Error{Code: "denied", Msg: fmt.Sprintf("refused: cannot read Claude Code's permission rules (%v); "+
+			"fix the file so its Bash deny rules can be checked", err)}
+	}
+	for _, c := range []struct{ what, cmd string }{{"command", j.Cmd}, {"notify command", j.Notify}} {
+		if r, denied := claudeperm.Denied(rules, c.cmd); denied {
+			return &Error{Code: "denied", Msg: fmt.Sprintf("refused: the job's %s matches the Claude Code permission rule "+
+				"deny %s (in %s). daleq honours Bash deny rules; this command is not to be run. Ask the user.",
+				c.what, r.Text(), r.Source)}
+		}
+	}
+	return nil
 }
 
 func isUnreachable(err error) bool {
@@ -223,6 +253,9 @@ func (c Client) ensureLocal() {
 
 func (c Client) sendUnix(req server.Request) (server.Response, error) {
 	var res server.Response
+	if err := c.Paths.CheckSocket(); err != nil {
+		return res, err
+	}
 	conn, err := net.DialTimeout("unix", c.Paths.Socket(), 3*time.Second)
 	if err != nil {
 		return res, err
@@ -258,7 +291,7 @@ func (c Client) startDaemon() error {
 		return err
 	}
 	defer logf.Close()
-	cmd := exec.Command(exe, "serve")
+	cmd := exec.Command(exe, "serve") // detached below: no console, so no window
 	cmd.Env = append(os.Environ(), "DALEQ_HOME="+c.Paths.Root)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	proc.Detach(cmd)

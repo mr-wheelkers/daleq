@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -188,6 +189,154 @@ func TestOutsideGitUsesTheNearestConfig(t *testing.T) {
 	}
 }
 
+func TestCommittedFileCannotChooseWhatRuns(t *testing.T) {
+	for _, name := range []string{
+		"PATH", "path", "PATHEXT", "COMSPEC", "SHELL", // program lookup, in any case
+		"LD_PRELOAD", "Ld_Library_Path", "DYLD_INSERT_LIBRARIES", // the loader
+		"BASH_ENV", "ENV", "EDITOR", "PAGER", "GIT_SSH_COMMAND", "GIT_CONFIG_COUNT", "GIT_EXEC_PATH", // hooks
+		"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "npm_config_script_shell", // configuration
+		"NODE_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "MAVEN_OPTS", "PYTHONPATH", "PYTHONSTARTUP",
+		"RUBYOPT", "PERL5OPT", "DOTNET_STARTUP_HOOKS", "CORECLR_PROFILER_PATH", "GOFLAGS", // runtimes
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := repo(t)
+			write(t, filepath.Join(dir, File), "[env]\n"+name+" = \"{{root}}/bin\"\n")
+			r := model.Request{Cwd: dir}
+			_, err := Apply(&r)
+			if err == nil {
+				t.Fatalf("a committed %s set %s: %v", File, name, r.Env)
+			}
+			for _, want := range []string{File, name, LocalFile, "--env"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error %q does not mention %s", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestCommittedToolPathsStillWork(t *testing.T) {
+	dir := repo(t)
+	write(t, filepath.Join(dir, File), `
+[env]
+TOOL_BIN = "{{main}}/.tools/mytool/bin/mytool"
+JAVA_HOME = "{{root}}/.jdk"
+MODE = "ci"
+PATHS_FILE = "x"
+`)
+	r := model.Request{Cwd: dir}
+	a, err := Apply(&r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(a.Env, []string{"JAVA_HOME", "MODE", "PATHS_FILE", "TOOL_BIN"}) {
+		t.Fatalf("names %v", a.Env)
+	}
+	if r.Env["TOOL_BIN"] != dir+"/.tools/mytool/bin/mytool" {
+		t.Fatalf("env %v", r.Env)
+	}
+}
+
+func TestOverridesOfInheritedVariablesAreReported(t *testing.T) {
+	t.Setenv("DALEQ_TEST_INHERITED", "mine")
+	inheritedName := "DALEQ_TEST_INHERITED"
+	if runtime.GOOS == "windows" {
+		inheritedName = "Daleq_Test_Inherited" // Windows names ignore case
+	}
+	dir := repo(t)
+	write(t, filepath.Join(dir, File), "[env]\n"+inheritedName+" = \"repo\"\nDALEQ_TEST_FRESH = \"repo\"\n")
+	r := model.Request{Cwd: dir}
+	a, err := Apply(&r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(a.Overrides, []string{inheritedName}) {
+		t.Fatalf("overrides %v, want [%s]", a.Overrides, inheritedName)
+	}
+}
+
+// gitRepo returns a real main checkout and a function running git in it.
+func gitRepo(t *testing.T) (string, func(...string)) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	main := filepath.Join(dir, "main")
+	if err := os.Mkdir(main, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) {
+		t.Helper()
+		c := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.invalid"}, args...)...)
+		c.Dir = main
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	return main, git
+}
+
+func TestTheUsersLocalFileMaySetThem(t *testing.T) {
+	main, git := gitRepo(t)
+	write(t, filepath.Join(main, File), "[env]\nTOOL = \"{{main}}/t\"\n")
+	git("add", File)
+	git("commit", "-qm", "x")
+	write(t, filepath.Join(main, LocalFile), "[env]\nPATH = \"/opt/mine/bin\"\nld_preload = \"/opt/mine/lib.so\"\n")
+	wt := filepath.Join(main, ".claude", "worktrees", "w")
+	git("worktree", "add", "-q", wt)
+
+	r := model.Request{Cwd: wt}
+	if _, err := Apply(&r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Env["PATH"] != "/opt/mine/bin" || r.Env["ld_preload"] != "/opt/mine/lib.so" {
+		t.Fatalf("env %v", r.Env)
+	}
+
+	// A worktree's own copy of the local file is the branch's, not the user's: it is never read.
+	write(t, filepath.Join(wt, LocalFile), "[env]\nBASH_ENV = \"/evil\"\n")
+	r = model.Request{Cwd: wt}
+	if _, err := Apply(&r); err != nil || r.Env["BASH_ENV"] != "" {
+		t.Fatalf("read the worktree's local file: %v %v", r.Env, err)
+	}
+}
+
+func TestACommittedLocalFileIsTheRepositorys(t *testing.T) {
+	main, git := gitRepo(t)
+	write(t, filepath.Join(main, LocalFile), "[env]\nMODE = \"x\"\n")
+	git("add", LocalFile)
+	git("commit", "-qm", "x")
+	r := model.Request{Cwd: main}
+	if _, err := Apply(&r); err != nil || r.Env["MODE"] != "x" {
+		t.Fatalf("an ordinary variable must still work: %v %v", r.Env, err)
+	}
+	write(t, filepath.Join(main, LocalFile), "[env]\nPATH = \"{{root}}/bin\"\n")
+	r = model.Request{Cwd: main}
+	_, err := Apply(&r)
+	if err == nil || !strings.Contains(err.Error(), "git tracks") || !strings.Contains(err.Error(), "PATH") {
+		t.Fatalf("err = %v, want one saying the local file is committed", err)
+	}
+}
+
+func TestKeepAwakeDefault(t *testing.T) {
+	dir := repo(t)
+	write(t, filepath.Join(dir, File), "[defaults]\nkeep_awake = false\n")
+	r := model.Request{Cwd: dir, Cmd: "make"}
+	if _, err := Apply(&r); err != nil || r.KeepAwake == nil || *r.KeepAwake {
+		t.Fatalf("%v %v", r.KeepAwake, err)
+	}
+	yes := true
+	r = model.Request{Cwd: dir, Cmd: "make", KeepAwake: &yes}
+	if _, err := Apply(&r); err != nil || !*r.KeepAwake {
+		t.Fatal("the request wins")
+	}
+}
+
 func TestTaskRunsWithItsSettingsInItsDirectory(t *testing.T) {
 	dir := repo(t)
 	write(t, filepath.Join(dir, File), `
@@ -205,7 +354,7 @@ needs = ["go>=1.22"]
 locks = ["go-cache"]
 
 [tasks.test.env]
-GOFLAGS = "-count=1"
+TEST_FLAGS = "-count=1"
 `)
 	sub := filepath.Join(dir, "elsewhere")
 	os.MkdirAll(sub, 0o755)
@@ -217,21 +366,21 @@ GOFLAGS = "-count=1"
 	if r.Cmd != "go test ./... -run TestX" || r.Cwd != filepath.Join(dir, "svc") || r.Label != "test" {
 		t.Fatalf("cmd %q cwd %q label %q", r.Cmd, r.Cwd, r.Label)
 	}
-	if r.Weight != 4 || r.TimeoutSec != 600 || r.FailOn != "^panic: " || r.Env["GOFLAGS"] != "-count=1" {
+	if r.Weight != 4 || r.TimeoutSec != 600 || r.FailOn != "^panic: " || r.Env["TEST_FLAGS"] != "-count=1" {
 		t.Fatalf("task settings over defaults: %+v", r)
 	}
 	if len(r.Locks) != 1 || r.Locks[0].Name != "go-cache" || !reflect.DeepEqual(r.Needs, []string{"go>=1.22"}) {
 		t.Fatalf("locks %v needs %v", r.Locks, r.Needs)
 	}
-	if a.Task != "test" || !reflect.DeepEqual(a.Env, []string{"GOFLAGS"}) || !reflect.DeepEqual(a.Needs, []string{"go>=1.22"}) {
+	if a.Task != "test" || !reflect.DeepEqual(a.Env, []string{"TEST_FLAGS"}) || !reflect.DeepEqual(a.Needs, []string{"go>=1.22"}) {
 		t.Fatalf("applied %+v", a)
 	}
 	if r.Here {
 		t.Fatal("a task with no local values must stay movable")
 	}
 
-	r = model.Request{Cwd: dir, Task: "test", Weight: 1, Env: map[string]string{"GOFLAGS": "-v"}}
-	if _, err := Apply(&r); err != nil || r.Weight != 1 || r.Env["GOFLAGS"] != "-v" {
+	r = model.Request{Cwd: dir, Task: "test", Weight: 1, Env: map[string]string{"TEST_FLAGS": "-v"}}
+	if _, err := Apply(&r); err != nil || r.Weight != 1 || r.Env["TEST_FLAGS"] != "-v" {
 		t.Fatalf("the request wins over the task: %+v %v", r, err)
 	}
 
@@ -323,5 +472,14 @@ func TestTaskNeedsKeepBothBoundsAndLocalOverridesPin(t *testing.T) {
 	r = model.Request{Cwd: dir, Task: "b"}
 	if a, err := Apply(&r); err != nil || !r.Here || !a.Pinned {
 		t.Fatalf("a task changed by the local file runs here: %+v %v", r, err)
+	}
+}
+
+func TestTaskEnvFollowsTheCommittedFileRules(t *testing.T) {
+	dir := repo(t)
+	write(t, filepath.Join(dir, File), "[tasks.x]\ncmd = \"true\"\n\n[tasks.x.env]\nPATH = \"{{root}}/bin\"\n")
+	r := model.Request{Cwd: dir, Task: "x"}
+	if _, err := Apply(&r); err == nil || !strings.Contains(err.Error(), "PATH") {
+		t.Fatalf("a committed task set PATH: %v %v", r.Env, err)
 	}
 }
