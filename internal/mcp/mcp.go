@@ -292,8 +292,10 @@ func tools() []any {
 				"memory_mb": num("Memory the job needs; a node is not overbooked"),
 				"shell":     map[string]any{"type": "string", "enum": []string{"sh", "bash", "cmd", "powershell", "pwsh"}, "description": "Shell for cmd (default sh, or cmd.exe on Windows); the job goes to a node that has it"},
 				"here":      boolean("In a cluster: run on this machine only, with no snapshot of the source sent to another machine"),
-				"outputs":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Paths or globs (relative to cwd) to keep when the job succeeds, for later jobs (inputs) or daleq_fetch"},
-				"after":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Job ids/keys this one runs after; it is cancelled if one of them fails. Submit a whole chain at once."},
+				"keep_awake": boolean("Keep the machine from sleeping while this job is active. Default: on for builds and tests, " +
+					"off for servers (ready_on) and io jobs without outputs; the machine's keep_awake: off wins"),
+				"outputs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Paths or globs (relative to cwd) to keep when the job succeeds, for later jobs (inputs) or daleq_fetch"},
+				"after":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Job ids/keys this one runs after; it is cancelled if one of them fails. Submit a whole chain at once."},
 				"inputs": map[string]any{"type": "array", "description": "Outputs of other jobs to unpack into the cwd before starting (implies after)",
 					"items": obj(map[string]any{"job": str("Upstream job id or key"), "name": str("The output, as the upstream job declared it"),
 						"as": str("Directory under cwd to unpack into (default .)")}, "job", "name")},

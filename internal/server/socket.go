@@ -84,6 +84,8 @@ type Response struct {
 	Nodes    []NodeView    `json:"nodes,omitempty"`
 	Lease    *Lease        `json:"lease,omitempty"`
 	Leases   []Lease       `json:"leases,omitempty"`
+	// Awake (ping): whether this daemon keeps its machine from sleeping.
+	Awake *model.AwakeStatus `json:"awake,omitempty"`
 }
 
 // Handle answers one request.
@@ -119,6 +121,8 @@ func (d *Daemon) Handle(req Request) Response {
 		res.Version = Version
 		res.Build = Build()
 		res.Pid = os.Getpid()
+		st := d.AwakeStatus()
+		res.Awake = &st
 		if req.All {
 			for _, kv := range os.Environ() {
 				if k, _, ok := strings.Cut(kv, "="); ok {

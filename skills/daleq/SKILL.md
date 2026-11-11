@@ -98,6 +98,12 @@ the command (`$TOOL_BIN …`), or pass the variable with the job's `env`; don't 
 around it, that file is the user's. `project_env_overrides` lists project variables that replace one the job would
 have inherited.
 
+## Keeping the machine awake
+
+daleq keeps the machine from idle-sleeping while builds and tests are queued or running, on its own. Servers and
+`io` jobs without outputs don't count: pass `keep_awake: true` if one must survive the user walking away, and
+`keep_awake: false` for a long job that should not hold a laptop awake. It cannot stop a closed lid.
+
 ## On Windows
 
 daleq does not paper over cmd.exe and PowerShell; write commands for the shell that will run them.

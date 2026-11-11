@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/awake"
 	"github.com/mr-wheelkers/daleq/internal/client"
 	"github.com/mr-wheelkers/daleq/internal/cluster"
 	"github.com/mr-wheelkers/daleq/internal/hook"
@@ -54,6 +55,8 @@ const usage = `daleq — run long commands for agents without blocking them
       --needs CAP[>=VER]  capability on the machine, repeatable (e.g. go>=1.23, docker, xcode)
       --os OS  --arch ARCH  --node NODE  --tag TAG  --memory MB    where it may run
       --here              run on this machine only (no snapshot of the source for another machine)
+      --keep-awake / --no-keep-awake   hold the machine awake while the job is active, or never (default: builds
+                          and tests do, servers and io jobs without outputs don't; keep_awake in config.json)
       --shell SH          sh, bash, cmd, powershell or pwsh (default: sh, cmd.exe on Windows); places it on a node that has it
       --output PATH       keep a path or glob (relative to the cwd) when the job succeeds, repeatable
       --after REF         start only after that job succeeded (cancelled if it fails), repeatable
@@ -316,6 +319,7 @@ func serveCoordinator(paths store.Paths, cfg server.Config, ccfg cluster.Config,
 		return false, 4, err
 	}
 	d.Logf = logf
+	d.Awake = awake.System
 	if inCluster {
 		d.NodeID = ccfg.NodeID
 		if _, port, err := net.SplitHostPort(ccfg.Listen); err == nil {
@@ -453,6 +457,8 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	fs.StringVar(&r.Node, "node", "", "")
 	fs.IntVar(&r.MemoryMB, "memory", 0, "")
 	fs.BoolVar(&r.Here, "here", false, "")
+	keepAwake := fs.Bool("keep-awake", false, "")
+	noKeepAwake := fs.Bool("no-keep-awake", false, "")
 	fs.StringVar(&r.Shell, "shell", "", "")
 	var after, inputs, outputs multi
 	fs.Var(&after, "after", "")
@@ -478,6 +484,13 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	}
 	if err != nil {
 		return 64, err
+	}
+	if *keepAwake && *noKeepAwake {
+		return 64, usageError{"--keep-awake and --no-keep-awake contradict each other"}
+	}
+	if *keepAwake || *noKeepAwake {
+		v := *keepAwake
+		r.KeepAwake = &v
 	}
 	if *noPipefail {
 		envs = append(envs, "DALEQ_PIPEFAIL=0")
@@ -1158,7 +1171,11 @@ func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <
 		Info: server.NodeInfo{ID: ccfg.NodeID, Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH,
 			CPUBudget: cfg.CPUBudget, IOSlots: cfg.IOSlots, Version: server.Version, Home: paths.HomeID(), Tags: cfg.Tags},
 		Detect: true, PluginConfig: cfg.Plugins, ReportPools: true,
-		Coord: coord, Every: time.Duration(cfg.PollMillis) * time.Millisecond, Promoted: make(chan struct{})}
+		Coord: coord, Every: time.Duration(cfg.PollMillis) * time.Millisecond, Promoted: make(chan struct{}),
+		Awake: awake.System, AwakeMode: cfg.KeepAwake, AwakeMaxHours: cfg.KeepAwakeMaxHours}
+	if agent.AwakeMaxHours <= 0 {
+		agent.AwakeMaxHours = 12
+	}
 	follow := func(addr string) {
 		remote.SetAddr(addr)
 		ccfg.Coordinator = addr
@@ -1229,7 +1246,7 @@ func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <
 	_ = store.WriteFileAtomic(paths.PIDFile(), []byte(strconv.Itoa(os.Getpid())+"\n"))
 	stop := make(chan struct{})
 	done := make(chan struct{})
-	go func() { agent.Run(stop); close(done) }()
+	go func() { agent.Run(stop); agent.ReleaseAwake(); close(done) }()
 	logf("daleq %s: node %s of the cluster at %s (cpu budget %d, io slots %d)", server.Version, ccfg.NodeID, ccfg.Coordinator, cfg.CPUBudget, cfg.IOSlots)
 	again := false
 	select {

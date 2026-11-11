@@ -66,6 +66,16 @@ func nodesCmd(cl client.Client, args []string, stdout io.Writer) (int, error) {
 		if len(n.Tags) > 0 {
 			fmt.Fprintf(stdout, "%-20s tags %s\n", "", strings.Join(n.Tags, ", "))
 		}
+		if a := n.Awake; a != nil && a.State != "idle" && a.State != "off" {
+			line := "awake: " + a.State
+			if a.Reason != "" {
+				line += " for " + a.Reason
+			}
+			if a.Error != "" {
+				line += " (" + a.Error + ")"
+			}
+			fmt.Fprintf(stdout, "%-20s %s\n", "", line)
+		}
 	}
 	return 0, nil
 }

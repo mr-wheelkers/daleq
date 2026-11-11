@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/awake"
 	"github.com/mr-wheelkers/daleq/internal/blob"
 	"github.com/mr-wheelkers/daleq/internal/capability"
 	"github.com/mr-wheelkers/daleq/internal/model"
@@ -53,6 +54,8 @@ type NodeInfo struct {
 	Pools     []NodePool        `json:"pools,omitempty"` // the node's plugin pools, with its own plugin config
 	// Access learned from real use: "git:host/path" → whether the last fetch from that remote worked here.
 	Access map[string]bool `json:"access,omitempty"`
+	// Awake is whether the node keeps its machine awake (a node on a machine of its own).
+	Awake *model.AwakeStatus `json:"awake,omitempty"`
 }
 
 // NodePool is a pool a node's plugins provide.
@@ -120,7 +123,8 @@ type StartOrder struct {
 	Snapshot   *model.Snapshot `json:"snapshot,omitempty"`
 	OriginHost string          `json:"origin_host,omitempty"`
 	OriginOS   string          `json:"origin_os,omitempty"`
-	Inputs     []StageInput    `json:"inputs,omitempty"` // other jobs' outputs, unpacked into the cwd first
+	Inputs     []StageInput    `json:"inputs,omitempty"`     // other jobs' outputs, unpacked into the cwd first
+	KeepAwake  bool            `json:"keep_awake,omitempty"` // the node holds its machine awake while it runs
 }
 
 // Held is a job a node holds a lease on.
@@ -452,6 +456,13 @@ type NodeAgent struct {
 	OnSyncFailing func(since time.Duration)
 	// Promoted is closed when this node became the coordinator.
 	Promoted chan struct{}
+	// Awake holds this machine awake while the node runs jobs that count (nil = never: the coordinator's own node,
+	// whose daemon holds for it). AwakeMode and AwakeMaxHours are the machine's keep_awake settings.
+	Awake         awake.Holder
+	AwakeMode     string
+	AwakeMaxHours int
+	awake         awakeState
+	awakeJobs     map[string]bool // jobs started here that count
 
 	failingSince  time.Time
 	lastInventory time.Time
@@ -575,6 +586,7 @@ func (a *NodeAgent) SyncOnce() bool {
 		a.OnPeers(res.Peers)
 	}
 	a.held = res.Held
+	a.keepAwake()
 	a.grace = time.Duration(res.OrphanGraceSec) * time.Second
 	a.own = res.Home != "" && res.Home != a.Info.Home
 	a.retain = time.Duration(res.RetainDays) * 24 * time.Hour
@@ -855,7 +867,47 @@ func keepIDs(held []Held) map[string]bool {
 	return m
 }
 
+// keepAwake holds this machine while the node runs jobs that count (a node on a machine of its own; the
+// coordinator holds its own machine). Its state goes to the coordinator with the next sync.
+func (a *NodeAgent) keepAwake() {
+	if a.Awake == nil {
+		return
+	}
+	var ids []string
+	running := map[string]bool{}
+	for _, h := range a.held {
+		running[h.ID] = true
+		if a.awakeJobs[h.ID] {
+			ids = append(ids, h.ID)
+		}
+	}
+	for id := range a.awakeJobs {
+		if !running[id] {
+			delete(a.awakeJobs, id)
+		}
+	}
+	sort.Strings(ids)
+	slept, capHit := a.awake.tick(a.Awake, awakeMode(a.AwakeMode), a.AwakeMaxHours, ids, time.Now())
+	if slept != "" {
+		a.Logf("node %s: this machine slept %s", a.Info.ID, slept)
+	}
+	if capHit {
+		a.Logf("node %s: keep-awake released after %dh (keep_awake_max_hours)", a.Info.ID, a.AwakeMaxHours)
+	}
+	st := a.awake.status(a.Awake, awakeMode(a.AwakeMode), a.AwakeMaxHours)
+	a.Info.Awake = &st
+}
+
+// ReleaseAwake lets the machine sleep again (the node is stopping).
+func (a *NodeAgent) ReleaseAwake() { _ = a.awake.keeper.Set(false, "", time.Now()) }
+
 func (a *NodeAgent) start(o StartOrder) *Launch {
+	if o.KeepAwake && a.Awake != nil {
+		if a.awakeJobs == nil {
+			a.awakeJobs = map[string]bool{}
+		}
+		a.awakeJobs[o.ID] = true
+	}
 	if o.Spec.Cwd == "" {
 		o.Spec.Cwd = a.Paths.Root // jobs with no directory of their own (heals) run in the node's home
 	}
