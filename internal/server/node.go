@@ -757,7 +757,8 @@ func (a *NodeAgent) inventory() []RunningJob {
 			continue
 		}
 		st, ok, _ := a.Paths.ReadStatus(id)
-		if (ok && st.State.Terminal()) || (!proc.LockHeld(a.Paths.SupervisorLock(id)) && !a.preparing[id]) {
+		// A job launched a moment ago may not hold its supervisor lock yet: what this agent launched counts too.
+		if (ok && st.State.Terminal()) || (!proc.LockHeld(a.Paths.SupervisorLock(id)) && !a.preparing[id] && a.pids[id] == 0) {
 			continue
 		}
 		started := time.Now()

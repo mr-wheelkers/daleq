@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
 )
 
@@ -24,6 +25,9 @@ func TestNodeBackAfterLapseStopsTheJobItStillRuns(t *testing.T) {
 	far.SyncOnce() // launch report
 	if s, _ := d.Status(v.ID); s.State != model.Running {
 		t.Fatalf("not running: %s", s.State)
+	}
+	for i := 0; i < 200 && !proc.LockHeld(far.Paths.SupervisorLock(v.ID)); i++ {
+		time.Sleep(10 * time.Millisecond) // its supervisor is up
 	}
 
 	// The node goes quiet past its lease (a frozen daemon, a closed lid): the coordinator orphans the job.
