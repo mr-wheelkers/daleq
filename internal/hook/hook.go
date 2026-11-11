@@ -524,6 +524,7 @@ func Message(why, tool string) string {
 		"watchdogs and never blocks you: the daleq_submit MCP tool (then daleq_wait, ≤120s per call), or "+
 		"`daleq submit --wait -- <cmd>` in the foreground with a %s timeout of 600000 ms (it hands back after 9 min "+
 		"with exit 6; `daleq wait ID` resumes; with a shorter timeout, add `--max-wait 110`). "+
+		"If the project has a .daleq.toml with tasks (`daleq tasks`), `daleq run NAME` runs one. "+
 		"Servers: kind=io with ready_on. ", why, tool)
 	if tool == "PowerShell" {
 		s += "From PowerShell, prefer the MCP tools: Windows PowerShell 5.1 drops `\"` inside arguments to native " +

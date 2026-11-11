@@ -471,6 +471,45 @@ func TestPingReportsBuild(t *testing.T) {
 	}
 }
 
+func TestToolUpgradeRerunsAFinishedSuccess(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("needs git")
+	}
+	d := newDaemon(t, Config{})
+	repo := gitRepo(t)
+	r := model.Request{Cmd: "true", Cwd: repo, Needs: []string{"git"}}
+	a, err := d.Submit(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := waitDone(t, d, a.ID); v.State != model.Succeeded {
+		t.Fatalf("%s: %s", v.State, v.Waiting)
+	}
+	d.mu.Lock()
+	have := d.jobs[a.ID].Tools["git"]
+	d.mu.Unlock()
+	if have == "" {
+		t.Fatal("the job did not record the git version it ran with")
+	}
+	if b, _ := d.Submit(r); !b.Attached {
+		t.Fatal("same tools, same tree: should reuse")
+	}
+	d.mu.Lock()
+	d.jobs[a.ID].Tools["git"] = "0.0.1" // as if git was upgraded since
+	d.mu.Unlock()
+	c, err := d.Submit(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Attached || c.ToolsChanged != "git 0.0.1 → "+have {
+		t.Fatalf("attached=%v tools_changed=%q", c.Attached, c.ToolsChanged)
+	}
+	waitDone(t, d, c.ID)
+	if e, _ := d.Submit(r); !e.Attached || e.ID != c.ID {
+		t.Fatalf("the rerun is the new result to reuse: attached=%v id=%s", e.Attached, e.ID)
+	}
+}
+
 func TestUserKeysBelongToADirectory(t *testing.T) {
 	d := newDaemon(t, Config{})
 	a, b := t.TempDir(), t.TempDir()

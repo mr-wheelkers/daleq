@@ -45,7 +45,8 @@ type rpcResponse struct {
 
 const instructions = `daleq runs commands in the background under watchdogs and keeps their output and outcome on disk.
 Use it instead of running long or waiting commands (builds, test suites, installs, downloads, dev servers, polling,
-anything over ~1 minute) in Bash. daleq_submit returns a job id at once; daleq_wait blocks at most 120s and returns
+anything over ~1 minute) in Bash. When the project defines tasks (daleq_tasks), run those by name (task) rather
+than guessing commands. daleq_submit returns a job id at once; daleq_wait blocks at most 120s and returns
 the current state, so call it again while the state is queued/running. Pass cwd (your checkout) on every submit.
 Results survive your cooldowns: after a break, daleq_status/daleq_wait with the same id (or resubmit the same
 command: it attaches) instead of rerunning.
@@ -265,6 +266,8 @@ func tools() []any {
 				"(or after wait_sec, at most 120). Resubmitting the same command in the same unchanged tree attaches to the " +
 				"running or successfully finished job instead of rerunning it.",
 			"inputSchema": obj(map[string]any{
+				"task":      str("A task of the project's .daleq.toml (daleq_tasks lists them): runs its command with its settings, instead of cmd"),
+				"task_args": str("With task: extra arguments appended to the task's command, e.g. \"-run TestFoo\""),
 				"cmd": str("Shell command (sh -o pipefail -c; cmd /C on Windows). Runs with stdin closed and CI=true. " +
 					"A pipeline fails when any command in it fails, so `go test ./... 2>&1 | tail -30` reports go test's failure. " +
 					"No need to pipe through tail/head: the result has the last lines and daleq_logs reads the rest."),
@@ -309,6 +312,12 @@ func tools() []any {
 				"plugin":   str("Run a plugin job type instead of cmd (cmd may then be empty), e.g. \"ios\""),
 				"args":     map[string]any{"type": "object", "description": "Arguments of the plugin job"},
 			}),
+		},
+		map[string]any{
+			"name": "daleq_tasks",
+			"description": "The project's named tasks from .daleq.toml (build, test, serve…) with their commands and settings. " +
+				"Prefer running one (daleq_submit with task) over guessing the command.",
+			"inputSchema": obj(map[string]any{"cwd": str("Absolute directory in the project (default: the project directory)")}),
 		},
 		map[string]any{
 			"name":        "daleq_wait",
@@ -398,11 +407,13 @@ type summary struct {
 	Outputs      map[string]model.Output `json:"outputs,omitempty"`
 	After        []string                `json:"after,omitempty"`
 	Result       json.RawMessage         `json:"result,omitempty"`
-	ProjectEnv   []string                `json:"project_env,omitempty"` // submit: variables set from .daleq.toml (names only)
-	Previous     string                  `json:"previous,omitempty"`    // submit ran it again: the last run of the same key, and why it was not reused
-	Highlights   []string                `json:"highlights,omitempty"`  // failed: the first failure lines above the tail, "OFFSET: line"
-	Warning      string                  `json:"warning,omitempty"`     // succeeded, yet the tail reads like a failure
-	Adjusted     []string                `json:"adjusted,omitempty"`    // submit: arguments the daemon changed (a cap)
+	Task         string                  `json:"task,omitempty"`          // submit: the .daleq.toml task it ran
+	ProjectEnv   []string                `json:"project_env,omitempty"`   // submit: variables set from .daleq.toml (names only)
+	ProjectNeeds []string                `json:"project_needs,omitempty"` // submit: tool requirements added from .daleq.toml
+	Previous     string                  `json:"previous,omitempty"`      // submit ran it again: the last run of the same key, and why it was not reused
+	Highlights   []string                `json:"highlights,omitempty"`    // failed: the first failure lines above the tail, "OFFSET: line"
+	Warning      string                  `json:"warning,omitempty"`       // succeeded, yet the tail reads like a failure
+	Adjusted     []string                `json:"adjusted,omitempty"`      // submit: arguments the daemon changed (a cap)
 	Next         string                  `json:"next,omitempty"`
 
 	// submit: those of project_env that replace a variable the submitter had, which the job would have inherited
@@ -549,6 +560,8 @@ func previousRun(cl client.Client, v model.View, force bool) string {
 		why = "cwd is not a git tree, so its source can't be compared"
 	case prev.Fingerprint != v.Fingerprint:
 		why = "the source changed since"
+	case v.ToolsChanged != "":
+		why = "tools changed since: " + v.ToolsChanged
 	default:
 		why = "it is older than reuse_hours"
 	}
@@ -641,6 +654,7 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		server.LeaseRequest
 		Renew    string `json:"renew"`
 		LeaseRef string `json:"lease"`
+		TaskArgs string `json:"task_args"`
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &a); err != nil {
@@ -669,6 +683,16 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 			}
 			r.Env = env
 		}
+		switch {
+		case r.Task != "" && r.Cmd != "":
+			return "", fmt.Errorf("pass either task or cmd (extra arguments for a task go in task_args)")
+		case r.Task != "":
+			r.Cmd = a.TaskArgs // project.Apply appends it to the task's command
+		case a.TaskArgs != "":
+			return "", fmt.Errorf("task_args needs task")
+		case r.Cmd == "" && r.Plugin == "":
+			return "", fmt.Errorf("cmd or task is required")
+		}
 		applied, err := project.Apply(&r)
 		if err != nil {
 			return "", err // don't run without the environment the project asked for
@@ -692,6 +716,8 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		}
 		return jobTextWith(cl, v, func(s *summary) {
 			s.ProjectEnv = applied.Env
+			s.ProjectNeeds = applied.Needs
+			s.Task = applied.Task
 			if !v.Attached && a.TimeoutSec > 0 && v.Request.TimeoutSec != a.TimeoutSec {
 				s.Adjusted = append(s.Adjusted, fmt.Sprintf("timeout_sec %d is over the daemon's cap: the job runs with %d", a.TimeoutSec, v.Request.TimeoutSec))
 			}
@@ -700,6 +726,20 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 				s.Previous = previousRun(cl, v, r.Force)
 			}
 		})
+	case "daleq_tasks":
+		dir := a.Cwd
+		if dir == "" {
+			dir, _ = os.Getwd()
+		}
+		tasks, err := project.Tasks(dir)
+		if err != nil {
+			return "", err
+		}
+		if len(tasks) == 0 {
+			return "no tasks in " + project.File + " here: submit commands with cmd", nil
+		}
+		out, _ := json.MarshalIndent(tasks, "", " ")
+		return string(out), nil
 	case "daleq_wait":
 		res, err := cl.Call(server.Request{Op: server.OpWait, Ref: a.Ref, MaxWaitSec: bounded(a.MaxSeconds, 60), UntilReady: a.UntilReady})
 		if err != nil {

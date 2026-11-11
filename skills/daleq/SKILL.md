@@ -104,6 +104,13 @@ daleq keeps the machine from idle-sleeping while builds and tests are queued or 
 `io` jobs without outputs don't count: pass `keep_awake: true` if one must survive the user walking away, and
 `keep_awake: false` for a long job that should not hold a laptop awake. It cannot stop a closed lid.
 
+**Tasks.** When the project defines tasks (`daleq_tasks`, or `daleq tasks`), run them by name instead of guessing
+the command: `daleq_submit {"task": "test", "task_args": "-run TestFoo"}`, or `daleq run test -- -run TestFoo`. A
+task brings its own directory, timeout, weight, `fail_on`/`ready_on`, env and needs. `[requires]` (e.g.
+`go = ">=1.23"`) holds for every task and for commands that run that tool; a missing or too old tool fails the job at
+once with what to install (`project_needs` names what it added). A success is reused only while the tools it ran with
+keep their versions: after an upgrade, `previous` says `tools changed since: go 1.23.1 → 1.23.2`.
+
 ## On Windows
 
 daleq does not paper over cmd.exe and PowerShell; write commands for the shell that will run them.

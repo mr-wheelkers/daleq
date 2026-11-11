@@ -180,7 +180,7 @@ func TestMCPFlow(t *testing.T) {
 		t.Fatalf("%v", init)
 	}
 	tools := s.call("tools/list", nil)["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 9 { // submit, wait, status, fetch, cancel, logs, lease, release, list
+	if len(tools) != 10 { // submit, tasks, wait, status, fetch, cancel, logs, lease, release, list
 		t.Fatalf("%d tools", len(tools))
 	}
 	dir := t.TempDir() // a git work tree, so a finished success can be reused
@@ -322,6 +322,31 @@ func TestSubmitAppliesProjectConfig(t *testing.T) {
 	}
 	if out, isErr := s.tool("daleq_submit", map[string]any{"cmd": "true", "cwd": dir}); !isErr {
 		t.Fatalf("a broken config must stop the submit: %v", out)
+	}
+}
+
+func TestTasksOverMCP(t *testing.T) {
+	cl := startDaemon(t)
+	s := newSession(t, cl)
+	dir := t.TempDir()
+	toml := "[tasks.hello]\ncmd = \"echo hello\"\ndescription = \"says hello\"\n"
+	if err := os.WriteFile(filepath.Join(dir, ".daleq.toml"), []byte(toml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := s.call("tools/call", map[string]any{"name": "daleq_tasks", "arguments": map[string]any{"cwd": dir}})["result"].(map[string]any)
+	text := res["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, `"name": "hello"`) || !strings.Contains(text, "says hello") {
+		t.Fatalf("daleq_tasks: %s", text)
+	}
+	out, isErr := s.tool("daleq_submit", map[string]any{"task": "hello", "task_args": "world", "cwd": dir, "wait_sec": 10, "key": "-"})
+	if isErr || out["state"] != "succeeded" || out["task"] != "hello" || !strings.Contains(out["tail"].(string), "hello world") {
+		t.Fatalf("%v", out)
+	}
+	if out, isErr := s.tool("daleq_submit", map[string]any{"task": "hello", "cmd": "echo x", "cwd": dir}); !isErr {
+		t.Fatalf("task and cmd together must be refused: %v", out)
+	}
+	if out, isErr := s.tool("daleq_submit", map[string]any{"task": "nope", "cwd": dir}); !isErr {
+		t.Fatalf("an unknown task must be refused: %v", out)
 	}
 }
 

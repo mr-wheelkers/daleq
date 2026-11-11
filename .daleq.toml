@@ -1,0 +1,20 @@
+# daleq's own tasks: `daleq tasks`, `daleq run test`.
+[requires]
+go = ">=1.22"
+
+[tasks.test]
+cmd = "go test -count=1 ./..."
+description = "all tests"
+weight = 6
+timeout = 1500
+
+[tasks.race]
+cmd = "go vet ./... && go test -race -count=1 ./..."
+description = "vet and all tests with the race detector (needs cgo)"
+weight = 6
+timeout = 1800
+
+[tasks.cross]
+cmd = "GOOS=windows go vet ./... && GOOS=linux go vet ./... && GOOS=darwin go vet ./..."
+description = "vet for every supported OS"
+weight = 3

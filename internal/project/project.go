@@ -1,5 +1,5 @@
 // Package project applies a repository's .daleq.toml to a job before it is submitted: the environment its commands
-// need and the submit options it usually wants. It runs in the client, so the daemon sees an ordinary request and
+// need, the tools they require, its named tasks and the submit options it usually wants. It runs in the client, so the daemon sees an ordinary request and
 // reuse keeps working on the expanded values.
 package project
 
@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/mr-wheelkers/daleq/internal/capability"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/tomlite"
@@ -31,7 +32,29 @@ const (
 type Applied struct {
 	Env       []string // names of the variables it set, sorted (never values)
 	Overrides []string // those of Env already set in the submitter's environment, which the job would have inherited
+	Needs     []string // the tool requirements it added ([requires] and the task's needs)
+	Task      string   // the task it ran, when the request named one
 	Pinned    bool     // it pinned the job to this machine, because a value only makes sense here
+}
+
+// Task is a named command of the project: `daleq run NAME`, or task over MCP.
+type Task struct {
+	Name        string   `json:"name"`
+	Cmd         string   `json:"cmd"`
+	Dir         string   `json:"dir,omitempty"` // relative to the checkout's root (default: the root)
+	Description string   `json:"description,omitempty"`
+	Kind        string   `json:"kind,omitempty"`
+	Weight      int      `json:"weight,omitempty"`
+	Timeout     int      `json:"timeout,omitempty"`
+	IdleTimeout *int     `json:"idle_timeout,omitempty"`
+	FailOn      string   `json:"fail_on,omitempty"`
+	ReadyOn     string   `json:"ready_on,omitempty"`
+	Needs       []string `json:"needs,omitempty"`
+	Locks       []string `json:"locks,omitempty"`
+	Outputs     []string `json:"outputs,omitempty"`
+
+	env   map[string]variable
+	local bool // something in it came from the machine's own file
 }
 
 type variable struct {
@@ -41,6 +64,8 @@ type variable struct {
 
 type config struct {
 	env         map[string]variable
+	requires    map[string]string // tool → need, e.g. go → "go>=1.23"
+	tasks       map[string]*Task
 	kind        model.Kind
 	weight      int
 	timeout     int
@@ -49,28 +74,143 @@ type config struct {
 	privileged  []string // variables the local file set that a committed file may not (see refused)
 }
 
-// Apply fills r from the project config of r.Cwd. What the request sets itself always wins.
-func Apply(r *model.Request) (Applied, error) {
-	var out Applied
-	dir, err := filepath.Abs(r.Cwd)
+// load reads the project config of the checkout holding dir. root is "" when there is none.
+func load(dir string) (cfg *config, root string, err error) {
+	dir, err = filepath.Abs(dir)
 	if err != nil {
-		return out, nil
+		return nil, "", nil
 	}
 	root, main := locate(dir)
 	if root == "" {
-		return out, nil
+		return nil, "", nil
 	}
-	cfg := config{env: map[string]variable{}}
+	cfg = &config{env: map[string]variable{}, requires: map[string]string{}, tasks: map[string]*Task{}}
 	if err := cfg.read(filepath.Join(root, File), root, main, false); err != nil {
-		return out, err
+		return nil, root, err
 	}
 	localPath := filepath.Join(main, LocalFile)
 	if err := cfg.read(localPath, root, main, true); err != nil {
-		return out, err
+		return nil, root, err
 	}
 	if len(cfg.privileged) > 0 {
 		if err := ownedByUser(localPath, main, cfg.privileged); err != nil {
-			return out, err
+			return nil, root, err
+		}
+	}
+	for name, t := range cfg.tasks {
+		if t.Cmd == "" {
+			return nil, root, fmt.Errorf("%s: task %s has no cmd", File, name)
+		}
+	}
+	return cfg, root, nil
+}
+
+// Tasks lists the project's tasks for the checkout holding dir, sorted by name.
+func Tasks(dir string) ([]Task, error) {
+	cfg, _, err := load(dir)
+	if cfg == nil {
+		return nil, err
+	}
+	out := make([]Task, 0, len(cfg.tasks))
+	for _, t := range cfg.tasks {
+		out = append(out, *t)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// Apply fills r from the project config of r.Cwd. What the request sets itself always wins. When r names a Task,
+// the task's command (with r.Cmd appended as extra arguments) runs in the task's directory.
+func Apply(r *model.Request) (Applied, error) {
+	var out Applied
+	cfg, root, err := load(r.Cwd)
+	if err != nil {
+		return out, err
+	}
+	if cfg == nil {
+		if r.Task != "" {
+			return out, fmt.Errorf("task %s: no %s here (%s)", r.Task, File, r.Cwd)
+		}
+		return out, nil
+	}
+	local := false
+	own := capability.NeedNames(r.Needs) // the request's own needs win over the project's, tool by tool
+	if r.Task != "" {
+		t, ok := cfg.tasks[r.Task]
+		if !ok {
+			return out, fmt.Errorf("no task %q in %s (%s)", r.Task, File, taskNames(cfg))
+		}
+		out.Task = t.Name
+		local = local || t.local
+		if r.Cmd != "" {
+			r.Cmd = t.Cmd + " " + r.Cmd
+		} else {
+			r.Cmd = t.Cmd
+		}
+		r.Cwd = filepath.Join(root, filepath.FromSlash(t.Dir))
+		if r.Label == "" {
+			r.Label = t.Name
+		}
+		if r.Kind == "" {
+			r.Kind = model.Kind(t.Kind)
+		}
+		if r.Weight == 0 {
+			r.Weight = t.Weight
+		}
+		if r.TimeoutSec == 0 {
+			r.TimeoutSec = t.Timeout
+		}
+		if r.IdleTimeoutSec == nil {
+			r.IdleTimeoutSec = t.IdleTimeout
+		}
+		if r.FailOn == "" {
+			r.FailOn = t.FailOn
+		}
+		if r.ReadyOn == "" {
+			r.ReadyOn = t.ReadyOn
+		}
+		if len(r.Outputs) == 0 {
+			r.Outputs = t.Outputs
+		}
+		for _, l := range t.Locks {
+			if !hasLock(r.Locks, l) {
+				r.Locks = append(r.Locks, model.Lock{Name: l})
+			}
+		}
+		names := make([]string, 0, len(t.env))
+		for k := range t.env {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		for _, k := range names {
+			if _, set := r.Env[k]; set {
+				continue
+			}
+			if r.Env == nil {
+				r.Env = map[string]string{}
+			}
+			r.Env[k] = t.env[k].value
+			out.Env = append(out.Env, k)
+			if _, inherited := os.LookupEnv(k); inherited {
+				out.Overrides = append(out.Overrides, k)
+			}
+			local = local || t.env[k].local
+		}
+		for _, n := range t.Needs {
+			out.Needs = addNeed(r, own, n, out.Needs)
+		}
+	}
+	// [requires] holds for the project's tasks, and for a command that runs one of those tools itself (go test,
+	// python3 -m pytest, cd web && npm test): `git status` or a poll need not wait for python.
+	tools := make([]string, 0, len(cfg.requires))
+	for k := range cfg.requires {
+		tools = append(tools, k)
+	}
+	sort.Strings(tools)
+	programs := Programs(r.Cmd)
+	for _, k := range tools {
+		if r.Task != "" || programs[k] {
+			out.Needs = addNeed(r, own, cfg.requires[k], out.Needs)
 		}
 	}
 
@@ -90,7 +230,6 @@ func Apply(r *model.Request) (Applied, error) {
 		r.KeepAwake = cfg.keepAwake
 	}
 
-	local := false
 	for k, v := range cfg.env {
 		if _, set := r.Env[k]; set {
 			continue
@@ -113,6 +252,86 @@ func Apply(r *model.Request) (Applied, error) {
 		out.Pinned = true
 	}
 	return out, nil
+}
+
+// addNeed adds a need to r unless the request itself (own) asks for that tool: what the request says wins.
+func addNeed(r *model.Request, own []string, need string, added []string) []string {
+	n, err := capability.ParseNeed(need)
+	if err != nil {
+		return added // checked when the file was read
+	}
+	for _, name := range own {
+		if name == n.Name {
+			return added
+		}
+	}
+	for _, have := range r.Needs {
+		if have == need {
+			return added
+		}
+	}
+	r.Needs = append(r.Needs, need)
+	return append(added, need)
+}
+
+// programAlias maps the names commands use to catalog names.
+var programAlias = map[string]string{"python": "python3", "py": "python3", "npm": "node", "npx": "node",
+	"gofmt": "go", "javac": "java", "xcodebuild": "xcode", "xcrun": "xcode"}
+
+var shellSplit = regexp.MustCompile(`&&|\|\||[;|&()\n]`)
+
+// Programs returns the catalog names of the programs a shell command runs at the start of each of its simple
+// commands: "cd web && npm test" → node; "FOO=1 python -m pytest" → python3. A rough reading, never a parser.
+func Programs(cmd string) map[string]bool {
+	out := map[string]bool{}
+	cmd = quoted.ReplaceAllString(cmd, `""`) // what sh -c '…' or docker run … '…' runs is not this machine's program
+	for _, part := range shellSplit.Split(cmd, -1) {
+		for _, w := range strings.Fields(part) {
+			if strings.Contains(w, "=") && !strings.HasPrefix(w, "=") { // VAR=value before the program
+				continue
+			}
+			if w == "exec" || w == "time" || w == "env" || w == "sudo" || w == "command" {
+				continue
+			}
+			name := strings.ToLower(filepath.Base(strings.Trim(w, `"'`)))
+			name = strings.TrimSuffix(strings.TrimSuffix(name, ".exe"), ".cmd")
+			if a, ok := programAlias[name]; ok {
+				name = a
+			}
+			if m := pyVer.FindStringSubmatch(name); m != nil { // python3.12
+				name = "python3"
+			}
+			out[name] = true
+			break
+		}
+	}
+	return out
+}
+
+var (
+	pyVer  = regexp.MustCompile(`^python3\.\d+$`)
+	quoted = regexp.MustCompile(`'[^']*'|"(?:[^"\\]|\\.)*"`)
+)
+
+func hasLock(locks []model.Lock, name string) bool {
+	for _, l := range locks {
+		if l.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func taskNames(c *config) string {
+	if len(c.tasks) == 0 {
+		return "it has none"
+	}
+	names := make([]string, 0, len(c.tasks))
+	for n := range c.tasks {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return "tasks: " + strings.Join(names, ", ")
 }
 
 // locate finds the checkout holding dir and its main checkout (the same directory unless dir is in a linked
@@ -158,7 +377,11 @@ func mainCheckout(root string) string {
 	return filepath.Dir(common)
 }
 
-var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+var (
+	envName  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	taskName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	bareVer  = regexp.MustCompile(`^[0-9][0-9.]*$`)
+)
 
 func (c *config) read(path, root, main string, local bool) error {
 	data, err := os.ReadFile(path)
@@ -186,6 +409,21 @@ func (c *config) read(path, root, main string, local bool) error {
 }
 
 func (c *config) set(key string, v tomlite.Value, root, main string, local bool) error {
+	if rest, ok := strings.CutPrefix(key, "tasks."); ok {
+		return c.setTask(rest, v, root, main, local)
+	}
+	if tool, ok := strings.CutPrefix(key, "requires."); ok {
+		if _, known := capability.Lookup(tool); !known {
+			return fmt.Errorf("%s: daleq can only check the tools in its catalog (%s); "+
+				"name others in a task's needs, matched against node tags", key, strings.Join(capability.Names(), ", "))
+		}
+		need, err := requirement(tool, v)
+		if err != nil {
+			return fmt.Errorf("%s: %v", key, err)
+		}
+		c.requires[tool] = need
+		return nil
+	}
 	if name, ok := strings.CutPrefix(key, "env."); ok {
 		if !envName.MatchString(name) {
 			return fmt.Errorf("%q is not a variable name", name)
@@ -245,7 +483,7 @@ func (c *config) set(key string, v tomlite.Value, root, main string, local bool)
 		}
 		c.keepAwake = &b
 	default:
-		return fmt.Errorf("unknown key %s (expected [env] variables or defaults.kind, weight, timeout, idle_timeout, keep_awake)", key)
+		return fmt.Errorf("unknown key %s (expected [env], [requires], [tasks.NAME] or defaults.kind, weight, timeout, idle_timeout, keep_awake)", key)
 	}
 	return nil
 }
@@ -281,4 +519,147 @@ func expand(s, root, main string) (value string, machine bool, err error) {
 		return "", false, fmt.Errorf("only {{root}} and {{main}} can be used in %q", s)
 	}
 	return strings.NewReplacer("{{root}}", root, "{{main}}", main).Replace(s), machine, nil
+}
+
+// requirement turns `go = ">=1.23"` into the need "go>=1.23". A bare version means that version line ("3.12" is
+// any 3.12.x), and "" means any version.
+func requirement(tool string, v tomlite.Value) (string, error) {
+	s, ok := v.String()
+	if !ok {
+		return "", fmt.Errorf("must be a string, e.g. \">=1.23\" or \"\" for any version")
+	}
+	s = strings.TrimSpace(s)
+	switch {
+	case s == "":
+		s = tool
+	case bareVer.MatchString(s):
+		s = tool + "=" + s
+	default:
+		s = tool + s
+	}
+	if _, err := capability.ParseNeed(s); err != nil {
+		return "", err
+	}
+	return s, nil
+}
+
+// setTask reads one key of [tasks.NAME]: "NAME.field" or "NAME.env.VAR".
+func (c *config) setTask(rest string, v tomlite.Value, root, main string, local bool) error {
+	name, field, ok := strings.Cut(rest, ".")
+	if !ok || !taskName.MatchString(name) {
+		return fmt.Errorf("tasks.%s: use [tasks.NAME] with a name of letters, digits, - and _", rest)
+	}
+	t := c.tasks[name]
+	if t == nil {
+		t = &Task{Name: name, env: map[string]variable{}}
+		c.tasks[name] = t
+	}
+	t.local = t.local || local
+	key := "tasks." + rest
+	str := func() (string, error) {
+		s, ok := v.String()
+		if !ok {
+			return "", fmt.Errorf("%s must be a string", key)
+		}
+		return s, nil
+	}
+	list := func() ([]string, error) {
+		l, ok := v.Strings()
+		if !ok {
+			return nil, fmt.Errorf("%s must be a string or an array of strings", key)
+		}
+		return l, nil
+	}
+	num := func(minimum int) (int, error) {
+		n, ok := v.Int()
+		if !ok || n < minimum {
+			return 0, fmt.Errorf("%s must be a whole number of at least %d", key, minimum)
+		}
+		return n, nil
+	}
+	var err error
+	if vn, ok := strings.CutPrefix(field, "env."); ok {
+		if !envName.MatchString(vn) {
+			return fmt.Errorf("%q is not a variable name", vn)
+		}
+		if why := refused(vn); why != "" {
+			if !local {
+				return fmt.Errorf("%s cannot be set by a committed %s: %s, so the repository would choose what "+
+					"every job runs. To set it on purpose, put it in %s, or pass it with the job "+
+					"(--env %s=…, or env over MCP)", vn, File, why, filepath.Join(main, LocalFile), vn)
+			}
+			c.privileged = append(c.privileged, vn)
+		}
+		s, err := str()
+		if err != nil {
+			return err
+		}
+		value, machine, err := expand(s, root, main)
+		if err != nil {
+			return fmt.Errorf("%s: %v", key, err)
+		}
+		t.env[vn] = variable{value: value, local: local || machine}
+		return nil
+	}
+	switch field {
+	case "cmd":
+		t.Cmd, err = str()
+	case "description":
+		t.Description, err = str()
+	case "dir":
+		var d string
+		if d, err = str(); err == nil {
+			d = filepath.ToSlash(filepath.Clean(filepath.FromSlash(d)))
+			if filepath.IsAbs(d) || d == ".." || strings.HasPrefix(d, "../") {
+				return fmt.Errorf("%s must be a directory inside the checkout", key)
+			}
+			if d == "." {
+				d = ""
+			}
+			t.Dir = d
+		}
+	case "kind":
+		if t.Kind, err = str(); err == nil && t.Kind != string(model.CPU) && t.Kind != string(model.IO) {
+			return fmt.Errorf("%s must be \"cpu\" or \"io\"", key)
+		}
+	case "weight":
+		t.Weight, err = num(1)
+	case "timeout":
+		t.Timeout, err = num(1)
+	case "idle_timeout":
+		var n int
+		if n, err = num(0); err == nil {
+			t.IdleTimeout = &n
+		}
+	case "fail_on", "ready_on":
+		var s string
+		if s, err = str(); err == nil {
+			if _, rerr := regexp.Compile(s); rerr != nil {
+				return fmt.Errorf("%s: %v", key, rerr)
+			}
+			if field == "fail_on" {
+				t.FailOn = s
+			} else {
+				t.ReadyOn = s
+			}
+		}
+	case "needs":
+		var l []string
+		if l, err = list(); err == nil {
+			for _, n := range l {
+				if _, perr := capability.ParseNeed(n); perr != nil {
+					return fmt.Errorf("%s: %v", key, perr)
+				}
+			}
+			t.Needs = l
+		}
+	case "locks":
+		t.Locks, err = list()
+	case "outputs":
+		t.Outputs, err = list()
+	default:
+		return fmt.Errorf("unknown key %s (a task has cmd, dir, description, kind, weight, timeout, idle_timeout, "+
+			"fail_on, ready_on, needs, locks, outputs and [tasks.%s.env])", key, name)
+	}
+	return err
 }
