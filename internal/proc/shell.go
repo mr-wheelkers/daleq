@@ -48,3 +48,22 @@ func ShellNeeds(name string) (goos, capability string) {
 	}
 	return "", ""
 }
+
+// SyntaxFamily is the shell family ("sh" or "cmd") a one-string command was written for, when it uses shell syntax and names no shell:
+// the submitter's default (sh, or cmd.exe on Windows). Without it, `python3 --version; uname -s` from a Mac could
+// land on a Windows node and reach cmd.exe, which does not split on ";". A command of plain words runs the same
+// under every shell and pins nothing.
+func SyntaxFamily(cmd string) string {
+	for _, c := range cmd {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == ' ':
+		case c == '_', c == '@', c == '+', c == '=', c == ':', c == ',', c == '.', c == '/', c == '-':
+		default:
+			if runtime.GOOS == "windows" {
+				return "cmd"
+			}
+			return "sh"
+		}
+	}
+	return ""
+}

@@ -150,9 +150,6 @@ func TestLocalOverridesAndIsReadFromTheMainCheckout(t *testing.T) {
 
 func TestBrokenConfigsAreErrors(t *testing.T) {
 	for name, text := range map[string]string{
-		"unknown key":         "[defaults]\nwieght = 2\n",
-		"unknown section":     "[task.x]\ncmd = \"y\"\n",
-		"top-level key":       "weight = 2\n",
 		"unknown placeholder": "[env]\nA = \"{{mian}}/x\"\n",
 		"not a string":        "[env]\nA = 1\n",
 		"bad name":            "[env]\n\"A B\" = \"x\"\n",
@@ -446,7 +443,6 @@ func TestBadTasksAndRequirementsStopTheSubmit(t *testing.T) {
 		"[tasks.t]\ndir = \"x\"\n",                  // no cmd
 		"[tasks.t]\ncmd = \"x\"\ndir = \"../up\"\n", // outside the checkout
 		"[tasks.t]\ncmd = \"x\"\nfail_on = \"(\"\n", // bad regex
-		"[tasks.t]\ncmd = \"x\"\nbogus = 1\n",
 		"[tasks.t]\ncmd = \"x\"\nkind = \"gpu\"\n",
 		"[requires]\ngo = \"~1.2\"\n",
 		"[requires]\ngo = 1\n",
@@ -481,5 +477,36 @@ func TestTaskEnvFollowsTheCommittedFileRules(t *testing.T) {
 	r := model.Request{Cwd: dir, Task: "x"}
 	if _, err := Apply(&r); err == nil || !strings.Contains(err.Error(), "PATH") {
 		t.Fatalf("a committed task set PATH: %v %v", r.Env, err)
+	}
+}
+
+// A key this daleq does not know is skipped with a warning: a .daleq.toml written for a newer daleq (a new table, a
+// new task field, a tool added to the catalog) must not stop an older one from running anything in the checkout.
+func TestUnknownKeysAreSkippedWithAWarning(t *testing.T) {
+	for text, want := range map[string]string{
+		"[defaults]\nwieght = 2\n":                          "defaults.wieght",
+		"[task.x]\ncmd = \"y\"\n":                           "task.x.cmd",
+		"weight = 2\n":                                      "weight",
+		"[future]\nflag = true\n[env]\nA = \"1\"\n":         "future.flag",
+		"[tasks.t]\ncmd = \"echo hi\"\nretries = 3\n":       "tasks.t.retries",
+		"[requires]\nruff = \"\"\n[tasks.t]\ncmd = \"x\"\n": "requires.ruff",
+	} {
+		dir := repo(t)
+		write(t, filepath.Join(dir, File), text)
+		r := model.Request{Cwd: dir, Cmd: "true"}
+		a, err := Apply(&r)
+		if err != nil {
+			t.Errorf("%q: %v", text, err)
+			continue
+		}
+		if len(a.Ignored) != 1 || a.Ignored[0] != File+": "+want {
+			t.Errorf("%q: ignored %v, want %s", text, a.Ignored, want)
+		}
+	}
+	dir := repo(t)
+	write(t, filepath.Join(dir, File), "[tasks.t]\ncmd = \"echo hi\"\nretries = 3\n")
+	r := model.Request{Cwd: dir, Task: "t"}
+	if _, err := Apply(&r); err != nil || r.Cmd != "echo hi" {
+		t.Fatalf("a task with a newer field still runs: %v %q", err, r.Cmd)
 	}
 }

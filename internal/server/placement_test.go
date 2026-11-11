@@ -13,6 +13,8 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/blob"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/snapshot"
+	"github.com/mr-wheelkers/daleq/internal/store"
+	"github.com/mr-wheelkers/daleq/internal/supervisor"
 )
 
 // twoNodes is a coordinator without a node of its own and two own-home nodes with the given infos, syncing.
@@ -287,3 +289,73 @@ func TestGitAccessLearnedSteersSnapshots(t *testing.T) {
 }
 
 const fits_ = fits
+
+// A job runs with the submitter's PATH only on the submitter's machine: elsewhere that PATH names tools that are not
+// there (a Windows PATH on a Mac), so the node's own applies.
+func TestSubmitterPathStaysOnItsMachine(t *testing.T) {
+	d, _ := coordinatorOnly(t, Config{})
+	a := ownHomeNode(t, d, "far")
+	a.Info.Hostname, a.Info.OS = "far-host", "linux"
+	a.Launch = func(store.Paths, string) (int, error) { return 1, nil }
+	path := func(id, host, goos string) string {
+		a.start(StartOrder{ID: id, Spec: supervisor.Spec{Cmd: "true", Path: "/submitter/bin"}, OriginHost: host, OriginOS: goos})
+		var spec supervisor.Spec
+		if err := store.ReadJSON(a.Paths.Spec(id), &spec); err != nil {
+			t.Fatal(err)
+		}
+		return spec.Path
+	}
+	if p := path("j1", "mac", "darwin"); p != "" {
+		t.Fatalf("another machine's PATH reached the node: %q", p)
+	}
+	if p := path("j2", "far-host", "windows"); p != "" {
+		t.Fatalf("WSL's Windows host is another machine: %q", p)
+	}
+	if p := path("j3", "far-host.lan", "linux"); p != "/submitter/bin" {
+		t.Fatalf("the submitter's own machine lost its PATH: %q", p)
+	}
+}
+
+// A submit forwarded by another node is not probed with its PATH on the coordinator: that would find none of the
+// tools the cluster's nodes report, and refuse the job as needing an install.
+func TestRemoteSubmitIsNotProbedWithItsPath(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("needs git")
+	}
+	d := newDaemon(t, Config{})
+	r := req(t, "true")
+	r.Origin, r.Path, r.Needs = "win", t.TempDir(), []string{"git"} // a PATH with nothing in it
+	if _, err := d.Submit(r); err != nil {
+		t.Fatalf("refused on the submitter's PATH: %v", err)
+	}
+}
+
+// A one-string command written for sh does not land where cmd.exe would run it, nor the reverse.
+func TestShellFamilyKeepsCommandsOnTheirShell(t *testing.T) {
+	win := linuxNode("w", 4, nil)
+	win.OS = "windows"
+	d, _, _ := twoNodes(t, linuxNode("l", 4, nil), win)
+	for fam, want := range map[string]string{"sh": "l", "cmd": "w"} {
+		for i := 0; i < 3; i++ { // the least loaded node would otherwise alternate
+			r := req(t, "echo a; echo b")
+			r.ShellFamily = fam
+			v, err := d.Submit(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v = waitDone(t, d, v.ID); v.Node != want {
+				t.Fatalf("%s command ran on %s", fam, v.Node)
+			}
+		}
+	}
+	r := req(t, "echo a; echo b")
+	r.ShellFamily, r.Node = "sh", "w"
+	if _, err := d.Submit(r); err == nil || !strings.Contains(err.Error(), "written for sh") {
+		t.Fatalf("sh command pinned to a Windows node: %v", err)
+	}
+	r = req(t, "echo a; echo b")
+	r.ShellFamily, r.Shell = "sh", "sh" // a named shell decides by itself
+	if _, err := d.Submit(r); err != nil {
+		t.Fatal(err)
+	}
+}

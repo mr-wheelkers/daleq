@@ -63,7 +63,17 @@ func objectBytes(ctx context.Context, root string) int64 {
 }
 
 func git(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
-	c := proc.Hidden(exec.CommandContext(ctx, "git", append([]string{"-C", dir, "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"}, args...)...))
+	return gitWith(ctx, dir, env, []string{"-c", "core.autocrlf=false", "-c", "core.safecrlf=false"}, args...)
+}
+
+// gitOwnEol runs git with the repository's own end-of-line settings (core.autocrlf, .gitattributes), the way the
+// user's own git add would: a CRLF work tree of an autocrlf=true clone then stages as the LF it commits.
+func gitOwnEol(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
+	return gitWith(ctx, dir, env, []string{"-c", "core.safecrlf=false"}, args...)
+}
+
+func gitWith(ctx context.Context, dir string, env, opts []string, args ...string) ([]byte, error) {
+	c := proc.Hidden(exec.CommandContext(ctx, "git", append(append([]string{"-C", dir}, opts...), args...)...))
 	c.Env = env
 	var stderr bytes.Buffer
 	c.Stderr = &stderr
@@ -154,7 +164,7 @@ func Take(dir string, store blob.Store) (*model.Snapshot, error) {
 	if _, err := git(ctx, root, ienv, "read-tree", "HEAD"); err != nil {
 		return nil, err
 	}
-	if _, err := git(ctx, root, ienv, "add", "-A", "--", "."); err != nil {
+	if _, err := gitOwnEol(ctx, root, ienv, "add", "-A", "--", "."); err != nil {
 		return nil, err
 	}
 	patch, err := git(ctx, root, ienv, "diff", "--cached", "--binary", "--no-ext-diff", "--no-color", "--full-index", "HEAD")

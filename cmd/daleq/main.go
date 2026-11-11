@@ -338,6 +338,7 @@ func serveCoordinator(paths store.Paths, cfg server.Config, ccfg cluster.Config,
 		if _, port, err := net.SplitHostPort(ccfg.Listen); err == nil {
 			d.ClusterPort = port
 		}
+		d.ClusterAddr = ccfg.Coordinator
 	}
 	d.AdoptLock(release)
 	if err := paths.PrepareSocket(); err != nil {
@@ -611,6 +612,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	if err != nil {
 		return 64, usageError{err.Error()} // don't run without the environment the project asked for
 	}
+	r.ShellFamily = shellFamily(r)
 	if applied.Task != "" && !*quieter {
 		fmt.Fprintf(stderr, "daleq: task %s: %s\n", applied.Task, r.Cmd)
 	}
@@ -626,6 +628,22 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	}
 	if len(applied.Needs) > 0 && !*quieter {
 		fmt.Fprintln(stderr, "daleq: project requires: "+strings.Join(applied.Needs, ", "))
+	}
+	for _, in := range r.Inputs {
+		if *quieter {
+			break
+		}
+		where := "into its checkout on whichever machine runs it"
+		if r.Here || !cl.Cluster {
+			where = "into " + filepath.Join(r.Cwd, filepath.FromSlash(in.As)) + " (your work tree: give the input a DIR to keep it apart)"
+		} else {
+			where = "into " + filepath.Join(r.Cwd, filepath.FromSlash(in.As)) + " if it runs on this machine, else " + where
+		}
+		fmt.Fprintf(stderr, "daleq: input %s:%s unpacks %s\n", in.Job, in.Name, where)
+	}
+	if len(applied.Ignored) > 0 {
+		fmt.Fprintln(stderr, "daleq: warning: skipped keys this daleq does not know (a newer daleq, or a typo): "+
+			strings.Join(applied.Ignored, ", "))
 	}
 	if r.Session == "" {
 		r.Session = client.SessionID()
@@ -1266,7 +1284,13 @@ func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <
 			return
 		}
 		lastSearch = time.Now()
-		for _, peer := range cluster.LoadPeers(paths) {
+		// The address this node joined with first: a peer name (a .local hostname, another node's address) may
+		// reach the same coordinator for now, but resolve badly later.
+		candidates := cluster.LoadPeers(paths)
+		if ccfg.Joined != "" {
+			candidates = append([]string{ccfg.Joined}, candidates...)
+		}
+		for _, peer := range candidates {
 			if peer == remote.Addr() {
 				continue
 			}

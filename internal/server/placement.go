@@ -141,6 +141,10 @@ func (d *Daemon) staticFit(n *nodeLoad, r model.Request) (fitKind, string) {
 	if r.OS != "" && info.OS != "" && info.OS != r.OS {
 		return never, fmt.Sprintf("%s is %s, the job needs %s", n.id, info.OS, r.OS)
 	}
+	if fam := r.ShellFamily; fam != "" && r.Shell == "" && info.OS != "" && fam != defaultShellFamily(info.OS) {
+		return never, fmt.Sprintf("%s would run it with %s, and the command is written for %s (add --shell or --os, or "+
+			"write it for both)", n.id, defaultShellName(info.OS), fam)
+	}
 	if r.Arch != "" && info.Arch != "" && info.Arch != r.Arch {
 		return never, fmt.Sprintf("%s is %s, the job needs %s", n.id, info.Arch, r.Arch)
 	}
@@ -476,4 +480,19 @@ func (d *Daemon) originHostLocked(origin string) string {
 		return n.info.Hostname
 	}
 	return ""
+}
+
+// defaultShellFamily is the family of a node's default shell: cmd.exe on Windows, sh elsewhere.
+func defaultShellFamily(goos string) string {
+	if goos == "windows" {
+		return "cmd"
+	}
+	return "sh"
+}
+
+func defaultShellName(goos string) string {
+	if goos == "windows" {
+		return "cmd.exe"
+	}
+	return "sh"
 }

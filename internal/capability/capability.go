@@ -60,6 +60,8 @@ var Catalog = []Entry{
 	{Name: "powershell", Detect: []string{"powershell", "-NoLogo", "-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"},
 		Version: `(\d+(?:\.\d+)+)`, OS: []string{"windows"}},
 	{Name: "bash", Detect: []string{"bash", "--version"}, Version: `version (\d+(?:\.\d+)+)`},
+	{Name: "cc", Detect: []string{"gcc", "--version"}, Version: `(\d+\.\d+(?:\.\d+)?)`,
+		Note: "a C compiler for cgo (go test -race): gcc, or Apple's clang behind gcc on macOS (xcode-select --install)"},
 	{Name: "pwsh", Detect: []string{"pwsh", "-NoLogo", "-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"},
 		Version: `(\d+(?:\.\d+)+)`},
 	// Access: what this machine can reach or sign with. Only presence is detected, locally (no network), and no

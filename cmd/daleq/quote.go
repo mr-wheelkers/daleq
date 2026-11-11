@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+
+	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/proc"
 )
 
 // Several arguments after -- are a program and its arguments, which reach the program as typed. They are joined
@@ -146,4 +149,13 @@ func quoteCmd(a string) (string, error) {
 	}
 	n := len(a) - len(strings.TrimRight(a, `\`))
 	return `"` + a + strings.Repeat(`\`, n) + `"`, nil
+}
+
+// shellFamily is the shell family a one-string command was written for, when nothing else says where it runs: see
+// model.Request.ShellFamily. Several arguments are quoted for a shell already (commandFor), and pinned by it.
+func shellFamily(r model.Request) string {
+	if r.Shell != "" || r.OS != "" || r.Node != "" || r.Plugin != "" {
+		return ""
+	}
+	return proc.SyntaxFamily(r.Cmd)
 }
