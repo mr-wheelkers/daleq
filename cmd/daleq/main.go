@@ -123,6 +123,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
+	if args[0] != "supervise" && args[0] != "serve" {
+		// Windows: an older daleq's home in %LOCALAPPDATA% moves out of AppData (see store/home.go). The daemon and
+		// supervisors get DALEQ_HOME from whoever started them, so the move happens in a client, before it starts one.
+		if from, to, err := store.MigrateLegacyHome(); err != nil {
+			fmt.Fprintf(stderr, "daleq: %v (keeping the old home for now)\n", err)
+		} else if from != "" {
+			fmt.Fprintf(stderr, "daleq: moved daleq's home from %s to %s, out of AppData, where processes started by "+
+				"packaged apps such as the Claude desktop app cannot use it\n", from, to)
+		}
+	}
 	paths := store.Paths{Root: store.DefaultRoot()}
 	cl, cerr := client.ForHome(paths, true)
 	if cerr != nil {
@@ -311,7 +321,7 @@ func serveCoordinator(paths store.Paths, cfg server.Config, ccfg cluster.Config,
 	}
 	l, err := d.Serve(paths.Socket())
 	if err != nil {
-		return false, 4, err
+		return false, 4, paths.ExplainSocketError(err)
 	}
 	var hl net.Listener
 	if inCluster {
@@ -1124,7 +1134,7 @@ func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <
 	}
 	l, err := server.ServeNodeSocket(paths.Socket(), ccfg.Coordinator)
 	if err != nil {
-		return false, 4, err
+		return false, 4, paths.ExplainSocketError(err)
 	}
 	remote := client.NewRemote(ccfg.Coordinator, tlsCfg)
 	coord := client.Coordinator{Client: client.Client{Paths: paths, Remote: remote}}

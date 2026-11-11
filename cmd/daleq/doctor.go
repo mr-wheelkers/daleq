@@ -27,7 +27,10 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 
 	ok("daleq %s", server.VersionLine(server.Version, model.SchemaVersion, server.Build()))
 	if p, err := exec.LookPath("daleq"); err != nil {
-		bad("daleq is not on PATH: the MCP server and the hook call `daleq` (scripts/install.sh, then add ~/.local/bin to PATH)")
+		bad("daleq is not on PATH: Claude Code starts the MCP server as `daleq mcp` and the hook calls `daleq`; without " +
+			"it, /mcp shows daleq as failed (CONNECTION_CLOSED) and no daleq tools appear. Install it on PATH " +
+			"(scripts/install.sh, then add ~/.local/bin to PATH; on Windows a folder in your user PATH), then " +
+			"restart Claude Code, or quit and reopen the Claude desktop app, which reads PATH only when it starts")
 	} else {
 		ok("on PATH: %s", p)
 	}
@@ -36,7 +39,27 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 		bad("home %s: %v", root, err)
 		return 1, nil
 	}
-	ok("home %s", root)
+	v, virt := store.Virtualized(root)
+	if virt {
+		bad("home: %v. Set DALEQ_HOME to a folder outside AppData, for example %s", v, store.SuggestedHome())
+	} else {
+		ok("home %s", root)
+	}
+	if legacy := store.LegacyHome(); legacy == "" || os.Getenv("DALEQ_HOME") != "" {
+		// an explicit home, or an OS where it never moved
+	} else if legacy == root {
+		warn("daleq's home is still in the old place, %s, under AppData (the Claude desktop app cannot reach its daemon): "+
+			"it moves to %s once no daemon or job runs in it", legacy, store.SuggestedHome())
+	} else if lv, lvirt := store.Virtualized(legacy); lvirt {
+		warn("%s is a leftover of an older daleq started by %s (really %s); it is not used, and can be deleted",
+			legacy, lv.Package, lv.Backing)
+	} else if store.LegacyLauncherOnly() {
+		warn("the service still starts from an older daleq's launcher in %s: run `daleq service install` again", legacy)
+	}
+	if dir, under := cl.Paths.SocketInAppData(); under && !virt {
+		warn("socket %s is under %s: processes started by a packaged app (the Claude desktop app) cannot use a unix "+
+			"socket there; set DALEQ_HOME outside AppData, for example %s", cl.Paths.Socket(), dir, store.SuggestedHome())
+	}
 	if sock := cl.Paths.Socket(); len(sock) > store.MaxSocketPath {
 		bad("DALEQ_SOCKET is %d bytes, over the ~104 unix limit: set a shorter path (%s)", len(sock), sock)
 	} else if cl.Paths.SocketIsFallback() {
