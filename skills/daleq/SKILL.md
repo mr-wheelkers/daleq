@@ -11,7 +11,7 @@ clock, and keeps every job's output and outcome on disk, so a rate-limit pause o
 
 **Do not** run these directly in Bash: anything that may take more than a minute, never ends on its own (dev
 servers, watchers, `tail -f`), or waits for something (`sleep`, `while/until` loops, `gh run watch`). Do not use
-Bash `run_in_background` for them either. A hook turns most of these away and points here.
+Bash `run_in_background` for them either. A hook turns most of these away (in Bash and PowerShell) and points here.
 
 ## With the MCP tools (preferred)
 
@@ -84,6 +84,11 @@ A `.daleq.toml` in the repository root sets `[env]` and `[defaults]` (`kind`, `w
 every job, so don't retype them: submit reports what it set (`project_env`, or `daleq: project env: …`). Your own
 `env`, `kind` and so on win. When a command needs a tool path or variable every time, add it there (`{{main}}` is the
 main checkout, `{{root}}` this one; machine-only values go in the gitignored `.daleq.local.toml`), never secrets.
+The committed file cannot set variables that change which code runs (`PATH`, `LD_*`, `GIT_*`, `HOME`,
+`*_OPTIONS`, `PYTHONPATH`, …): the submit fails naming the variable. Put the tool in its own variable and name it in
+the command (`$TOOL_BIN …`), or pass the variable with the job's `env`; don't edit `.daleq.local.toml` to get
+around it, that file is the user's. `project_env_overrides` lists project variables that replace one the job would
+have inherited.
 
 ## On Windows
 
@@ -126,6 +131,10 @@ daleq wait ID                            # exit 6 = still running: run it again
 daleq logs ID --tail 100
 daleq cancel ID
 ```
+
+`daleq submit -- 'make test | tail'` (one argument) is a shell command. Several arguments (`-- grep "a b" f`)
+reach the program as typed, quoted for the job's shell; under cmd.exe (the Windows default) an argument with
+`"`, `%`, `!` or a line break is refused (exit 64): write the command as one cmd string, or add `--shell bash`.
 
 Run these in the foreground with a 600000 ms Bash timeout: `--wait` hands back after 540 s at most. If your Bash
 calls use a shorter timeout (a command that outlives it is moved to the background), wait less than that:

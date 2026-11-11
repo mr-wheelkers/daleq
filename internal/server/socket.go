@@ -269,7 +269,23 @@ func (d *Daemon) Serve(path string) (net.Listener, error) {
 			go d.serveConn(c)
 		}
 	}()
+	if err := checkReachable(l, path); err != nil {
+		return nil, err
+	}
 	return l, nil
+}
+
+// checkReachable connects to the socket just bound. On Windows, bind can succeed where connect then fails (a
+// folder a packaged app virtualizes); a daemon that nobody can reach must say so and exit, not log "serving".
+func checkReachable(l net.Listener, path string) error {
+	c, err := net.DialTimeout("unix", path, 3*time.Second)
+	if err != nil {
+		l.Close()
+		os.Remove(path)
+		return fmt.Errorf("listening on %s, but connecting to it fails: %w", path, err)
+	}
+	c.Close()
+	return nil
 }
 
 func (d *Daemon) serveConn(c net.Conn) {

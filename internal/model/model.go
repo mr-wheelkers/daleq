@@ -304,3 +304,22 @@ type Output struct {
 	Size  int64  `json:"size"`
 	Files int    `json:"files"`
 }
+
+// ValidID reports whether id has the form daleq gives job ids (20261110-215550-55d3): ids that come from the
+// network name directories, so nothing else is accepted.
+func ValidID(id string) bool {
+	if len(id) != 20 || id[8] != '-' || id[15] != '-' {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch {
+		case i == 8 || i == 15:
+		case i < 15 && c >= '0' && c <= '9':
+		case i > 15 && (c >= '0' && c <= '9' || c >= 'a' && c <= 'f'):
+		default:
+			return false
+		}
+	}
+	return true
+}

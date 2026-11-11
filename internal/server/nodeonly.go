@@ -46,6 +46,9 @@ func ServeNodeSocket(path, coordinator string) (net.Listener, error) {
 			}(c)
 		}
 	}()
+	if err := checkReachable(l, path); err != nil {
+		return nil, err
+	}
 	return l, nil
 }
 

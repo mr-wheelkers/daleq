@@ -125,6 +125,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
+	if args[0] != "supervise" && args[0] != "serve" {
+		// Windows: an older daleq's home in %LOCALAPPDATA% moves out of AppData (see store/home.go). The daemon and
+		// supervisors get DALEQ_HOME from whoever started them, so the move happens in a client, before it starts one.
+		if from, to, err := store.MigrateLegacyHome(); err != nil {
+			fmt.Fprintf(stderr, "daleq: %v (keeping the old home for now)\n", err)
+		} else if from != "" {
+			fmt.Fprintf(stderr, "daleq: moved daleq's home from %s to %s, out of AppData, where processes started by "+
+				"packaged apps such as the Claude desktop app cannot use it\n", from, to)
+		}
+	}
 	paths := store.Paths{Root: store.DefaultRoot()}
 	cl, cerr := client.ForHome(paths, true)
 	if cerr != nil {
@@ -227,7 +237,7 @@ func launchSupervisor(paths store.Paths, id string) (int, error) {
 		return 0, err
 	}
 	defer logf.Close()
-	cmd := exec.Command(exe, "supervise", id)
+	cmd := exec.Command(exe, "supervise", id) // detached below: no console, so no window
 	cmd.Env = append(os.Environ(), "DALEQ_HOME="+paths.Root)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	proc.Detach(cmd)
@@ -318,7 +328,7 @@ func serveCoordinator(paths store.Paths, cfg server.Config, ccfg cluster.Config,
 	}
 	l, err := d.Serve(paths.Socket())
 	if err != nil {
-		return false, 4, err
+		return false, 4, paths.ExplainSocketError(err)
 	}
 	var hl net.Listener
 	if inCluster {
@@ -385,38 +395,6 @@ func defaultMaxWait() int {
 		return v
 	}
 	return 540
-}
-
-// parse accepts flags anywhere before "--" (Go's flag package stops at the first positional).
-// joinCommand turns the arguments after -- into the shell command a job runs. One argument is a shell command
-// as written (`-- 'make test | tail'`). Several are a command and its arguments, each quoted where the shell
-// would split or expand it, so `-- grep "a b" f` runs grep with "a b" as one argument, as typed.
-func joinCommand(args []string) string {
-	if len(args) == 1 {
-		return args[0]
-	}
-	out := make([]string, len(args))
-	for i, a := range args {
-		out[i] = shellQuote(a)
-	}
-	return strings.Join(out, " ")
-}
-
-func shellQuote(a string) string {
-	safe := a != ""
-	for _, c := range a {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("_@%+=:,./-", c)) {
-			safe = false
-			break
-		}
-	}
-	switch {
-	case safe:
-		return a
-	case runtime.GOOS == "windows": // cmd.exe: double quotes, no expansion to guard against inside them but %VAR%
-		return `"` + strings.ReplaceAll(a, `"`, `\"`) + `"`
-	}
-	return "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
 }
 
 // parse parses flags anywhere among the positional arguments, until a "--": everything after it is positional,
@@ -513,7 +491,16 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		}
 		r.Args = json.RawMessage(*argsJSON)
 	}
-	r.Cmd = joinCommand(pos)
+	if len(pos) > 0 {
+		cmd, pin, qerr := commandFor(pos, r.Shell, r.OS, r.Node)
+		if qerr != nil {
+			return 64, usageError{qerr.Error()}
+		}
+		r.Cmd = cmd
+		if pin != "" {
+			r.Shell = pin
+		}
+	}
 	r.Kind = model.Kind(*kind)
 	if *idle >= 0 {
 		r.IdleTimeoutSec = idle
@@ -599,6 +586,9 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	}
 	if len(applied.Env) > 0 && !*quieter {
 		note := "daleq: project env: " + strings.Join(applied.Env, ", ")
+		if len(applied.Overrides) > 0 {
+			note += " (replaces the inherited " + strings.Join(applied.Overrides, ", ") + ")"
+		}
 		if applied.Pinned && cl.Cluster {
 			note += " (runs on this machine: the values are local paths)"
 		}
@@ -655,21 +645,38 @@ var shellOnly = regexp.MustCompile(`^(_|PWD|OLDPWD|SHLVL|PS[1-4]|TERM|COLUMNS|LI
 
 // unforwarded are the names of the submitter's variables (KEY=VALUE) that a job will not get: not in the
 // daemon's environment, not passed with --env, and not shell plumbing. Sorted.
+// On Windows, variable names are case-insensitive: Git Bash spells them SYSTEMROOT, a daemon started elsewhere
+// SystemRoot, and both are the same variable.
 func unforwarded(mine, daemonNames []string, env map[string]string) []string {
+	key := func(k string) string { return k }
+	if envNamesFold {
+		key = strings.ToUpper
+	}
 	daemon := map[string]bool{}
 	for _, k := range daemonNames {
-		daemon[k] = true
+		daemon[key(k)] = true
+	}
+	for k := range env {
+		daemon[key(k)] = true // passed with --env
 	}
 	var missing []string
 	for _, kv := range mine {
 		k, _, _ := strings.Cut(kv, "=")
-		if _, set := env[k]; !set && !daemon[k] && !shellOnly.MatchString(k) {
-			missing = append(missing, k)
+		if k == "" || daemon[key(k)] || shellOnly.MatchString(k) || (envNamesFold && windowsShellOnly.MatchString(k)) {
+			continue // "" is Windows' per-drive "=C:=C:\src", which no job inherits by name
 		}
+		missing = append(missing, k)
 	}
 	sort.Strings(missing)
 	return missing
 }
+
+// envNamesFold is whether environment variable names ignore case (Windows).
+var envNamesFold = runtime.GOOS == "windows"
+
+// windowsShellOnly are variables Git Bash (MSYS2) adds for itself on Windows.
+var windowsShellOnly = regexp.MustCompile(`(?i)^(MSYSTEM\w*|EXEPATH|PLINK_PROTOCOL|MINGW_\w+|ORIGINAL_\w+|ACLOCAL_PATH|` +
+	`MANPATH|INFOPATH|PKG_CONFIG_\w+|CONFIG_SITE|HOSTNAME|SHELL|TERM)$`)
 
 // noteUnforwarded tells the submitter which of its exported variables the job will not see: jobs inherit the
 // daemon's environment, not the submitting shell's, so `export X=1 && daleq submit -- script` runs without X.
@@ -1131,7 +1138,7 @@ func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <
 	}
 	l, err := server.ServeNodeSocket(paths.Socket(), ccfg.Coordinator)
 	if err != nil {
-		return false, 4, err
+		return false, 4, paths.ExplainSocketError(err)
 	}
 	remote := client.NewRemote(ccfg.Coordinator, tlsCfg)
 	coord := client.Coordinator{Client: client.Client{Paths: paths, Remote: remote}}

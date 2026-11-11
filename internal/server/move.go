@@ -10,16 +10,22 @@ package server
 // they run from their own job directories (SyncRequest.Running) and resend outcomes, so nothing that finished
 // during the move is lost.
 //
-// For the coordinator being gone for good, every coordinator pushes a smaller state snapshot (no logs, no CA key)
-// to all nodes every few minutes, with the addresses of all members (Peers). `move-coordinator NODE --force` on a
+// Only the target may fetch the full snapshot (it holds the CA key), and it is deleted once fetched.
+//
+// For the coordinator being gone for good, every coordinator pushes a smaller state snapshot (no logs, no CA key,
+// and environment variables of jobs by name only) to all nodes every few minutes, with the addresses of all
+// members (Peers). `move-coordinator NODE --force` on a
 // node rebuilds a coordinator from its last snapshot and a backed-up CA key; nodes whose coordinator went quiet
 // try the peers, and only a certificate the cluster CA signed for serving answers.
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -43,9 +49,18 @@ type MoveRequest struct {
 	Advertise string `json:"advertise,omitempty"` // host:port the new coordinator is reached at (default: its hostname, same port)
 }
 
+// stateCluster are the cluster files a state snapshot carries: the CA certificate and the membership records.
+var stateCluster = []string{"ca.pem", "tokens.json", "members.json", "revoked.json", "denied.json"}
+
+// redactedMarker is in a state snapshot whose job records lost their environment values.
+const redactedMarker = "cluster/state-redacted"
+
 // StatePatterns are the files of a coordinator's state, relative to its home.
 func StatePatterns(full bool) []string {
-	p := []string{"jobs/*/job.json", "pools.json", "cluster/ca.pem", "cluster/tokens.json", "cluster/denied.json"}
+	p := []string{"jobs/*/job.json", "pools.json"}
+	for _, f := range stateCluster {
+		p = append(p, "cluster/"+f)
+	}
 	if full {
 		p = append(p, "cluster/ca.key", "jobs/*/output.log", "jobs/*/output.*.seg", "jobs/*/result.json")
 	}
@@ -63,13 +78,76 @@ func (d *Daemon) buildState(full bool) (string, error) {
 		return "", err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err := pack.PackPaths(tmp, d.Paths.Root, StatePatterns(full)); err != nil {
+	root, patterns := d.Paths.Root, StatePatterns(full)
+	if !full {
+		stage, err := d.stageRedacted()
+		if stage != "" {
+			defer os.RemoveAll(stage)
+		}
+		if err != nil {
+			tmp.Close()
+			return "", err
+		}
+		root, patterns = stage, append(patterns, redactedMarker)
+	}
+	if _, err := pack.PackPaths(tmp, root, patterns); err != nil {
 		tmp.Close()
 		return "", err
 	}
 	tmp.Close()
 	sha, _, err := store.PutFile(tmp.Name())
 	return sha, err
+}
+
+// stageRedacted lays out the periodic state snapshot in a scratch directory: job records with the values of their
+// environment variables blanked (every node keeps this snapshot, and job environments may hold secrets), the
+// pools and the cluster's membership files.
+func (d *Daemon) stageRedacted() (string, error) {
+	stage, err := os.MkdirTemp(d.Paths.Root, ".state-stage-*")
+	if err != nil {
+		return "", err
+	}
+	d.mu.Lock()
+	records := map[string][]byte{}
+	for id, j := range d.jobs {
+		c := *j
+		if len(c.Request.Env) > 0 {
+			env := make(map[string]string, len(c.Request.Env))
+			for k := range c.Request.Env {
+				env[k] = ""
+			}
+			c.Request.Env = env
+		}
+		data, err := json.MarshalIndent(&c, "", "  ")
+		if err != nil {
+			d.mu.Unlock()
+			return stage, err
+		}
+		records[id] = data
+	}
+	d.mu.Unlock()
+	for id, data := range records {
+		if err := store.WriteFileAtomic(filepath.Join(stage, "jobs", id, "job.json"), data); err != nil {
+			return stage, err
+		}
+	}
+	copies := []string{"pools.json"}
+	for _, f := range stateCluster {
+		copies = append(copies, filepath.Join("cluster", f))
+	}
+	for _, name := range copies {
+		data, err := os.ReadFile(filepath.Join(d.Paths.Root, name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return stage, err
+		}
+		if err := store.WriteFileAtomic(filepath.Join(stage, name), data); err != nil {
+			return stage, err
+		}
+	}
+	return stage, store.WriteFileAtomic(filepath.Join(stage, filepath.FromSlash(redactedMarker)), nil)
 }
 
 // StartMove hands the coordinator role to a node: no new starts or submits from now on, and a full state
@@ -124,6 +202,10 @@ func (d *Daemon) blobFetched(sha string) {
 	}
 	d.move.done = true
 	d.Logf("%s took over as coordinator (%s); redirecting nodes, then becoming a node", d.move.target, d.move.advertise)
+	// The full state holds the CA key: it has reached the target and goes now.
+	if err := os.Remove(blob.In(d.Paths.Root).Path(sha)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		d.Logf("remove the move's state blob: %v", err)
+	}
 	go func() {
 		// Give the other nodes a few syncs to hear the redirect before this daemon turns into a node.
 		time.Sleep(max(10*time.Second, 3*time.Duration(d.Config.PollMillis)*time.Millisecond))
@@ -157,6 +239,11 @@ func (d *Daemon) movingLocked() string {
 // snapshot may not know them at all.
 func (d *Daemon) adoptLocked(node string, running []RunningJob, now time.Time) {
 	for _, r := range running {
+		if !model.ValidID(r.ID) {
+			// The id names a directory here: only the form daleq gives ids is taken from a node.
+			d.Logf("node %s reported a job with a malformed id %q: ignored", node, r.ID)
+			continue
+		}
 		j := d.jobs[r.ID]
 		switch {
 		case j == nil:
@@ -238,8 +325,9 @@ func (d *Daemon) refreshState() {
 var StateEvery = 5 * time.Minute
 
 // TakeOver turns this home into a coordinator from a state snapshot (the stream of a state blob): job records,
-// pools, the cluster CA. Files of jobs that run in this home (their spec.json is here) keep their own output;
-// only their records come from the snapshot.
+// pools, the cluster CA and membership. Files of jobs that run in this home (their spec.json is here) keep their
+// own output; only their records come from the snapshot. A periodic snapshot keeps job environments by name only,
+// so queued jobs that had environment variables fail with that reason rather than run without their values.
 func TakeOver(p store.Paths, state *os.File) error {
 	local := func(name string) bool { // jobs/<id>/... of a job this home runs
 		parts := strings.SplitN(name, "/", 3)
@@ -249,19 +337,47 @@ func TakeOver(p store.Paths, state *os.File) error {
 		_, err := os.Stat(p.Spec(parts[1]))
 		return err == nil
 	}
+	redacted := false
+	var records []string
 	_, err := pack.UnpackFilter(state, p.Root, func(name string) bool {
 		switch {
-		case strings.HasSuffix(name, "/job.json"), name == "pools.json":
+		case name == redactedMarker:
+			redacted = true
+			return false
+		case strings.HasPrefix(name, "jobs/") && strings.HasSuffix(name, "/job.json"):
+			if !model.ValidID(strings.TrimSuffix(strings.TrimPrefix(name, "jobs/"), "/job.json")) {
+				return false
+			}
+			records = append(records, name)
+			return true
+		case name == "pools.json":
 			return true
 		case strings.HasPrefix(name, "cluster/"):
-			base := filepath.Base(name)
-			return base == "ca.pem" || base == "ca.key" || base == "tokens.json" || base == "denied.json"
+			base := strings.TrimPrefix(name, "cluster/")
+			return base == "ca.key" || slices.Contains(stateCluster, base)
 		case strings.HasPrefix(name, "jobs/"):
 			return !local(name)
 		}
 		return false
 	})
-	return err
+	if err != nil || !redacted {
+		return err
+	}
+	now := time.Now().UTC()
+	for _, name := range records {
+		path := filepath.Join(p.Root, filepath.FromSlash(name))
+		var j model.Job
+		if store.ReadJSON(path, &j) != nil || j.State != model.Queued || len(j.Request.Env) == 0 {
+			continue
+		}
+		j.State, j.FinishedAt = model.Failed, &now
+		j.KillReason = "its environment values are not kept in the state snapshot nodes hold; submit it again"
+		j.AddEvent(now, "failed on takeover: %s", j.KillReason)
+		if err := store.WriteJSON(path, &j); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // rekeyPools fixes pool keys after the coordinator role moved: a pool is keyed by its bare name on the

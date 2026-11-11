@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/tomlite"
 )
 
@@ -175,7 +176,7 @@ func (c *ProjectConfig) autodetect() {
 }
 
 func gitTop(dir string) string {
-	out, err := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel").Output()
+	out, err := proc.Hidden(exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel")).Output()
 	if err != nil {
 		return ""
 	}
@@ -198,7 +199,7 @@ func SourceFingerprint(dir string, scopes []string) string {
 	}
 	if root := gitTop(dir); root != "" {
 		git := func(args ...string) string {
-			out, _ := exec.Command("git", append([]string{"-C", root}, args...)...).Output()
+			out, _ := proc.Hidden(exec.Command("git", append([]string{"-C", root}, args...)...)).Output()
 			return strings.TrimSpace(string(out))
 		}
 		var rel []string

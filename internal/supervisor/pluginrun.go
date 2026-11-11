@@ -48,7 +48,7 @@ func (e *pluginEnv) Exec(ctx context.Context, argv []string, opt plugin.ExecOpti
 		}
 		w.FailOn = re
 	}
-	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd := exec.Command(argv[0], argv[1:]...) // hidden by NewGroup in session.exec, like job commands
 	cmd.Dir = e.spec.Cwd
 	if opt.Dir != "" {
 		cmd.Dir = opt.Dir
