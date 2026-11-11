@@ -13,8 +13,43 @@ Fixes go into the next release, and the report is credited unless you ask otherw
   passes. It never runs anything on its own, except the heal commands you configure for device pools.
 - Its state (commands, environments, output) is stored in its home directory, readable only by your user.
 - The daemon listens on a unix socket in its home, not on the network. A cluster coordinator listens on one TCP
-  port, and every call to it uses mutual TLS with certificates from the cluster's own CA.
+  port, and every call to it except a join uses mutual TLS with certificates from the cluster's own CA (see
+  [Clusters](#clusters)).
 - It has no telemetry.
+
+## Clusters
+
+The machines of a cluster are one trust domain. Join only machines, and users on them, that you would let run
+commands as you on every other member.
+
+**What any member can do.** A node certificate is accepted for every call over `/v1/rpc`, not only for its own
+node's work. Any member (and anyone who can use daleq as its user on that machine) can submit jobs, which may run on
+any node, the coordinator's machine included; cancel any job; and read any job's status and output, including its
+command, directory and environment variables with their values. It can upload blobs to the coordinator and fetch
+any blob whose sha256 it knows (job outputs and snapshots of source trees).
+
+**What every member keeps.** Every few minutes the coordinator sends all nodes a state snapshot (for
+`move-coordinator --force`), and each node keeps the latest one as `cluster/state.tgz`: every job's record
+(command, directory, labels, outcome, and the *names* of its environment variables, never their values), the
+device pools, the CA certificate, and the membership records (hashes of unused join tokens, certificate serials,
+removed node names). It holds no log, no CA key and no private key. A removed node keeps the last snapshot it got
+until `daleq cluster leave` deletes it.
+
+**What daleq enforces.**
+
+- A node's identity is the name in its certificate. A join token works exactly once, even when several joins race
+  with it, and only for a node id the cluster does not have: not the coordinator's, not a member's, not a removed
+  node's. `daleq cluster token --for NODE` is the one way to reuse an id; it revokes that id's earlier
+  certificates when the node joins.
+- `daleq cluster remove NODE` revokes every certificate the coordinator signed for NODE, by serial, and refuses
+  the name, which also covers certificates issued before the coordinator kept serials (`members.json`).
+- Only the target of `move-coordinator` can fetch the full state (it holds the CA key), and the coordinator
+  deletes it from its blob store once the target has it.
+- Job ids that come from the network must have daleq's own form (`20261110-215550-55d3`) before they name a
+  directory, on the coordinator and on nodes.
+- The coordinator's HTTPS port wants request headers within 10 s and cuts off request bodies that stall for a
+  minute; join requests must arrive within 30 s, and each address gets 5 join attempts, then one more every 12 s;
+  a blob upload is capped at `max_blob_mb` (4096). Nothing caps how much a member stores in total.
 
 ## daleq and Claude Code's permissions
 
@@ -36,6 +71,16 @@ that means, and what daleq does about it:
   Matching is textual, as in Claude Code: a command hidden inside a script, `bash -c "…"` or a variable is not
   seen. Plugin jobs (`--plugin`) run the plugin's own commands and pool heal commands come from your config, so
   neither is checked.
+- **A repository's `.daleq.toml` cannot choose what runs.** The committed file sets environment variables for
+  every job from that checkout, out of sight of your approval and the deny-rule check. So it may set ordinary
+  variables and tool paths (`TOOL_BIN = "{{main}}/.tools/…"`, which a command then names), but not those that
+  change which code runs: `PATH` and the other program-lookup variables, `LD_*` and `DYLD_*`, shell, git and
+  editor hooks (`BASH_ENV`, all `GIT_*`, `PAGER`, …), configuration directories (`HOME`, `XDG_CONFIG_HOME`, …),
+  and runtime options and load paths (`*_OPTIONS`, `*_OPTS`, `PYTHONPATH`, `DOTNET_STARTUP_HOOKS`, …; the README
+  lists them all). Such a name stops the submit. `.daleq.local.toml`, read only from the main checkout and only
+  while git does not track it, may set them: it is your file, as trusted as your shell profile, so anything that
+  can write it (an agent with file access included) can change your jobs the same way. Submit names every
+  variable the project set and which ones replace an inherited value (`project_env`, `project_env_overrides`).
 - **Jobs outlive the session.** A job keeps running after the agent's turn or session ends, can wait on others
   (`--after`), and in a cluster can run on another machine you joined. `daleq list` and `daleq top` show what is
   running; `daleq cancel` stops a job's whole process tree.

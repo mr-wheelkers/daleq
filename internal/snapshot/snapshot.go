@@ -27,6 +27,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/blob"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/pack"
+	"github.com/mr-wheelkers/daleq/internal/proc"
 )
 
 // gitEnv keeps git quiet and never interactive: no terminal prompt, no askpass, and Git Credential Manager may use
@@ -62,7 +63,7 @@ func objectBytes(ctx context.Context, root string) int64 {
 }
 
 func git(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
-	c := exec.CommandContext(ctx, "git", append([]string{"-C", dir, "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"}, args...)...)
+	c := proc.Hidden(exec.CommandContext(ctx, "git", append([]string{"-C", dir, "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"}, args...)...))
 	c.Env = env
 	var stderr bytes.Buffer
 	c.Stderr = &stderr

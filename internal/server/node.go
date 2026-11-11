@@ -208,6 +208,9 @@ func (d *Daemon) Sync(req SyncRequest) SyncResponse {
 	own := req.Node.Home != "" && req.Node.Home != d.homeID // no id: a node from before homes had ids, sharing ours
 	d.adoptLocked(id, req.Running, now)
 	for _, r := range req.Reports {
+		if !model.ValidID(r.ID) {
+			continue
+		}
 		j := d.jobs[r.ID]
 		if j == nil || j.Node != id || (j.State != model.Running && j.State != model.Ready) {
 			continue // a late report for a lease this node no longer holds: information only
@@ -596,6 +599,9 @@ func (a *NodeAgent) SyncOnce() bool {
 		}
 	}
 	for _, id := range res.Cancel {
+		if !model.ValidID(id) {
+			continue
+		}
 		_ = os.WriteFile(a.Paths.Cancel(id), nil, 0o600)
 		if a.Signal != nil && a.pids[id] > 0 {
 			a.Signal(a.pids[id])
@@ -603,6 +609,10 @@ func (a *NodeAgent) SyncOnce() bool {
 	}
 	started := false
 	for _, o := range res.Start {
+		if !model.ValidID(o.ID) {
+			a.Logf("node %s: ignored a start order with a malformed job id %q", a.Info.ID, o.ID)
+			continue
+		}
 		if a.needsCheckout(o) || len(o.Inputs) > 0 {
 			a.prepareAsync(o) // a checkout can take a while: never in the sync loop
 			continue

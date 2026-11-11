@@ -14,6 +14,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/mr-wheelkers/daleq/internal/proc"
 )
 
 // Label is the launchd label; Unit the systemd unit name.
@@ -34,7 +36,7 @@ type Spec struct {
 type Runner func(name string, args ...string) (string, error)
 
 func execRunner(name string, args ...string) (string, error) {
-	out, err := exec.Command(name, args...).CombinedOutput()
+	out, err := proc.Hidden(exec.Command(name, args...)).CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
 
@@ -70,13 +72,30 @@ func (m Manager) File() (string, error) {
 		}
 		return filepath.Join(cfg, "systemd", "user", Unit), nil
 	case "windows":
-		base := os.Getenv("LOCALAPPDATA")
-		if base == "" {
-			base = filepath.Join(m.HomeDir, "AppData", "Local")
-		}
-		return filepath.Join(base, "daleq", "daleq-service.cmd"), nil
+		// Next to daleq's default home, out of AppData: written from a packaged app (the Claude desktop app), a file
+		// under AppData would land in that app's private storage, where the scheduled task cannot find it.
+		return filepath.Join(m.HomeDir, ".daleq", "daleq-service.cmd"), nil
 	}
 	return "", ErrUnsupported
+}
+
+// legacyFile is where an older daleq put the Windows launcher.
+func (m Manager) legacyFile() string {
+	base := os.Getenv("LOCALAPPDATA")
+	if base == "" {
+		base = filepath.Join(m.HomeDir, "AppData", "Local")
+	}
+	return filepath.Join(base, "daleq", "daleq-service.cmd")
+}
+
+// removeLegacyFile removes an older daleq's Windows launcher, and its folder when nothing else is left in it.
+func (m Manager) removeLegacyFile() {
+	if m.GOOS != "windows" {
+		return
+	}
+	if old := m.legacyFile(); os.Remove(old) == nil {
+		_ = os.Remove(filepath.Dir(old))
+	}
 }
 
 // Render returns the service definition.
@@ -159,6 +178,7 @@ func (m Manager) Install(s Spec) (string, error) {
 		if out, err := m.Run("schtasks", "/Run", "/TN", Task); err != nil {
 			return file, fmt.Errorf("schtasks /Run: %v: %s", err, out)
 		}
+		m.removeLegacyFile() // the task runs the new launcher now
 	}
 	return file, nil
 }
@@ -178,6 +198,7 @@ func (m Manager) Uninstall() (string, error) {
 	case "windows":
 		_, _ = m.Run("schtasks", "/End", "/TN", Task)
 		_, _ = m.Run("schtasks", "/Delete", "/F", "/TN", Task)
+		m.removeLegacyFile()
 	}
 	if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return file, err
@@ -194,7 +215,11 @@ func (m Manager) Status() (installed bool, line string, err error) {
 	if err != nil {
 		return false, "", err
 	}
-	if _, err := os.Stat(file); err != nil {
+	_, err = os.Stat(file)
+	if err != nil && m.GOOS == "windows" {
+		_, err = os.Stat(m.legacyFile()) // installed by an older daleq
+	}
+	if err != nil {
 		return false, "not installed (the daemon starts on demand)", nil
 	}
 	switch m.GOOS {
