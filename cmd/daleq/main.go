@@ -602,6 +602,9 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	}
 	if len(applied.Env) > 0 && !*quieter {
 		note := "daleq: project env: " + strings.Join(applied.Env, ", ")
+		if len(applied.Overrides) > 0 {
+			note += " (replaces the inherited " + strings.Join(applied.Overrides, ", ") + ")"
+		}
 		if applied.Pinned && cl.Cluster {
 			note += " (runs on this machine: the values are local paths)"
 		}

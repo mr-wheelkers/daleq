@@ -218,8 +218,32 @@ gitignored tools. `.daleq.local.toml` (gitignore it) overrides the file for one 
 checkout, so worktrees see it too. Anything the submit sets itself wins (`--env`, `--pass-env`, `--weight`, …). A job
 using a `{{root}}`, `{{main}}` or local value stays on the submitting machine unless it names an `--os` or `--node`. A
 mistake in either file stops the submit instead of running without the environment. Submit reports the variables it
-set, names only (`project_env` over MCP; `-qq` omits it). Values are stored with each job, so keep secrets out and use
-`--pass-env` for those.
+set, names only (`project_env` over MCP; `-qq` omits it), and which of them replace a variable the submitter already
+had (`project_env_overrides`; `(replaces the inherited …)` on the CLI). Values are stored with each job, so keep
+secrets out and use `--pass-env` for those.
+
+The committed `.daleq.toml` may not set variables that change which code a command runs, because then the
+repository, not the command you approved, would decide what every job does, even `git status`. Refused (in any
+case, on every OS):
+
+- program lookup: `PATH`, `PATHEXT`, `COMSPEC`, `SHELL`, `PSModulePath`;
+- the dynamic loader: `LD_*`, `DYLD_*`;
+- hooks that run commands: `BASH_ENV`, `ENV`, `SHELLOPTS`, `BASHOPTS`, `PROMPT_COMMAND`, `ZDOTDIR`, `EDITOR`,
+  `VISUAL`, `PAGER`, `MANPAGER`, `LESSOPEN`, `LESSCLOSE`, `BROWSER`, `SSH_ASKPASS`, `SUDO_ASKPASS`, all `GIT_*`;
+- configuration directories: `HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `XDG_CONFIG_HOME`,
+  `XDG_CONFIG_DIRS`, `APPDATA`, `LOCALAPPDATA`, `npm_config_*`;
+- runtimes and toolchains: every `*_OPTIONS` and `*_OPTS` (`NODE_OPTIONS`, `JAVA_TOOL_OPTIONS`, `MAVEN_OPTS`, …),
+  `NODE_PATH`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE`, `PYTHONEXECUTABLE`,
+  `PYTHONWARNINGS`, `PYTHONBREAKPOINT`, `PYTHONPLATLIBDIR`, `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, `RUBYOPT`,
+  `RUBYLIB`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `PERL5DB`, `CLASSPATH`, `DOTNET_STARTUP_HOOKS`,
+  `DOTNET_ADDITIONAL_DEPS`, `DOTNET_ROOT`, `CORECLR_*`, `COR_*`, `LUA_INIT`, `LUA_PATH`, `LUA_CPATH`, `PHPRC`,
+  `PHP_INI_SCAN_DIR`, `GOFLAGS`, `GOENV`, `GOROOT`, `GOTOOLCHAIN`.
+
+Such a name stops the submit with an error naming it. To set one on purpose, put it in `.daleq.local.toml` in the
+main checkout or pass it with the job (`--env`, MCP `env`), where you see it. The local file must be your own: if
+git tracks it, it counts as the repository's and may not set them either. A tool path in its own variable
+(`TOOL_BIN` above), which the command names (`$TOOL_BIN --check`), is the intended way to reach the repository's
+tools.
 
 **Watching.** `daleq top` redraws a panel in place every second: each node's CPU and IO use, running jobs with
 their phase, progress counts, slots and how long they have been quiet, the queue in order, pool health (free, busy, healing,

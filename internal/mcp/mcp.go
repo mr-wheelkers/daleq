@@ -320,6 +320,9 @@ type summary struct {
 	Highlights   []string                `json:"highlights,omitempty"`  // failed: the first failure lines above the tail, "OFFSET: line"
 	Warning      string                  `json:"warning,omitempty"`     // succeeded, yet the tail reads like a failure
 	Next         string                  `json:"next,omitempty"`
+
+	// submit: those of project_env that replace a variable the submitter had, which the job would have inherited
+	ProjectEnvOverrides []string `json:"project_env_overrides,omitempty"`
 }
 
 // FailureLine matches the lines test runners and compilers print when something failed. A succeeded job whose tail
@@ -564,6 +567,7 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		}
 		return jobTextWith(cl, v, func(s *summary) {
 			s.ProjectEnv = applied.Env
+			s.ProjectEnvOverrides = applied.Overrides
 			if !v.Attached {
 				s.Previous = previousRun(cl, v, r.Force)
 			}
