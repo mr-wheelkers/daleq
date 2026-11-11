@@ -110,6 +110,18 @@ func (p Paths) Ensure() error {
 	return os.Chmod(p.Jobs(), 0o700)
 }
 
+// SecureHome closes the home to other users where its mode bits cannot: on Windows it gets an owner-only DACL
+// (this user and SYSTEM), since a home under a shared parent would otherwise let others read job environments and
+// use the socket. A home that is a junction or symlink, or is owned by someone else, is reported and left alone.
+// On unix it does nothing: daleq creates its files 0600 and its directories 0700.
+// Best effort: the daemon warns and carries on when this fails.
+func (p Paths) SecureHome() error {
+	if err := secureHome(p.Root); err != nil {
+		return fmt.Errorf("daleq home %s: %w", p.Root, err)
+	}
+	return nil
+}
+
 // WriteJSON writes v to path atomically.
 func WriteJSON(path string, v any) error {
 	data, err := json.MarshalIndent(v, "", "  ")

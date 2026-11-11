@@ -29,8 +29,8 @@ As a Claude Code plugin:
 1. `/plugin marketplace add mr-wheelkers/daleq`
 2. `/plugin install daleq@daleq`
 3. `/daleq-setup`. It downloads the prebuilt `daleq` binary for your machine from the latest GitHub release, checks
-   it against the release's checksums and installs it to `~/.local/bin`. Then restart Claude Code so the MCP server
-   starts.
+   it against the release's checksums (and its build provenance when `gh` is signed in, below) and installs it to
+   `~/.local/bin`. Then restart Claude Code so the MCP server starts.
 
 The plugin brings the MCP server (`daleq mcp`), the hook (`daleq hook pretooluse`), the `daleq` skill that tells the
 agent when and how to use it, and `/daleq-status`.
@@ -40,8 +40,33 @@ Without the plugin, install the binary yourself and add the MCP server: `claude 
 - Prebuilt: `scripts/install-release.sh [TAG]` (macOS and Linux; `PREFIX=…` to change where it goes). On Windows,
   download `daleq_windows_amd64.exe` or `daleq_windows_arm64.exe` from the
   [releases](https://github.com/mr-wheelkers/daleq/releases), rename it to `daleq.exe` and put it on PATH.
-- From source (Go 1.22+): `scripts/install.sh`. Re-run either one to update; both restart the daemon, and running
-  jobs are unaffected.
+- From source (Go 1.22+): `scripts/install.sh`. Re-run either one to update; both stop the daemon (`daleq stop`) so
+  that the next call starts one on the new binary, and running jobs are unaffected.
+
+What `scripts/install-release.sh` checks before it installs:
+
+- **Integrity**, always: the binary must match its line in the release's `SHA256SUMS`. That file comes from the same
+  release, so this catches a damaged download, not a tampered release.
+- **Provenance**, when `gh` is installed and signed in: `gh attestation verify` checks GitHub's build provenance
+  attestation for that exact binary, which must have been signed for `mr-wheelkers/daleq` by its `build.yml`
+  workflow (whatever `DALEQ_REPO` points the download at). A binary without one is refused, except from releases
+  made before daleq published attestations (v0.1.0), or with `DALEQ_ALLOW_UNATTESTED=1`. Without `gh` only the
+  checksum is checked, and the script says so. This shows the binary was built by daleq's CI from the repository;
+  it does not vouch for the code itself.
+
+On Windows, check a download the same way: `gh attestation verify daleq_windows_amd64.exe --repo mr-wheelkers/daleq`.
+
+**Updating on Windows.** A running `daleq.exe` cannot be overwritten, and the daemon, Claude Code's MCP server
+(`daleq mcp`) and each running job's supervisor all run it. Windows does let you rename it, so:
+
+1. Rename the old one: `ren daleq.exe daleq.old.exe` in its folder.
+2. Put the new download there as `daleq.exe`.
+3. `daleq stop`, so that the next call starts the daemon on the new binary (running jobs keep going on the old one).
+4. Restart Claude Code, so that its MCP server runs the new binary.
+5. Delete `daleq.old.exe` once no job from before the update is running (`daleq list`).
+
+Without renaming: stop the daemon (`daleq stop`), quit Claude Code, wait for running jobs to finish, replace
+`daleq.exe`, and start Claude Code again.
 
 `daleq version` prints the version and the build (the git revision, with `-dirty` for uncommitted changes).
 `daleq doctor` checks the install: binary on PATH, daemon running and the same build, hook found, jobs and pools.
@@ -71,7 +96,8 @@ Ask the agent in plain words; the skill and the hook steer it to daleq:
 
 daleq keeps its state in its home: `~/Library/Application Support/daleq` (macOS), `$XDG_STATE_HOME/daleq` or
 `~/.local/state/daleq` (Linux), `%LOCALAPPDATA%\daleq` (Windows), or `$DALEQ_HOME`. Each job's command, working
-directory, environment variables passed to it, output and outcome are stored there, readable only by you, and
+directory, environment variables passed to it, output and outcome are stored there, readable only by you (on
+Windows the daemon gives its home an access list for you and SYSTEM only, rather than inheriting its parent's), and
 pruned 7 days after the job finishes (`retain_days`). daleq itself has no telemetry and makes no network
 connections, except between machines you join into a cluster yourself (below, mutual TLS).
 
@@ -195,8 +221,11 @@ job, keeping head and tail; `-1` = no cap), `lease_ttl_sec` (120), `lease_lapse_
 
 Home is `$DALEQ_HOME`, else `~/Library/Application Support/daleq` (macOS), `$XDG_STATE_HOME/daleq` or
 `~/.local/state/daleq` (Linux), or `%LOCALAPPDATA%\daleq` (Windows). The socket is `daleq.sock` there, or
-`$DALEQ_SOCKET`; when the home path is too long for a unix socket (~104 bytes), daleq uses
-`/tmp/daleq-<uid>/<hash>.sock` in a directory only you can open.
+`$DALEQ_SOCKET`; when the home path is too long for a unix socket (~104 bytes), daleq uses `<hash>.sock` in a short
+directory only you can open: `$XDG_RUNTIME_DIR/daleq` when that is set (a client and its daemon must then see the
+same `XDG_RUNTIME_DIR`), else `/tmp/daleq-<uid>`. Clients refuse to connect when that directory is not yours, is a
+symlink, or is open to others, since someone else could then be listening there. `daleq stop` stops the daemon;
+the next call starts it again.
 
 **Per project.** A `.daleq.toml` at the root of a repository gives every job submitted there (CLI or MCP) the same
 environment and starting options, so agents don't retype tool paths:

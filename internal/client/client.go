@@ -250,6 +250,9 @@ func (c Client) ensureLocal() {
 
 func (c Client) sendUnix(req server.Request) (server.Response, error) {
 	var res server.Response
+	if err := c.Paths.CheckSocket(); err != nil {
+		return res, err
+	}
 	conn, err := net.DialTimeout("unix", c.Paths.Socket(), 3*time.Second)
 	if err != nil {
 		return res, err

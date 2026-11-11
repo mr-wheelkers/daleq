@@ -11,10 +11,27 @@ Fixes go into the next release, and the report is credited unless you ask otherw
 
 - It runs only the commands its clients submit, as your user, with the daemon's environment plus what the submit
   passes. It never runs anything on its own, except the heal commands you configure for device pools.
-- Its state (commands, environments, output) is stored in its home directory, readable only by your user.
-- The daemon listens on a unix socket in its home, not on the network. A cluster coordinator listens on one TCP
+- Its state (commands, environments, output) is stored in its home directory, readable only by your user. On Windows,
+  where a new directory inherits its parent's access list, the daemon sets an explicit one on the home (your user
+  and SYSTEM, protected from inheritance), and warns in `daemon.log` if it cannot.
+- The daemon listens on a unix socket in its home, not on the network. When the home path is too long for one, the
+  socket goes in a short per-user directory (`$XDG_RUNTIME_DIR/daleq` or `/tmp/daleq-<uid>`); the daemon and every
+  client check that this directory is a real directory owned by you and closed to others before using it, so another
+  local user cannot stand in for the daemon.
+- `daleq stop`, and the install scripts through it, only stop a process they can tie to the daemon: the pid the
+  daemon reports over its socket, or, from an older daemon, `daemon.pid` while the daemon lock is held and only if
+  that process is older than the file. A stale pid left by a crash or a reboot is never signalled. A cluster coordinator listens on one TCP
   port, and every call to it uses mutual TLS with certificates from the cluster's own CA.
 - It has no telemetry.
+
+## Verifying a download
+
+Releases are built by the repository's `build.yml` workflow, which publishes a `SHA256SUMS` file and a GitHub build
+provenance attestation for each binary. `scripts/install-release.sh` (and so `/daleq-setup`) always checks the
+checksum, which only catches a damaged download since the file comes from the same release; when `gh` is installed
+and signed in it also runs `gh attestation verify --repo mr-wheelkers/daleq` and refuses a binary without a valid
+attestation (v0.1.0 predates them). That ties the binary to daleq's CI and repository; it is not a review of the code.
+To check by hand: `gh attestation verify <file> --repo mr-wheelkers/daleq`.
 
 ## daleq and Claude Code's permissions
 

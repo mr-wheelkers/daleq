@@ -76,6 +76,7 @@ type Response struct {
 	Pools   map[string]Pool `json:"pools,omitempty"`
 	Version string          `json:"version,omitempty"`
 	Build   string          `json:"build,omitempty"` // ping: Build() of the daemon binary
+	Pid     int             `json:"pid,omitempty"`   // ping: the daemon's process id (daleq stop)
 	// EnvNames (ping with All) are the names, never the values, of the daemon's environment variables, which
 	// jobs inherit: a client can tell which of its own a job would not get.
 	EnvNames []string      `json:"env_names,omitempty"`
@@ -117,6 +118,7 @@ func (d *Daemon) Handle(req Request) Response {
 	case OpPing:
 		res.Version = Version
 		res.Build = Build()
+		res.Pid = os.Getpid()
 		if req.All {
 			for _, kv := range os.Environ() {
 				if k, _, ok := strings.Cut(kv, "="); ok {
