@@ -10,7 +10,9 @@ and keeps every output and outcome on disk, so a long build started before a pau
 ## What you get
 
 - **MCP tools** for Claude Code: `daleq_submit`, `daleq_wait` (bounded, at most 120 s per call), `daleq_status`,
-  `daleq_logs` (with grep), `daleq_cancel`, `daleq_list`, plus `daleq_lease`/`daleq_release` for holding a device.
+  `daleq_logs` (with grep), `daleq_cancel`, `daleq_list`, `daleq_fetch` (a finished job's kept outputs), plus
+  `daleq_lease`/`daleq_release` for holding a device. A call with an argument the tool does not know, or without a
+  required one, is an error that lists the valid names.
 - **Watchdogs**: a wall-clock limit, a no-output limit, a regex that fails a job early, and a regex that marks a
   server ready. A kill takes the whole process tree.
 - **Results that survive**: resubmitting the same command on an unchanged tree reuses the earlier result instead of
@@ -70,7 +72,8 @@ Without renaming: stop the daemon (`daleq stop`), quit Claude Code, wait for run
 `daleq.exe`, and start Claude Code again.
 
 `daleq version` prints the version and the build (the git revision, with `-dirty` for uncommitted changes).
-`daleq doctor` checks the install: binary on PATH, daemon running and the same build, hook found, jobs and pools.
+`daleq doctor` checks the install: binary on PATH and the same file as the one running, daemon running and the same
+build, Claude Code hook and MCP server registered (in `$CLAUDE_CONFIG_DIR`, or `~/.claude`), jobs and pools.
 
 ## Examples
 
@@ -176,9 +179,13 @@ privately, as described in [SECURITY.md](SECURITY.md).
   `pipefail: false` (`--no-pipefail`, or `DALEQ_PIPEFAIL=0` in the job's env) restores plain sh. On Windows,
   cmd.exe has no pipefail. When a job succeeds but its tail has a failure line (`--- FAIL`, `panic:`, `npm ERR!`,
   `error:`), the MCP result carries a `warning`; when one fails, it carries `highlights`, the first such lines above
-  the tail (up to 10, as `OFFSET: line`), so the first error shows even under a long stack trace.
+  the tail (up to 10, as `OFFSET: line`), so the first error shows even under a long stack trace. Error lines are
+  picked before bare compiler locations (`file.go:12:3:`), and compiler warnings and notes are left out. A tail
+  line is cut at 500 bytes and a tail at 8 KiB (its last lines); `daleq logs --offset` reads the full lines.
 - **Watchdogs** (in the supervisor):
-  - Wall clock: default 30 min, capped at 6 h.
+  - Wall clock: default 30 min (`timeout_sec`, `--timeout`), capped at 6 h (`max_timeout_sec`). The cap lowers a
+    larger value; the MCP result says so under `adjusted`. A ready server is stopped at its wall clock too: the
+    MCP result of a ready job gives the time as `stops_at`.
   - Idle output: no output for 10 min means hung.
   - `fail_on`: an output regex that ends the job as failed.
   - `ready_on`: an output regex that marks a server *ready* and keeps it running.
@@ -190,8 +197,12 @@ privately, as described in [SECURITY.md](SECURITY.md).
   (`replay .pilot/s05.json`; not redirect targets, `-o`/`--out` values or declared outputs). Resubmitting attaches to a job that is still running, or that succeeded
   on the same tree in the last 24 h. If anything changed, the command runs again. Failures always rerun, and so
   do finished servers (`ready_on`) and `io` jobs without `--output` (VMs, polls): their value was the running
-  process, not a result. A reused result says so (`REUSED: … --force runs it again`, on stdout). Use
-  `--key` for your own keys, `--key -` to opt out, and `--force` to rerun.
+  process, not a result. A reused result says so (`REUSED: … --force runs it again`, on stdout). A resubmit that
+  attaches to a running job started from another tree than yours says that it does not test your changes (MCP:
+  in `next`; CLI: on stderr): cancel it and submit again. Use `--key` for your own keys, `--key -` to opt out, and
+  `--force` to rerun. Your own key applies within its working directory: the same key from another repository or
+  worktree is a separate job, and a key held by a running job with another command in the same directory is
+  refused. A key used as a ref (`daleq status build`) names the latest job with that key, from any directory.
 - **Bounded waits.**
   - A server-side `wait` blocks at most 120 s.
   - `daleq submit --wait` / `daleq wait` block at most `--max-wait`: default 540 s, under an agent's 10-minute
@@ -386,7 +397,7 @@ holder that goes quiet loses it: after `--ttl` (120 s) without a call, a queued 
 reclaim it; after `--lapse` (900 s) it ends anyway; and it ends after `--max` (2 h) however often it is renewed.
 A compacted, cooled-down or crashed session therefore never keeps a scarce device. However a lease ends, the slot
 is dirty and the plugin's heal runs before reuse. `daleq lease` exits 75 when no slot frees up within `--wait`.
-Each lease records its holder (`--holder`, default `$CLAUDE_SESSION_ID`), the time held and the time active
+Each lease records its holder (`--holder`, default `$CLAUDE_CODE_SESSION_ID`, which Claude Code sets), the time held and the time active
 (within the TTL of a holder's call); `daleq pools`, `daleq doctor` and `daleq top` show them, with the last few
 ended leases and why they ended. Leases survive daemon restarts with the rest of `pools.json`.
 
@@ -471,13 +482,15 @@ for anyone (or any agent) submitting jobs on Windows:
   Linux. `DALEQ_BASH` (or Claude Code's `CLAUDE_CODE_GIT_BASH_PATH`) names another bash.exe. `--shell powershell` is
   Windows PowerShell 5.1, `--shell pwsh` PowerShell 7. To run something in WSL, say so: `wsl -- make test`.
 - **No pipefail in cmd.exe**: a pipeline's status is its last command's.
-- **`notify` and pool `heal` commands** always run under `cmd.exe`: `%DALEQ_ID%`, `%DALEQ_SLOT%`.
+- **`notify` and pool `heal` commands** always run under `cmd.exe`: `%DALEQ_ID%`, `%DALEQ_SLOT%`. The
+  `notify: "claude"` preset runs `claude` directly, with no shell, and works the same on every OS.
 - **Text encoding.** cmd built-ins and Windows PowerShell 5.1 write piped output in the console's OEM code page, so
   characters outside it come out as `?`. Programs that write UTF-8 themselves are unaffected; for the rest, use
   bash or pwsh, or begin the command with `chcp 65001 >nul & `.
 - **Stopping.** A timeout, idle kill or cancel sends CTRL_BREAK to the tree, then terminates the Job Object after
-  the 5 s grace. Programs that handle CTRL_BREAK and keep going (`ping` prints statistics) run out the grace. Killed
-  jobs report exit code 1; the state and kill reason say why.
+  the 5 s grace. Programs that handle CTRL_BREAK and keep going (`ping` prints statistics) run out the grace. The
+  exit code of a killed job is the shell's: 1 under cmd.exe, 3221225786 (0xC000013A, "ended by Ctrl+C") under
+  `--shell bash`, and others elsewhere; the state and kill reason say why.
 - **CRLF.** Output keeps its `\r\n`. `fail_on`, `ready_on`, `--grep`, the tail and highlights ignore the `\r`, so
   `$` anchors work.
 - **Paths.** A job's directory is a Windows path (`C:\src\app`). MCP's `cwd` refuses MSYS paths (`/c/src/app`);

@@ -15,13 +15,17 @@ Bash `run_in_background` for them either. A hook turns most of these away (in Ba
 
 ## With the MCP tools (preferred)
 
-1. `daleq_submit {"cmd": "...", "kind": "cpu"|"io", ...}` → `{id, state, ...}` immediately.
-   Add `"wait_sec": 60` to wait inline for short jobs.
+1. `daleq_submit {"cmd": "...", "cwd": "<absolute path of your checkout>", "kind": "cpu"|"io", ...}` →
+   `{id, state, cwd, ...}` immediately. **Always pass `cwd`**: without it the job runs where the daleq MCP server
+   started, which in a worktree is another tree. Check `cwd` in the result. Add `"wait_sec": 60` to wait inline
+   for short jobs. An argument the tool does not know is an error listing the valid names: fix the name, don't drop
+   it.
 2. `daleq_wait {"ref": id, "max_seconds": 120}` → returns when done, or after at most 120s with the current state.
    While `state` is `queued` or `running`, do other work or call it again. Never loop faster than that.
-3. Done: `exit_code`, `finished_at`, `kill_reason` and the last 30 lines (`tail`) are in the result. A failed
-   job also has `highlights`: up to 10 of the first failure lines above the tail (`--- FAIL`, `panic:`,
-   `WARNING: DATA RACE`, `file.go:12:3:`, `error:`), each as `OFFSET: line`.
+3. Done: `exit_code`, `finished_at`, `kill_reason` and the last 30 lines (`tail`, each line cut at 500 bytes,
+   8 KiB in all) are in the result. A failed job also has `highlights`: up to 10 of the first failure lines above
+   the tail (`--- FAIL`, `panic:`, `WARNING: DATA RACE`, `error:`, then `file.go:12:3:`; compiler warnings and
+   notes are left out), each as `OFFSET: line`.
    `daleq_logs {"ref": id, "tail_lines": 200}` or `{"offset": N}` (continue from `next_offset`) for more.
    `{"grep": "FAIL|panic|error:"}` returns only the matching lines, each as `OFFSET: line`, to find a failure
    far above the tail; then read around it with `{"offset": OFFSET}`.
@@ -45,8 +49,9 @@ tool's ignore option.
 | --- | --- |
 | build / test suite | `kind: cpu`, `weight` 2–4 for heavy builds, 1 for lint/unit tests |
 | download, install, API polling | `kind: io` |
-| dev server, emulator, anything you use while it runs | `kind: io`, `ready_on: "listening on|ready in"`, then `daleq_wait` with `until_ready: true`; `daleq_cancel` when done |
+| dev server, emulator, anything you use while it runs | `kind: io`, `ready_on: "listening on|ready in"`, then `daleq_wait` with `until_ready: true`; `daleq_cancel` when done. The wall clock (`timeout_sec`, default 1800) stops it even when ready (`stops_at` in the result): pass up to `timeout_sec: 21600` for a server you need longer |
 | fail fast on a known fatal line | `fail_on: "FATAL|npm ERR!|error: linker"` |
+| long build or suite (over 30 min) | `timeout_sec` up to 21600; a larger value is lowered to that (`adjusted` in the result says so) |
 | legitimately silent for long (big link step, model download without progress) | `idle_timeout_sec: 1800` (0 = off) |
 | two jobs must not touch the same thing at once | `locks: [{"name": "repo/node_modules"}]` (`mode: shared` for readers) |
 | urgent | `priority: 10` (waiting jobs gain priority over time anyway) |
@@ -71,7 +76,10 @@ run and why, and let them decide. Judge a command you submit to daleq exactly as
 ## After a cooldown or in a new session
 
 Resubmit the same command: if it is still running, or succeeded and the source tree is unchanged, daleq attaches
-to that job (`"attached": true`) instead of running it again. Or `daleq_list` and `daleq_status` by id. Pass
+to that job (`"attached": true`) instead of running it again. A running job is attached to even when you changed
+the source since it started; then `next` says the run does not test your changes: `daleq_cancel` it and submit
+again when you need them tested. A `key` you choose applies within `cwd`: another repository or worktree with the
+same key gets its own job. Or `daleq_list` and `daleq_status` by id. Pass
 `force: true` to rerun a success on purpose. Failed jobs always rerun, and so do finished servers (`ready_on`)
 and `io` jobs without outputs: only a running one is attached to. The fingerprint covers the git tree and the
 files the command names, even gitignored ones; an input it can't see (read by a script, or under a directory you
@@ -102,13 +110,14 @@ daleq does not paper over cmd.exe and PowerShell; write commands for the shell t
 - **cmd has no pipefail**: `go test ./... | findstr FAIL` reports findstr's status. Drop the pipe (the result
   has the tail, `daleq_logs` has `grep`) or use `shell: bash`.
 - **`notify` and pool `heal` commands always run under cmd.exe**: `%DALEQ_ID% %DALEQ_STATE%`, `%DALEQ_SLOT%`,
-  not `$DALEQ_ID`.
+  not `$DALEQ_ID`. `notify: "claude"` needs no shell and works as on other systems.
 - **Non-ASCII output from cmd built-ins (`echo`, `type`, `dir`) and Windows PowerShell 5.1 is lost** (`h?llo`):
   they write the console's OEM code page. Tools that write UTF-8 themselves (go, node, git, python) are fine.
   Use `shell: bash` or `pwsh`, or start a cmd command with `chcp 65001 >nul & `.
 - **Stopping**: a timeout or cancel first sends CTRL_BREAK, then kills the whole tree 5 s later. Programs that
-  handle CTRL_BREAK and carry on (`ping` prints its statistics) run up to those 5 s longer. A killed job exits
-  with 1, not 137/143; `state` and `kill_reason` say why.
+  handle CTRL_BREAK and carry on (`ping` prints its statistics) run up to those 5 s longer. A killed job's exit
+  code is the shell's, not 137/143: 1 under cmd.exe, 3221225786 (0xC000013A) under `shell: bash`. Go by `state`
+  and `kill_reason`, not the exit code.
 - **Lines end in CRLF.** `fail_on`, `ready_on` and log `grep` match without the `\r`, so `ready$` works; raw
   output from `daleq_logs` still has it.
 - **Paths are Windows paths**: the MCP `cwd` must be `C:\…`, not `/c/…` (from Git Bash, `cygpath -w "$PWD"` gives

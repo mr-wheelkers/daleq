@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -27,10 +29,11 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 
 	ok("daleq %s", server.VersionLine(server.Version, model.SchemaVersion, server.Build()))
 	if p, err := exec.LookPath("daleq"); err != nil {
-		bad("daleq is not on PATH: Claude Code starts the MCP server as `daleq mcp` and the hook calls `daleq`; without " +
-			"it, /mcp shows daleq as failed (CONNECTION_CLOSED) and no daleq tools appear. Install it on PATH " +
-			"(scripts/install.sh, then add ~/.local/bin to PATH; on Windows a folder in your user PATH), then " +
-			"restart Claude Code, or quit and reopen the Claude desktop app, which reads PATH only when it starts")
+		bad("daleq is not on PATH: Claude Code starts the MCP server as `daleq mcp` and the hook calls `daleq`; without "+
+			"it, /mcp shows daleq as failed (CONNECTION_CLOSED) and no daleq tools appear. Install it: %s. Then "+
+			"restart Claude Code, or quit and reopen the Claude desktop app, which reads PATH only when it starts", installAdvice())
+	} else if self, err := os.Executable(); err == nil && !samePath(p, self) {
+		warn("the daleq on PATH is %s, not this binary (%s): the MCP server and the hook run that one", p, self)
 	} else {
 		ok("on PATH: %s", p)
 	}
@@ -87,8 +90,8 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 	}
 	daemon := server.VersionLine(res.Version, res.Schema, res.Build)
 	if mine := server.VersionLine(server.Version, model.SchemaVersion, server.Build()); daemon != mine {
-		warn("daemon runs %s, this binary is %s: a different build; stop it (kill $(cat %q)) to restart on this one",
-			daemon, mine, cl.Paths.PIDFile())
+		warn("daemon runs %s, this binary is %s: a different build; %s to restart it on this one (running jobs carry on)",
+			daemon, mine, stopAdvice(cl.Paths.PIDFile()))
 	} else {
 		ok("daemon %s on %s", daemon, cl.Paths.Socket())
 	}
@@ -145,30 +148,121 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 		}
 	}
 
-	if home, err := os.UserHomeDir(); err == nil {
-		found := false
-		for _, f := range []string{".claude/settings.json", ".claude/settings.local.json"} {
-			if data, err := os.ReadFile(filepath.Join(home, f)); err == nil && strings.Contains(string(data), "daleq hook") {
-				found = true
-			}
-		}
-		_ = filepath.WalkDir(filepath.Join(home, ".claude", "plugins"), func(p string, d fs.DirEntry, err error) error {
-			if err == nil && !d.IsDir() && d.Name() == "hooks.json" {
-				if data, err := os.ReadFile(p); err == nil && strings.Contains(string(data), "daleq hook") {
-					found = true
-					return fs.SkipAll
-				}
-			}
-			return nil
-		})
-		if found {
+	if dir := claudeConfigDir(); dir != "" {
+		hook, mcp := claudeSetup(dir)
+		if hook {
 			ok("Claude Code hook installed")
 		} else {
-			warn("no Claude Code hook found: install the daleq plugin, or add `daleq hook pretooluse` as a PreToolUse hook for Bash")
+			warn("no Claude Code hook found in %s: install the daleq plugin, or add `daleq hook pretooluse` as a PreToolUse hook for Bash", dir)
+		}
+		if mcp || projectMCP() {
+			ok("Claude Code MCP server registered")
+		} else {
+			warn("no daleq MCP server registered with Claude Code in %s: install the daleq plugin, or `claude mcp add --scope user daleq -- daleq mcp`", dir)
 		}
 	}
 	if failed > 0 {
 		return 1, nil
 	}
 	return 0, nil
+}
+
+// claudeConfigDir is Claude Code's configuration directory: $CLAUDE_CONFIG_DIR, or ~/.claude.
+func claudeConfigDir() string {
+	if d := os.Getenv("CLAUDE_CONFIG_DIR"); d != "" {
+		return d
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, ".claude")
+	}
+	return ""
+}
+
+// mcpEntry matches an MCP server entry that runs daleq.
+var mcpEntry = regexp.MustCompile(`"command"\s*:\s*"[^"]*daleq(\.exe)?"`)
+
+// claudeSetup reports whether Claude Code's configuration in dir has the daleq hook and the daleq MCP server: in
+// the user settings, the user's MCP servers (.claude.json, which sits in the home directory when dir is ~/.claude),
+// or an installed plugin.
+func claudeSetup(dir string) (hook, mcp bool) {
+	for _, f := range []string{"settings.json", "settings.local.json"} {
+		if data, err := os.ReadFile(filepath.Join(dir, f)); err == nil && strings.Contains(string(data), "daleq hook") {
+			hook = true
+		}
+	}
+	userJSON := filepath.Join(dir, ".claude.json")
+	if os.Getenv("CLAUDE_CONFIG_DIR") == "" {
+		userJSON = filepath.Join(filepath.Dir(dir), ".claude.json")
+	}
+	if data, err := os.ReadFile(userJSON); err == nil && mcpEntry.Match(data) {
+		mcp = true
+	}
+	_ = filepath.WalkDir(filepath.Join(dir, "plugins"), func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		switch d.Name() {
+		case "hooks.json":
+			if data, err := os.ReadFile(p); err == nil && strings.Contains(string(data), "daleq hook") {
+				hook = true
+			}
+		case ".mcp.json", "plugin.json":
+			if data, err := os.ReadFile(p); err == nil && mcpEntry.Match(data) {
+				mcp = true
+			}
+		}
+		if hook && mcp {
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return hook, mcp
+}
+
+// projectMCP reports whether the current directory's .mcp.json (a project-scoped server) runs daleq.
+func projectMCP() bool {
+	data, err := os.ReadFile(".mcp.json")
+	return err == nil && mcpEntry.Match(data)
+}
+
+// samePath reports whether two paths name the same file, through symlinks.
+func samePath(a, b string) bool {
+	if ra, err := filepath.EvalSymlinks(a); err == nil {
+		a = ra
+	}
+	if rb, err := filepath.EvalSymlinks(b); err == nil {
+		b = rb
+	}
+	if fa, err := os.Stat(a); err == nil {
+		if fb, err := os.Stat(b); err == nil {
+			return os.SameFile(fa, fb)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// installAdvice says how to get daleq onto PATH on this OS.
+func installAdvice() string {
+	if runtime.GOOS == "windows" {
+		return "download daleq_windows_amd64.exe or daleq_windows_arm64.exe from the GitHub releases, rename it to daleq.exe " +
+			"and put it in a directory on PATH (or `go build -o DIR\\daleq.exe ./cmd/daleq` from a checkout, DIR being on PATH)"
+	}
+	return "/daleq-setup in Claude Code, scripts/install-release.sh, or scripts/install.sh from a checkout; then add ~/.local/bin to PATH"
+}
+
+// stopAdvice says how to stop the daemon whose pid is in pidFile on this OS.
+func stopAdvice(pidFile string) string {
+	pid := "PID"
+	if data, err := os.ReadFile(pidFile); err == nil {
+		if p := strings.TrimSpace(string(data)); p != "" {
+			pid = p
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return "stop it (taskkill /F /PID " + pid + ", or in PowerShell Stop-Process -Id " + pid + ")"
+	}
+	return "stop it (kill " + pid + ")"
 }

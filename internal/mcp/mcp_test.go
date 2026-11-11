@@ -249,7 +249,8 @@ func TestMCPLeaseIsRenewedByCallsAndReleasedWhenTheSessionEnds(t *testing.T) {
 	healed := filepath.Join(t.TempDir(), "healed")
 	pools, _ := json.Marshal(map[string]any{"phones": map[string]any{"slots": []string{"p-a"}, "heal": "echo $DALEQ_SLOT >> " + healed}})
 	cl := startDaemonWith(t, server.Config{PollMillis: 30, Plugins: map[string]json.RawMessage{"shell": pools}})
-	t.Setenv("CLAUDE_SESSION_ID", "sess-42")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	t.Setenv("CLAUDE_SESSION_ID", "sess-42") // the older name still works
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	served := make(chan struct{})
@@ -322,4 +323,50 @@ func TestSubmitAppliesProjectConfig(t *testing.T) {
 	if out, isErr := s.tool("daleq_submit", map[string]any{"cmd": "true", "cwd": dir}); !isErr {
 		t.Fatalf("a broken config must stop the submit: %v", out)
 	}
+}
+
+func TestSubmitResultNamesCwdAndCappedValues(t *testing.T) {
+	cl := startDaemon(t)
+	s := newSession(t, cl)
+	dir := t.TempDir()
+	out, isErr := s.tool("daleq_submit", map[string]any{"cmd": "true", "cwd": dir, "key": "-", "timeout_sec": 86400, "wait_sec": 10})
+	if isErr || out["cwd"] != dir {
+		t.Fatalf("%v", out)
+	}
+	adj, _ := out["adjusted"].([]any)
+	if len(adj) != 1 || !strings.Contains(adj[0].(string), "86400") || !strings.Contains(adj[0].(string), "21600") {
+		t.Fatalf("adjusted %v", out["adjusted"])
+	}
+	if out, isErr := s.tool("daleq_submit", map[string]any{"cmd": "true", "cwd": dir, "timeout": 5}); !isErr || !strings.Contains(out["error"].(string), "unknown argument timeout") {
+		t.Fatalf("%v", out)
+	}
+	if out, isErr := s.tool("daleq_wait", map[string]any{"id": "x"}); !isErr || !strings.Contains(out["error"].(string), "valid arguments: max_seconds, ref, until_ready") {
+		t.Fatalf("%v", out)
+	}
+}
+
+func TestHighlightsPreferErrorsToWarnings(t *testing.T) {
+	cl := startDaemon(t)
+	s := newSession(t, cl)
+	cmd := `for i in $(seq 15); do echo "file.c:$i:3: warning: unused variable [-Wunused]"; done; ` +
+		`echo "file.c:20:5: error: expected ';'"; for i in $(seq 40); do echo "  context $i"; done; exit 1`
+	out, isErr := s.tool("daleq_submit", map[string]any{"cmd": cmd, "cwd": t.TempDir(), "key": "-", "wait_sec": 10})
+	if isErr || out["state"] != "failed" {
+		t.Fatalf("%v", out)
+	}
+	h, _ := out["highlights"].([]any)
+	if len(h) != 1 || !strings.HasSuffix(h[0].(string), "file.c:20:5: error: expected ';'") {
+		t.Fatalf("highlights %q", h)
+	}
+}
+
+func TestReadyJobSaysWhenItStops(t *testing.T) {
+	cl := startDaemon(t)
+	s := newSession(t, cl)
+	out, isErr := s.tool("daleq_submit", map[string]any{"cmd": "echo listening on 1; sleep 30", "cwd": t.TempDir(), "kind": "io",
+		"ready_on": "listening on", "timeout_sec": 60, "wait_sec": 10})
+	if isErr || out["state"] != "ready" || out["stops_at"] == nil || !strings.Contains(out["next"].(string), "timeout_sec (60)") {
+		t.Fatalf("%v", out)
+	}
+	s.tool("daleq_cancel", map[string]any{"ref": out["id"]})
 }

@@ -461,3 +461,41 @@ func TestPingReportsBuild(t *testing.T) {
 		t.Fatalf("ping = %+v", res)
 	}
 }
+
+func TestUserKeysBelongToADirectory(t *testing.T) {
+	d := newDaemon(t, Config{})
+	a, b := t.TempDir(), t.TempDir()
+	ja, err := d.Submit(model.Request{Cmd: "sleep 2", Cwd: a, Key: "build"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jb, err := d.Submit(model.Request{Cmd: "sleep 2", Cwd: b, Key: "build"})
+	if err != nil || jb.Attached || jb.ID == ja.ID {
+		t.Fatalf("another directory with the same key is another job: %v %+v", err, jb.Job)
+	}
+	again, err := d.Submit(model.Request{Cmd: "sleep 2", Cwd: a, Key: "build"})
+	if err != nil || !again.Attached || again.ID != ja.ID {
+		t.Fatalf("same directory and command attaches: %v %+v", err, again.Job)
+	}
+	if _, err := d.Submit(model.Request{Cmd: "sleep 3", Cwd: a, Key: "build"}); err == nil || !strings.Contains(err.Error(), "different command") {
+		t.Fatalf("a running job's key with another command: %v", err)
+	}
+}
+
+func TestAttachingToARunOfOlderSourceSaysSo(t *testing.T) {
+	d := newDaemon(t, Config{})
+	dir := gitRepo(t)
+	r := model.Request{Cmd: "sleep 2", Cwd: dir}
+	a, _ := d.Submit(r)
+	b, _ := d.Submit(r)
+	if !b.Attached || b.SourceChanged {
+		t.Fatalf("unchanged tree: %+v", b)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "new.go"), []byte("package x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := d.Submit(r)
+	if !c.Attached || c.ID != a.ID || !c.SourceChanged {
+		t.Fatalf("changed tree: attached %v, source_changed %v", c.Attached, c.SourceChanged)
+	}
+}

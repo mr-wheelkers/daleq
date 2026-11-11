@@ -595,7 +595,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		fmt.Fprintln(stderr, note)
 	}
 	if r.Session == "" {
-		r.Session = os.Getenv("CLAUDE_SESSION_ID")
+		r.Session = client.SessionID()
 	}
 	if cl.Remote == nil {
 		noteUnforwarded(cl, r.Env, stderr)
@@ -617,6 +617,9 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		} else {
 			fmt.Fprintf(stderr, "daleq: %s %s\n", v.ID, describeState(v))
 		}
+		if v.SourceChanged {
+			fmt.Fprintf(stderr, "daleq: %s\n", staleAttachNote(v.ID))
+		}
 		return 0, nil
 	}
 	if n := reusedNote(v); n != "" && !*asJSON {
@@ -624,7 +627,15 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	} else if v.Attached {
 		fmt.Fprintf(stderr, "daleq: attached to %s (%s)\n", v.ID, v.State)
 	}
+	if v.SourceChanged {
+		fmt.Fprintf(stderr, "daleq: %s\n", staleAttachNote(v.ID))
+	}
 	return finishWait(cl, v.ID, time.Duration(*maxWait)*time.Second, *untilReady, *asJSON, quietLevel(*quiet, *quieter), *summary, stdout, stderr)
+}
+
+// staleAttachNote warns that submit joined a run that started before the caller's latest changes.
+func staleAttachNote(id string) string {
+	return "attached to a run started before your changes, so it does not test them; daleq cancel " + id + " and submit again to test them"
 }
 
 // passes reports whether --pass-env patterns (NAME, or PREFIX*) name the variable k.
