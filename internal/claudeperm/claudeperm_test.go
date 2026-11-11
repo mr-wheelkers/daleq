@@ -123,3 +123,71 @@ func TestLoadFailsOnABrokenSettingsFile(t *testing.T) {
 		t.Fatal("a broken settings file was ignored")
 	}
 }
+
+// Every way past a deny rule that the cross-platform test round found, on each shell that would run it.
+func TestDeniedSeesThroughShellSyntax(t *testing.T) {
+	rs := rules(t, "Bash(rm:*)", "Bash(del:*)", "Bash(Remove-Item:*)", "Bash(curl:*)")
+	for cmd, shells := range map[string][]string{
+		// sh
+		"echo $(rm -f victim)":               {Sh},
+		"echo `rm -f victim`":                {Sh},
+		"echo \"$(rm -f victim)\"":           {Sh},
+		"cat <(rm -f victim)":                {Sh},
+		"FOO=1 command rm -f victim":         {Sh},
+		"if true; then rm -f victim; fi":     {Sh},
+		"while false; do rm -f victim; done": {Sh},
+		"time rm -f victim":                  {Sh},
+		"nohup rm -f victim":                 {Sh},
+		"env rm -f victim":                   {Sh},
+		"env -i A=1 rm -f victim":            {Sh},
+		"nice -n 5 rm -f victim":             {Sh},
+		"sudo -u bob rm -f victim":           {Sh},
+		"timeout 10 rm -f victim":            {Sh},
+		"xargs rm -f <<< victim":             {Sh},
+		"xargs -I {} rm {} < list":           {Sh},
+		"/bin/rm -f victim":                  {Sh},
+		"sh -c \"rm -f victim\"":             {Sh},
+		"bash -lc 'cd /tmp && rm -f victim'": {Sh},
+		"eval 'rm -f victim'":                {Sh},
+		`find . -name x -exec rm {} \;`:      {Sh},
+		// cmd.exe
+		`dir C:\& del victim`:          {Cmd},
+		`echo ' & del victim & echo '`: {Cmd},
+		"@del victim":                  {Cmd},
+		"cmd /c del victim":            {Cmd},
+		"cmd.exe /s /c \"del victim\"": {Cmd},
+		"DEL victim":                   {Cmd},
+		"erase victim":                 {Cmd},
+		"C:\\Windows\\System32\\curl.exe -o x https://e": {Cmd},
+		"(echo a) & (del victim)":                        {Cmd},
+		// PowerShell
+		"ri victim":                              {PowerShell},
+		"echo 1; Remove-Item victim":             {PowerShell},
+		"& { remove-item victim }":               {PowerShell},
+		"iex 'Remove-Item victim'":               {PowerShell},
+		"Invoke-WebRequest https://e -OutFile x": {PowerShell},
+		"powershell -Command \"ri victim\"":      {Cmd},
+		"pwsh -c 'Remove-Item victim'":           {Sh},
+	} {
+		if _, ok := DeniedIn(rs, cmd, shells...); !ok {
+			t.Errorf("should be denied under %v: %q", shells, cmd)
+		}
+		if _, ok := Denied(rs, cmd); !ok {
+			t.Errorf("should be denied when the shell is not known: %q", cmd)
+		}
+	}
+	for cmd, shells := range map[string][]string{
+		"echo 'a; rm -rf b'":       {Sh, Cmd},
+		"rmdir build":              {Sh, Cmd, PowerShell},
+		"echo rm -rf":              {Sh},
+		"git commit -m \"del x\"":  {Sh, Cmd},
+		"grep -r curl src":         {Sh},
+		"go test ./... -run 'A|B'": {Sh},
+		"make -C dir test":         {Sh},
+		"RM victim":                {Sh}, // case matters to sh
+	} {
+		if r, ok := DeniedIn(rs, cmd, shells...); ok {
+			t.Errorf("should be allowed under %v: %q (matched %s)", shells, cmd, r.Text())
+		}
+	}
+}

@@ -5,13 +5,16 @@ package pack
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -58,6 +61,9 @@ func Pack(w io.Writer, root, pattern string) (int, error) {
 				hdr.Name += "/"
 			}
 			hdr.Uname, hdr.Gname = "", ""
+			if sniffExec && info.Mode().IsRegular() && looksExecutable(path) {
+				hdr.Mode |= 0o755 // Windows keeps no exec bit: a Linux binary built here must still run there
+			}
 			if err := tw.WriteHeader(hdr); err != nil {
 				return err
 			}
@@ -364,4 +370,30 @@ func rooted(p string) bool {
 	}
 	return filepath.IsAbs(p) || p[0] == '/' || p[0] == '\\' || filepath.VolumeName(p) != "" ||
 		(len(p) >= 2 && p[1] == ':')
+}
+
+// sniffExec: the file system keeps no exec bit (Windows), so Pack marks executables by their content.
+var sniffExec = runtime.GOOS == "windows"
+
+// looksExecutable reports whether a file starts like a program another OS would run: an ELF or Mach-O binary, or a
+// script with a #! line.
+func looksExecutable(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var b [4]byte
+	n, _ := io.ReadFull(f, b[:])
+	h := b[:n]
+	switch {
+	case bytes.HasPrefix(h, []byte("#!")), bytes.Equal(h, []byte("\x7fELF")):
+		return true
+	case n == 4:
+		switch binary.BigEndian.Uint32(h) {
+		case 0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, 0xcafebabe: // Mach-O 32/64, either byte order; universal
+			return true
+		}
+	}
+	return false
 }

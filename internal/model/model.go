@@ -132,6 +132,10 @@ type Request struct {
 	Needs    []string `json:"needs,omitempty"`     // capabilities, e.g. "go>=1.23", "xcode"
 	MemoryMB int      `json:"memory_mb,omitempty"` // memory it needs; nodes are not overbooked
 	Shell    string   `json:"shell,omitempty"`     // "" (sh, cmd.exe on Windows), sh, bash, cmd, powershell, pwsh
+	// ShellFamily ("sh" or "cmd") is set when Shell is "" and the command uses shell syntax: the family of the
+	// submitter's default shell it was written for. Placement keeps the job off nodes whose default shell is the
+	// other family (a sh command on cmd.exe, or the reverse).
+	ShellFamily string `json:"shell_family,omitempty"`
 
 	// Key makes submits idempotent: resubmitting an active or successfully finished job with the same key (and an
 	// unchanged source tree) attaches to it instead of running again. Empty = derived from cmd + cwd + env + the

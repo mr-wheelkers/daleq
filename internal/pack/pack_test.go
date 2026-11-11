@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -181,4 +182,45 @@ func TestCheckRel(t *testing.T) {
 			t.Errorf("%q accepted", bad)
 		}
 	}
+}
+
+// Where the file system keeps no exec bit (Windows), programs are packed executable by their content, so a Linux
+// binary or a script built there runs where it is unpacked.
+func TestPackMarksProgramsExecutableWithoutExecBits(t *testing.T) {
+	old := sniffExec
+	sniffExec = true
+	defer func() { sniffExec = old }()
+	src := t.TempDir()
+	for name, body := range map[string]string{"elf": "\x7fELF\x02\x01", "macho": "\xcf\xfa\xed\xfe\x07", "script": "#!/bin/sh\necho hi\n", "data.txt": "hello\n"} {
+		if err := os.WriteFile(filepath.Join(src, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	if _, err := Pack(&buf, src, "*"); err != nil {
+		t.Fatal(err)
+	}
+	modes := map[string]int64{}
+	tr := tar.NewReader(mustGzip(t, &buf))
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			break
+		}
+		modes[h.Name] = h.Mode & 0o111
+	}
+	for name, exec := range map[string]bool{"elf": true, "macho": true, "script": true, "data.txt": false} {
+		if (modes[name] != 0) != exec {
+			t.Errorf("%s: exec bits %o", name, modes[name])
+		}
+	}
+}
+
+func mustGzip(t *testing.T, r io.Reader) io.Reader {
+	t.Helper()
+	gz, err := gzip.NewReader(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return gz
 }

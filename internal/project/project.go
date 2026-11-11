@@ -35,6 +35,7 @@ type Applied struct {
 	Needs     []string // the tool requirements it added ([requires] and the task's needs)
 	Task      string   // the task it ran, when the request named one
 	Pinned    bool     // it pinned the job to this machine, because a value only makes sense here
+	Ignored   []string // keys this daleq does not know (a newer one wrote them, or a typo): skipped, not fatal
 }
 
 // Task is a named command of the project: `daleq run NAME`, or task over MCP.
@@ -72,6 +73,7 @@ type config struct {
 	idleTimeout *int
 	keepAwake   *bool
 	privileged  []string // variables the local file set that a committed file may not (see refused)
+	ignored     []string // unknown keys, "file: key", skipped so an older daleq still runs a newer file
 }
 
 // load reads the project config of the checkout holding dir. root is "" when there is none.
@@ -119,6 +121,10 @@ func Tasks(dir string) ([]Task, error) {
 	return out, nil
 }
 
+// errUnknown marks a key this daleq does not know. It is skipped with a warning, not an error: a .daleq.toml
+// written for a newer daleq (a new table or field) must not stop an older one from running anything in the checkout.
+var errUnknown = errors.New("unknown key")
+
 // Apply fills r from the project config of r.Cwd. What the request sets itself always wins. When r names a Task,
 // the task's command (with r.Cmd appended as extra arguments) runs in the task's directory.
 func Apply(r *model.Request) (Applied, error) {
@@ -133,6 +139,7 @@ func Apply(r *model.Request) (Applied, error) {
 		}
 		return out, nil
 	}
+	out.Ignored = cfg.ignored
 	local := false
 	own := capability.NeedNames(r.Needs) // the request's own needs win over the project's, tool by tool
 	if r.Task != "" {
@@ -401,7 +408,9 @@ func (c *config) read(path, root, main string, local bool) error {
 	}
 	sort.Strings(keys) // the same broken file reports the same error
 	for _, k := range keys {
-		if err := c.set(k, values[k], root, main, local); err != nil {
+		if err := c.set(k, values[k], root, main, local); errors.Is(err, errUnknown) {
+			c.ignored = append(c.ignored, filepath.Base(path)+": "+k)
+		} else if err != nil {
 			return fmt.Errorf("%s: %v", path, err)
 		}
 	}
@@ -414,8 +423,8 @@ func (c *config) set(key string, v tomlite.Value, root, main string, local bool)
 	}
 	if tool, ok := strings.CutPrefix(key, "requires."); ok {
 		if _, known := capability.Lookup(tool); !known {
-			return fmt.Errorf("%s: daleq can only check the tools in its catalog (%s); "+
-				"name others in a task's needs, matched against node tags", key, strings.Join(capability.Names(), ", "))
+			return fmt.Errorf("%w %s: daleq can only check the tools in its catalog (%s); "+
+				"name others in a task's needs, matched against node tags", errUnknown, key, strings.Join(capability.Names(), ", "))
 		}
 		need, err := requirement(tool, v)
 		if err != nil {
@@ -483,7 +492,7 @@ func (c *config) set(key string, v tomlite.Value, root, main string, local bool)
 		}
 		c.keepAwake = &b
 	default:
-		return fmt.Errorf("unknown key %s (expected [env], [requires], [tasks.NAME] or defaults.kind, weight, timeout, idle_timeout, keep_awake)", key)
+		return fmt.Errorf("%w %s (expected [env], [requires], [tasks.NAME] or defaults.kind, weight, timeout, idle_timeout, keep_awake)", errUnknown, key)
 	}
 	return nil
 }
@@ -658,8 +667,8 @@ func (c *config) setTask(rest string, v tomlite.Value, root, main string, local 
 	case "outputs":
 		t.Outputs, err = list()
 	default:
-		return fmt.Errorf("unknown key %s (a task has cmd, dir, description, kind, weight, timeout, idle_timeout, "+
-			"fail_on, ready_on, needs, locks, outputs and [tasks.%s.env])", key, name)
+		return fmt.Errorf("%w %s (a task has cmd, dir, description, kind, weight, timeout, idle_timeout, "+
+			"fail_on, ready_on, needs, locks, outputs and [tasks.%s.env])", errUnknown, key, name)
 	}
 	return err
 }

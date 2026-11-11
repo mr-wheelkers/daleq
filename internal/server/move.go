@@ -286,7 +286,9 @@ func (d *Daemon) peersLocked() []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(host string) {
-		if host == "" || seen[host] {
+		// A link-local address means something only on the link and interface it was seen on (fe80::…%en0).
+		ip := net.ParseIP(strings.SplitN(host, "%", 2)[0])
+		if host == "" || seen[host] || strings.Contains(host, "%") || (ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLoopback())) {
 			return
 		}
 		seen[host] = true
@@ -297,6 +299,17 @@ func (d *Daemon) peersLocked() []string {
 		add(n.info.Hostname)
 	}
 	sort.Strings(out)
+	// The address everyone joined with comes first: a node that lost the coordinator tries it before other names.
+	if host, _, err := net.SplitHostPort(d.ClusterAddr); err == nil && host != "" {
+		first := net.JoinHostPort(host, d.ClusterPort)
+		list := []string{first}
+		for _, p := range out {
+			if p != first {
+				list = append(list, p)
+			}
+		}
+		out = list
+	}
 	return out
 }
 

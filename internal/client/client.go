@@ -138,11 +138,18 @@ func (c Client) Call(req server.Request) (server.Response, error) {
 		req.Job = &j
 	}
 	if c.Cluster && req.Op == server.OpSubmit && req.Job != nil && req.Job.Snapshot == nil && !req.Job.Here && req.Job.Cwd != "" {
-		if err := c.attachSnapshot(req.Job); err != nil {
+		err := c.attachSnapshot(req.Job)
+		if err != nil && isUnreachable(err) && c.useJoined() {
+			err = c.attachSnapshot(req.Job)
+		}
+		if err != nil {
 			return server.Response{}, err
 		}
 	}
 	res, err := c.send(req)
+	if err != nil && isUnreachable(err) && c.useJoined() {
+		res, err = c.send(req)
+	}
 	if err != nil && c.AutoStart && isUnreachable(err) && c.Remote == nil {
 		if serr := c.startDaemon(); serr != nil {
 			return res, fmt.Errorf("%w: %v (start failed: %v)", ErrUnavailable, c.Paths.ExplainSocketError(err), serr)
@@ -193,6 +200,26 @@ func IsUsage(err error) bool {
 // A command handed to daleq never passes Claude Code's own Bash check, so this is where the user's rules hold.
 // It runs where the job is submitted (the agent's machine), with the settings of the job's directory and of the
 // submitter's (Claude Code starts the MCP server in its project).
+// jobShells is the shell, or the shells, that may run a job's command, for the deny check: the one it names, else
+// the default of the OS or shell family it is pinned to, else any (it may land on a node of either kind).
+func jobShells(j model.Request) []string {
+	switch j.Shell {
+	case "sh", "bash":
+		return []string{claudeperm.Sh}
+	case "cmd":
+		return []string{claudeperm.Cmd}
+	case "powershell", "pwsh":
+		return []string{claudeperm.PowerShell}
+	}
+	switch {
+	case j.OS == "windows" || j.ShellFamily == "cmd":
+		return []string{claudeperm.Cmd}
+	case j.OS != "" || j.ShellFamily == "sh":
+		return []string{claudeperm.Sh}
+	}
+	return claudeperm.AnyShell
+}
+
 func checkClaudeDeny(j model.Request) error {
 	wd, _ := os.Getwd()
 	rules, err := claudeperm.Load(j.Cwd, wd)
@@ -200,14 +227,31 @@ func checkClaudeDeny(j model.Request) error {
 		return &Error{Code: "denied", Msg: fmt.Sprintf("refused: cannot read Claude Code's permission rules (%v); "+
 			"fix the file so its Bash deny rules can be checked", err)}
 	}
-	for _, c := range []struct{ what, cmd string }{{"command", j.Cmd}, {"notify command", j.Notify}} {
-		if r, denied := claudeperm.Denied(rules, c.cmd); denied {
+	for _, c := range []struct {
+		what, cmd string
+		shells    []string
+	}{{"command", j.Cmd, jobShells(j)}, {"notify command", j.Notify, claudeperm.AnyShell}} {
+		if r, denied := claudeperm.DeniedIn(rules, c.cmd, c.shells...); denied {
 			return &Error{Code: "denied", Msg: fmt.Sprintf("refused: the job's %s matches the Claude Code permission rule "+
 				"deny %s (in %s). daleq honours Bash deny rules; this command is not to be run. Ask the user.",
 				c.what, r.Text(), r.Source)}
 		}
 	}
 	return nil
+}
+
+// useJoined points a node's client back at the address it joined with, when the coordinator was last followed under
+// another name and that one no longer answers. It reports whether it changed anything.
+func (c Client) useJoined() bool {
+	if c.Remote == nil {
+		return false
+	}
+	cfg, err := cluster.Load(c.Paths)
+	if err != nil || cfg.Role != cluster.Node || cfg.Joined == "" || cfg.Joined == c.Remote.Addr() {
+		return false
+	}
+	c.Remote.SetAddr(cfg.Joined)
+	return true
 }
 
 func isUnreachable(err error) bool {

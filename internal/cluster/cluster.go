@@ -55,9 +55,12 @@ const DefaultPort = 7787
 
 // Config is cluster.json.
 type Config struct {
-	Role          string `json:"role"`
-	NodeID        string `json:"node_id"`
-	Coordinator   string `json:"coordinator"`      // host:port nodes and clients dial
+	Role        string `json:"role"`
+	NodeID      string `json:"node_id"`
+	Coordinator string `json:"coordinator"` // host:port nodes and clients dial
+	// Joined is the address this node joined with. It is not rewritten when the node finds the coordinator under
+	// another name while looking for it, so the node and its clients try it again first.
+	Joined        string `json:"joined,omitempty"`
 	Listen        string `json:"listen,omitempty"` // coordinator: the address it listens on
 	CAFingerprint string `json:"ca_fingerprint"`
 }
@@ -705,7 +708,7 @@ func CompleteJoin(p store.Paths, res JoinResponse, nodeID, coordinator, fingerpr
 	if _, err := tls.LoadX509KeyPair(file(p, "node.pem"), file(p, "node.key")); err != nil {
 		return fmt.Errorf("certificate does not match the key: %w", err)
 	}
-	return Save(p, Config{Role: Node, NodeID: nodeID, Coordinator: coordinator, CAFingerprint: strings.ToLower(fingerprint)})
+	return Save(p, Config{Role: Node, NodeID: nodeID, Coordinator: coordinator, Joined: coordinator, CAFingerprint: strings.ToLower(fingerprint)})
 }
 
 // Leave forgets this home's cluster membership, with the state snapshot and peer list it kept (the coordinator

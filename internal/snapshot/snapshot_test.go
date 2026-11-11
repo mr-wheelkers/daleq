@@ -197,3 +197,46 @@ func TestCheckoutRefusesHostileSnapshot(t *testing.T) {
 		}
 	}
 }
+
+// A clone with core.autocrlf=true has CRLF in its work tree and LF in its commits. Its snapshot carries only the
+// real edits, as LF: a clean tree arrives clean, and a script runs on Linux.
+func TestSnapshotOfAutocrlfCloneShipsCommittedLineEndings(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	base := t.TempDir()
+	src := filepath.Join(base, "src")
+	run(t, base, "git", "init", "-q", src)
+	run(t, src, "git", "config", "core.autocrlf", "true")
+	write(t, filepath.Join(src, "run.sh"), "#!/bin/sh\necho ok\n")
+	write(t, filepath.Join(src, "a.txt"), "one\n")
+	run(t, src, "git", "add", "-A")
+	run(t, src, "git", "commit", "-q", "-m", "first")
+	// The work tree as a Windows checkout has it.
+	write(t, filepath.Join(src, "run.sh"), "#!/bin/sh\r\necho ok\r\n")
+	write(t, filepath.Join(src, "a.txt"), "one\r\n")
+	here := blob.Store{Root: filepath.Join(base, "blobs-here")}
+	snap, err := Take(src, here)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Patch != "" {
+		t.Fatalf("a clean autocrlf tree made a patch")
+	}
+	write(t, filepath.Join(src, "a.txt"), "one\r\ntwo\r\n")
+	if snap, err = Take(src, here); err != nil || snap.Patch == "" {
+		t.Fatalf("an edit made no patch: %v", err)
+	}
+	node := filepath.Join(base, "node")
+	fetch := func(sha string) (io.ReadCloser, error) { return here.Open(sha) }
+	cwd, err := Checkout(context.Background(), node, "j", snap, blob.Store{Root: filepath.Join(node, "blobs")}, fetch, t.Logf, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, filepath.Join(cwd, "run.sh")); got != "#!/bin/sh\necho ok\n" {
+		t.Errorf("run.sh %q", got)
+	}
+	if got := read(t, filepath.Join(cwd, "a.txt")); got != "one\ntwo\n" {
+		t.Errorf("a.txt %q", got)
+	}
+}

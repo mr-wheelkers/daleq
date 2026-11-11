@@ -122,6 +122,9 @@ type Daemon struct {
 	NodeID string
 	// ClusterPort is the port this coordinator serves the cluster on ("" = not in a cluster).
 	ClusterPort string
+	// ClusterAddr is the host:port this coordinator advertises (cluster.json's coordinator): first in the peers
+	// it hands nodes, so a node that loses it tries the address everyone joined with before any other name.
+	ClusterAddr string
 	nodes       map[string]*nodeState
 	starts      map[string]StartOrder // assigned to a node, not yet handed to it
 	cancelSent  map[string]bool

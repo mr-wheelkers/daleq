@@ -346,7 +346,8 @@ PORT = "5173"
 ```
 
 `daleq tasks` lists them, `daleq run test -- -run TestFoo` runs one and waits (arguments after `--` are appended to
-its command; it is `submit --wait --task test`, so every submit flag works and wins over the task). Over MCP:
+its command; it is `submit --wait --task test`, so every submit flag works and wins over the task). To start a task
+without waiting, use `daleq submit --task test [-- ARGS]`, which prints the job id at once. Over MCP:
 `daleq_tasks`, and `daleq_submit` with `task` and `task_args`. A task runs in its `dir` from wherever you are in the
 checkout. Its keys are `cmd` (required), `dir`, `description`, `kind`, `weight`, `timeout`, `idle_timeout`,
 `fail_on`, `ready_on`, `needs`, `locks`, `outputs` and `[tasks.NAME.env]`. `.daleq.local.toml` can change a task for
@@ -512,7 +513,10 @@ daleq cluster backup-ca DIR                     # keep the CA key safe (needed t
   daleq fetch $B --to .          # unpack report.xml here, wherever B ran
   ```
   `--output` keeps a path or glob when the job succeeds (a missing one fails it); `--input JOB:OUTPUT[:DIR]` unpacks
-  it into the next job's directory before it starts; `--after JOB` only orders. A downstream job waits (`after
+  it into the next job's directory before it starts. When that job runs on the machine it was submitted from, that
+  directory is your checkout itself (the job runs where you are), so the input lands in your work tree: give it a
+  DIR (`--input $A:build/app:.daleq-in`) and gitignore it to keep the tree clean; on another machine it lands in the
+  job's own checkout. The submit says where. `--after JOB` only orders. A downstream job waits (`after
   JOB (running)`) and is cancelled with the reason when an upstream job fails. MCP: `outputs`, `inputs`, `after`,
   and `daleq_fetch`. Outputs and input directories are relative paths that stay inside the job's directory on
   every OS (no `..`, root, drive or UNC prefix, with either slash). Unpacking, for an input or a fetch, never
