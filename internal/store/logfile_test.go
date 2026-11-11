@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func newJob(t *testing.T) Paths {
@@ -263,5 +264,31 @@ func TestReadLogChunkNeverCopiesTheMarker(t *testing.T) {
 			}
 		default:
 		}
+	}
+}
+
+func TestTailLinesAreBounded(t *testing.T) {
+	p := newJob(t)
+	w, err := OpenLog(p, "j", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write([]byte("first\n" + strings.Repeat("é", 100*1024) + "\nlast\n"))
+	w.Close()
+	got := strings.Split(p.TailLines("j", 30), "\n")
+	if len(got) != 3 || got[0] != "first" || got[2] != "last" || len(got[1]) > TailLineMax+len("…") ||
+		!strings.HasSuffix(got[1], "…") || !utf8.ValidString(got[1]) {
+		t.Fatalf("%d lines, the long one %d bytes", len(got), len(got[1]))
+	}
+	p2 := newJob(t)
+	w, _ = OpenLog(p2, "j", 0)
+	for i := 0; i < 100; i++ {
+		w.Write([]byte(strings.Repeat("x", 400) + "\n"))
+	}
+	w.Write([]byte("end\n"))
+	w.Close()
+	tail := p2.TailLines("j", 100)
+	if len(tail) > TailMax || !strings.HasSuffix(tail, "\nend") {
+		t.Fatalf("%d bytes", len(tail))
 	}
 }

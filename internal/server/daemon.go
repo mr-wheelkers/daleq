@@ -410,9 +410,19 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	now := d.Now()
 	if key != "" {
 		var match *model.Job
+		userKey := r.Key != "" // auto keys already include cmd and cwd
 		for _, j := range d.jobs {
 			if j.Key != key || j.CancelRequested {
 				continue
+			}
+			// A key the caller chose belongs to one directory: another repository (or worktree) using the same
+			// name gets a job of its own instead of attaching to this one.
+			if userKey && (j.Request.Cwd != r.Cwd || j.Request.Origin != r.Origin) {
+				continue
+			}
+			if userKey && j.State.Active() && j.Request.Cmd != r.Cmd {
+				return model.View{}, fmt.Errorf("%w: key %q is held by %s job %s, which runs a different command (%q); "+
+					"use another key, or cancel that job first", ErrBadRequest, key, j.State, j.ID, j.Request.Cmd)
 			}
 			// An active job is joined by key alone: two copies of one build at once is the worse mistake (and a
 			// running job may change the tree itself). A finished success is reused only for the same, known
@@ -429,6 +439,8 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 			d.saveLocked(match)
 			v := d.viewLocked(match)
 			v.Attached = true
+			// Joined a run that started from another source tree: it does not test the caller's changes.
+			v.SourceChanged = match.State.Active() && fp != "" && match.Fingerprint != "" && match.Fingerprint != fp
 			return v, nil
 		}
 	}

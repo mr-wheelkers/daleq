@@ -28,7 +28,7 @@ func cliDaemon(t *testing.T) {
 	t.Setenv("DALEQ_HOME", root)
 	t.Setenv("DALEQ_SOCKET", filepath.Join(root, "s.sock"))
 	t.Setenv("DALEQ_LEASE", "")
-	t.Setenv("CLAUDE_SESSION_ID", "sess-cli")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "sess-cli")
 	pools, _ := json.Marshal(map[string]any{"phones": map[string]any{"slots": []string{"p-a", "p-b"}, "heal": "true"}})
 	p := store.Paths{Root: root}
 	d, err := server.New(p, server.Config{PollMillis: 30, Plugins: map[string]json.RawMessage{"shell": pools}},

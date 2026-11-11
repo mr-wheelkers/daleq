@@ -253,7 +253,9 @@ type View struct {
 	DurationSec  *float64   `json:"duration_sec,omitempty"`
 	Tail         string     `json:"tail,omitempty"`     // last lines of output, on finished jobs
 	Attached     bool       `json:"attached,omitempty"` // submit matched an existing job by key
-	Waiting      string     `json:"waiting,omitempty"`  // queued: why it has not started yet
+	// SourceChanged: submit attached to an active job that started from another source tree than the caller's.
+	SourceChanged bool   `json:"source_changed,omitempty"`
+	Waiting       string `json:"waiting,omitempty"` // queued: why it has not started yet
 }
 
 // NotifyState tracks the completion callback of a finished job.

@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const segSuffix = ".seg"
@@ -298,7 +299,27 @@ func terminalLine(l string) string {
 	return l
 }
 
-// TailLines returns the last n lines of a job's output (reading at most the last 256 KiB).
+// Bounds of TailLines: a tail goes into tool results, where one minified-JS or progress line must not cost an agent
+// hundreds of kilobytes. The full lines stay in the log, for reading by offset.
+const (
+	TailLineMax = 500      // bytes kept of one line, as grep prints a match
+	TailMax     = 8 * 1024 // bytes of the whole tail; the last lines are kept
+)
+
+// cutLine shortens a line to TailLineMax bytes (on a UTF-8 boundary), marking the cut.
+func cutLine(l string) string {
+	if len(l) <= TailLineMax {
+		return l
+	}
+	i := TailLineMax
+	for i > 0 && !utf8.RuneStart(l[i]) {
+		i--
+	}
+	return l[:i] + "…"
+}
+
+// TailLines returns the last n lines of a job's output (reading at most the last 256 KiB), each cut at TailLineMax
+// bytes and at most TailMax bytes in all.
 func (p Paths) TailLines(id string, n int) string {
 	size := p.LogSize(id)
 	start := max(size-256*1024, 0)
@@ -310,13 +331,18 @@ func (p Paths) TailLines(id string, n int) string {
 	if start > 0 && len(lines) > 1 {
 		lines = lines[1:] // the first one is probably cut
 	}
-	for i, l := range lines {
-		lines[i] = terminalLine(l)
-	}
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
-	return strings.Join(lines, "\n")
+	total, keep := 0, len(lines)
+	for i := len(lines) - 1; i >= 0; i-- {
+		lines[i] = cutLine(terminalLine(lines[i]))
+		if total += len(lines[i]) + 1; total > TailMax && i < len(lines)-1 {
+			break
+		}
+		keep = i
+	}
+	return strings.Join(lines[keep:], "\n")
 }
 
 // GrepResult is the outcome of GrepLog.

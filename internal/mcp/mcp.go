@@ -9,10 +9,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/client"
@@ -43,8 +46,9 @@ type rpcResponse struct {
 const instructions = `daleq runs commands in the background under watchdogs and keeps their output and outcome on disk.
 Use it instead of running long or waiting commands (builds, test suites, installs, downloads, dev servers, polling,
 anything over ~1 minute) in Bash. daleq_submit returns a job id at once; daleq_wait blocks at most 120s and returns
-the current state, so call it again while the state is queued/running. Results survive your cooldowns: after a
-break, daleq_status/daleq_wait with the same id (or resubmit the same command: it attaches) instead of rerunning.
+the current state, so call it again while the state is queued/running. Pass cwd (your checkout) on every submit.
+Results survive your cooldowns: after a break, daleq_status/daleq_wait with the same id (or resubmit the same
+command: it attaches) instead of rerunning.
 Use kind=io for downloads, servers and polling; ready_on for servers ("listening on"); fail_on for fatal errors.
 For hands-on device work (screenshots, driving a simulator's UI), daleq_lease takes a slot of a pool (e.g. sim)
 for you and gives its device id; every daleq call renews it, a quiet lease is handed to queued jobs and then ends,
@@ -80,13 +84,28 @@ func (h *held) drop(id string) {
 	}
 }
 
-// Serve answers MCP requests from in until it is closed, then releases the leases the agent still holds.
+// Serve answers MCP requests from in until it is closed, then releases the leases the agent still holds. Stopped by
+// a signal instead (Claude Code ending the server with SIGTERM, Ctrl+C, a closed console on Windows), it releases
+// them too and exits the process, so a slot does not sit idle until its lease lapses.
 func Serve(cl client.Client, in io.Reader, out io.Writer) error {
 	leases := &held{}
 	cl.Leases = leases.list
-	defer func() {
-		for _, id := range leases.list() {
-			_, _ = cl.Call(server.Request{Op: server.OpRelease, Ref: id})
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			for _, id := range leases.list() {
+				_, _ = cl.Call(server.Request{Op: server.OpRelease, Ref: id})
+			}
+		})
+	}
+	defer release()
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	defer func() { signal.Stop(sigs); close(sigs) }() // no delivery after Stop: closing ends the goroutine
+	go func() {
+		if _, ok := <-sigs; ok {
+			release()
+			os.Exit(0)
 		}
 	}()
 	var wmu sync.Mutex
@@ -153,13 +172,73 @@ func handle(cl client.Client, leases *held, req rpcRequest) (any, *rpcError) {
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return nil, &rpcError{-32602, "bad params"}
 		}
-		text, err := call(cl, leases, p.Name, p.Arguments)
+		args, err := checkArgs(p.Name, p.Arguments)
+		if err != nil {
+			return map[string]any{"content": []any{map[string]any{"type": "text", "text": "error: " + err.Error()}}, "isError": true}, nil
+		}
+		text, err := call(cl, leases, p.Name, args)
 		if err != nil {
 			return map[string]any{"content": []any{map[string]any{"type": "text", "text": "error: " + err.Error()}}, "isError": true}, nil
 		}
 		return map[string]any{"content": []any{map[string]any{"type": "text", "text": text}}}, nil
 	}
 	return nil, &rpcError{-32601, "method not found: " + req.Method}
+}
+
+// argAliases are argument names a tool accepts besides its own, for ones agents use by analogy with other tools.
+var argAliases = map[string]map[string]string{
+	"daleq_wait": {"wait_sec": "max_seconds"},
+}
+
+// checkArgs refuses a call whose arguments the tool does not know or that lacks a required one, so a misspelled
+// argument (timeout for timeout_sec, id for ref) is an error the agent sees instead of silently using a default.
+func checkArgs(name string, raw json.RawMessage) (json.RawMessage, error) {
+	var schema map[string]any
+	for _, t := range tools() {
+		if t := t.(map[string]any); t["name"] == name {
+			schema = t["inputSchema"].(map[string]any)
+		}
+	}
+	if schema == nil {
+		return raw, nil // call reports the unknown tool
+	}
+	args := map[string]json.RawMessage{}
+	if len(bytes.TrimSpace(raw)) > 0 && string(bytes.TrimSpace(raw)) != "null" {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, fmt.Errorf("bad arguments: %v", err)
+		}
+	}
+	props := schema["properties"].(map[string]any)
+	for alias, real := range argAliases[name] {
+		if v, ok := args[alias]; ok {
+			if _, both := args[real]; !both {
+				args[real] = v
+			}
+			delete(args, alias)
+		}
+	}
+	var unknown []string
+	for k := range args {
+		if _, ok := props[k]; !ok {
+			unknown = append(unknown, k)
+		}
+	}
+	if len(unknown) > 0 {
+		valid := make([]string, 0, len(props))
+		for k := range props {
+			valid = append(valid, k)
+		}
+		sort.Strings(unknown)
+		sort.Strings(valid)
+		return nil, fmt.Errorf("unknown argument %s for %s; valid arguments: %s", strings.Join(unknown, ", "), name, strings.Join(valid, ", "))
+	}
+	required, _ := schema["required"].([]string)
+	for _, k := range required {
+		if v, ok := args[k]; !ok || string(v) == `""` || string(v) == "null" {
+			return nil, fmt.Errorf("%s is required", k)
+		}
+	}
+	return json.Marshal(args)
 }
 
 func obj(props map[string]any, required ...string) map[string]any {
@@ -192,14 +271,14 @@ func tools() []any {
 				"ok_exit": map[string]any{"type": "array", "items": map[string]any{"type": "integer"},
 					"description": "Exit codes besides 0 that mean success, e.g. [77] for a script's \"skipped\""},
 				"pipefail":         boolean("Default true. false: a pipeline's status is its last command's (plain sh)"),
-				"cwd":              str("Absolute working directory; default: the project directory"),
+				"cwd":              str("Absolute working directory. Always pass it (your repository or worktree): the default is the directory the daleq MCP server started in, which may be another tree"),
 				"kind":             map[string]any{"type": "string", "enum": []string{"cpu", "io"}, "description": "cpu: builds/tests (weighted pool); io: downloads, servers, polling"},
 				"weight":           num("CPU budget units, e.g. 4 for a full build, 1 for lint (default 1)"),
 				"priority":         num("Higher runs first (default 0); waiting jobs gain priority over time"),
-				"key":              str("Idempotency key; default derived from cmd+cwd+env and the source tree. \"-\" disables."),
+				"key":              str("Idempotency key; default derived from cmd+cwd+env and the source tree. A key you choose applies within cwd: the same key in another directory is another job. \"-\" disables."),
 				"force":            boolean("Run again even if the key matches a finished success"),
-				"timeout_sec":      num("Wall-clock limit (default 1800)"),
-				"idle_timeout_sec": num("Kill after this long without output (default 600, 0 = off)"),
+				"timeout_sec":      num("Wall-clock limit, also for a ready server (default 1800, max 21600; a larger value is lowered to the max)"),
+				"idle_timeout_sec": num("Kill after this long without output (default 600, 0 = off; not applied once ready)"),
 				"fail_on":          str("Regex on output that ends the job as failed (e.g. a fatal error line)"),
 				"ready_on":         str("Regex on output that marks the job ready but keeps it running (e.g. \"listening on\")"),
 				"locks": map[string]any{"type": "array", "description": "Named locks held while running",
@@ -245,7 +324,7 @@ func tools() []any {
 			"description": "Read a job's output: tail_lines for the end, offset (+max_bytes) to read incrementally (pass next_offset back to continue), " +
 				"or grep to get only the matching lines, each prefixed with its byte offset (read around one with offset).",
 			"inputSchema": obj(map[string]any{"ref": refProp, "offset": num("Byte offset to read (or grep) from"),
-				"max_bytes": num("Default 16384, max 1048576"), "tail_lines": num("Return only the last N lines"),
+				"max_bytes": num("Default 16384, max 1048576"), "tail_lines": num("Return only the last N lines (each cut at 500 bytes, 8 KiB in all; offset reads full lines)"),
 				"grep": str("Regexp (RE2; (?i) for any case), e.g. \"FAIL|panic|error:\": return only matching lines")}, "ref"),
 		},
 		map[string]any{
@@ -308,6 +387,8 @@ type summary struct {
 	LogSize      int64                   `json:"log_bytes"`
 	LogDropped   int64                   `json:"log_dropped_bytes,omitempty"`
 	Cmd          string                  `json:"cmd"`
+	Cwd          string                  `json:"cwd,omitempty"`
+	StopsAt      *time.Time              `json:"stops_at,omitempty"` // ready: when timeout_sec stops it
 	Tail         string                  `json:"tail,omitempty"`
 	Phase        string                  `json:"phase,omitempty"`
 	Progress     *model.Progress         `json:"progress,omitempty"` // real counts (tests done/total); total 0 = unknown
@@ -319,12 +400,15 @@ type summary struct {
 	Previous     string                  `json:"previous,omitempty"`    // submit ran it again: the last run of the same key, and why it was not reused
 	Highlights   []string                `json:"highlights,omitempty"`  // failed: the first failure lines above the tail, "OFFSET: line"
 	Warning      string                  `json:"warning,omitempty"`     // succeeded, yet the tail reads like a failure
+	Adjusted     []string                `json:"adjusted,omitempty"`    // submit: arguments the daemon changed (a cap)
 	Next         string                  `json:"next,omitempty"`
 }
 
 // FailureLine matches the lines test runners and compilers print when something failed. A succeeded job whose tail
 // has one probably hid a failure (`cmd; echo done`, `|| true`, a pipe with pipefail off).
 var FailureLine = regexp.MustCompile(`(?m)^(FAIL\b|--- FAIL|panic: |npm ERR!|error(\[E\d+\])?: |fatal: |Traceback \(most recent call last\))`)
+
+func ptr[T any](v T) *T { return &v }
 
 // sec rounds a time to whole seconds: agents don't need the microseconds, and they cost tokens.
 func sec(t *time.Time) *time.Time {
@@ -338,7 +422,7 @@ func sec(t *time.Time) *time.Time {
 func summarize(v model.View) summary {
 	s := summary{ID: v.ID, Key: v.Key, State: v.State, Attached: v.Attached, Position: v.Position, ExitCode: v.ExitCode,
 		KillReason: v.KillReason, StartedAt: sec(v.StartedAt), ReadyAt: sec(v.ReadyAt),
-		FinishedAt: sec(v.FinishedAt), LastOutputAt: sec(v.LastOutputAt), LogSize: v.LogSize, LogDropped: v.LogDropped, Cmd: v.Request.Cmd, Tail: v.Tail,
+		FinishedAt: sec(v.FinishedAt), LastOutputAt: sec(v.LastOutputAt), LogSize: v.LogSize, LogDropped: v.LogDropped, Cmd: v.Request.Cmd, Cwd: v.Request.Cwd, Tail: v.Tail,
 		Phase: v.Phase, Progress: v.Progress, Slots: v.Slots, Result: v.Result, Waiting: v.Waiting, Node: v.Node,
 		Outputs: v.Outputs, After: v.Request.After}
 	if v.StartedAt == nil {
@@ -353,6 +437,10 @@ func summarize(v model.View) summary {
 		s.Next = fmt.Sprintf("still %s: call daleq_wait {\"ref\":%q} again (or daleq_logs to peek)", v.State, v.ID)
 	case model.Ready:
 		s.Next = "ready and still running; daleq_cancel when done with it"
+		if v.StartedAt != nil && v.Request.TimeoutSec > 0 {
+			s.StopsAt = sec(ptr(v.StartedAt.Add(time.Duration(v.Request.TimeoutSec) * time.Second)))
+			s.Next += fmt.Sprintf("; timeout_sec (%d) stops it at stops_at: submit with a larger timeout_sec (max 21600) to keep a server longer", v.Request.TimeoutSec)
+		}
 	case model.Succeeded:
 		if l := FailureLine.FindString(v.Tail); l != "" {
 			s.Warning = fmt.Sprintf("exit 0, but the output has a %q line: a failure may be hidden (cmd; other, || true, or pipefail off)", strings.TrimSpace(l))
@@ -376,6 +464,9 @@ func summarize(v model.View) summary {
 				time.Since(*v.FinishedAt).Round(time.Second))
 		} else {
 			s.Next = "the same command was already " + string(v.State) + "; attached to it. " + s.Next
+		}
+		if v.SourceChanged {
+			s.Next = fmt.Sprintf("attached to a run started before your changes, so it does not test them: daleq_cancel {\"ref\":%q} and submit again to test them. ", v.ID) + s.Next
 		}
 	}
 	return s
@@ -461,14 +552,23 @@ func previousRun(cl client.Client, v model.View, force bool) string {
 
 // highlightLines are the lines test runners, compilers and package managers print where something went wrong.
 const highlightLines = `--- FAIL|^FAIL\b|panic: |fatal error: |WARNING: DATA RACE|^\s*(error|Error|ERROR)(\[\w+\])?: |npm ERR!|` +
-	`_test\.go:\d+: |^\S+\.\w+:\d+:\d+: |^Traceback \(most recent call last\)|^\s*\w*(Error|Exception): |\): error TS\d+: `
+	`_test\.go:\d+: |^Traceback \(most recent call last\)|^\s*\w*(Error|Exception): |\): error TS\d+: |:\d+(:\d+)?: (fatal )?error(\[\w+\])?: `
+
+// locationLines are "file.ext:LINE:COL: message" lines. Compilers print their errors so (Go's without the word
+// "error"), but also their warnings and notes, which can be many: they fill highlights only after highlightLines, and
+// without the warnings and notes.
+const locationLines = `^\S+\.\w+:\d+:\d+: `
+
+// notFailure matches compiler diagnostics that are not errors.
+var notFailure = regexp.MustCompile(`^\S+:\d+(:\d+)?: (warning|note|remark|info)(\[[^\]]*\])?: `)
 
 // maxHighlights caps the failure lines a failed job's result shows.
 const maxHighlights = 10
 
 // highlights finds the first failure lines of a finished job that lie above its tail, so an agent sees the first
 // error (a --- FAIL or DATA RACE far above the end of a stack trace) without paging through daleq_logs. The daemon
-// scans the whole output, the kept head and tail of a capped log included.
+// scans the whole output, the kept head and tail of a capped log included. Error lines are picked first, compiler
+// locations after them; the result is in output order.
 func highlights(cl client.Client, v model.View) []string {
 	if v.LogSize == 0 || v.LogSize <= int64(len(v.Tail))+1 {
 		return nil // the tail is the whole output
@@ -477,19 +577,42 @@ func highlights(cl client.Client, v model.View) []string {
 	for _, l := range strings.Split(v.Tail, "\n") {
 		inTail[l] = true
 	}
-	res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: v.ID, Grep: highlightLines, MaxBytes: 4096})
-	if err != nil || res.Grep == nil {
-		return nil // an older daemon has no grep: the tail still says what it can
+	type hit struct {
+		off  int64
+		text string
 	}
-	var out []string
-	for _, l := range strings.Split(strings.TrimSuffix(res.Grep.Text, "\n"), "\n") {
-		off, line, ok := strings.Cut(l, ": ")
-		if _, err := strconv.ParseInt(off, 10, 64); !ok || err != nil || inTail[line] {
-			continue
-		}
-		if out = append(out, l); len(out) == maxHighlights {
+	var picked []hit
+	seen := map[int64]bool{}
+	for _, q := range []struct {
+		re  string
+		max int64
+	}{{highlightLines, 4096}, {locationLines, 16384}} {
+		if len(picked) == maxHighlights {
 			break
 		}
+		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: v.ID, Grep: q.re, MaxBytes: q.max})
+		if err != nil || res.Grep == nil {
+			return nil // an older daemon has no grep: the tail still says what it can
+		}
+		for _, l := range strings.Split(strings.TrimSuffix(res.Grep.Text, "\n"), "\n") {
+			off, line, ok := strings.Cut(l, ": ")
+			n, err := strconv.ParseInt(off, 10, 64)
+			if !ok || err != nil || inTail[line] || seen[n] || notFailure.MatchString(line) {
+				continue
+			}
+			seen[n] = true
+			if picked = append(picked, hit{n, l}); len(picked) == maxHighlights {
+				break
+			}
+		}
+	}
+	sort.Slice(picked, func(i, j int) bool { return picked[i].off < picked[j].off })
+	out := make([]string, 0, len(picked))
+	for _, h := range picked {
+		out = append(out, h.text)
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -546,7 +669,7 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 			return "", err // don't run without the environment the project asked for
 		}
 		if r.Session == "" {
-			r.Session = os.Getenv("CLAUDE_SESSION_ID")
+			r.Session = client.SessionID()
 		}
 		res, err := cl.Call(server.Request{Op: server.OpSubmit, Job: &r})
 		if err != nil {
@@ -558,12 +681,15 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 			if err != nil {
 				return "", err
 			}
-			attached := v.Attached
+			attached, changed := v.Attached, v.SourceChanged
 			v = *w.Job
-			v.Attached = attached
+			v.Attached, v.SourceChanged = attached, changed
 		}
 		return jobTextWith(cl, v, func(s *summary) {
 			s.ProjectEnv = applied.Env
+			if !v.Attached && a.TimeoutSec > 0 && v.Request.TimeoutSec != a.TimeoutSec {
+				s.Adjusted = append(s.Adjusted, fmt.Sprintf("timeout_sec %d is over the daemon's cap: the job runs with %d", a.TimeoutSec, v.Request.TimeoutSec))
+			}
 			if !v.Attached {
 				s.Previous = previousRun(cl, v, r.Force)
 			}
@@ -632,7 +758,7 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 			return "", fmt.Errorf("pool is required (or renew)")
 		}
 		if r.Holder == "" {
-			r.Holder = os.Getenv("CLAUDE_SESSION_ID")
+			r.Holder = client.SessionID()
 		}
 		res, err := cl.Call(server.Request{Op: server.OpLease, LeaseReq: &r, MaxWaitSec: float64(min(max(a.WaitSec, 0), 120))})
 		if err != nil {

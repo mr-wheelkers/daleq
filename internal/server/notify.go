@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
 	"time"
 
@@ -11,9 +12,23 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/proc"
 )
 
-// ClaudePreset resumes the submitting Claude Code session headlessly with a one-line report. It fails (and is
-// retried) while the session is rate-limited.
-const ClaudePreset = `claude --resume "$DALEQ_SESSION" -p "daleq job $DALEQ_ID${DALEQ_LABEL:+ ($DALEQ_LABEL)} finished: $DALEQ_STATE (exit $DALEQ_EXIT). $DALEQ_KILL_REASON Check it with daleq_status $DALEQ_ID before continuing."`
+// claudeReport is the one-line report the "claude" notify preset resumes the submitting session with.
+func claudeReport(j *model.Job) string {
+	label := ""
+	if j.Request.Label != "" {
+		label = " (" + j.Request.Label + ")"
+	}
+	exit := ""
+	if j.ExitCode != nil {
+		exit = strconv.Itoa(*j.ExitCode)
+	}
+	kill := ""
+	if j.KillReason != "" {
+		kill = j.KillReason + ". "
+	}
+	return fmt.Sprintf("daleq job %s%s finished: %s (exit %s). %sCheck it with daleq_status %s before continuing.",
+		j.ID, label, j.State, exit, kill, j.ID)
+}
 
 const (
 	notifyMaxAttempts = 10
@@ -29,11 +44,14 @@ func notifyBackoff(attempts int) time.Duration {
 	return d
 }
 
-func notifyCommand(r model.Request) string {
-	if r.Notify == "claude" {
-		return ClaudePreset
+// notifyCommand is the callback of a finished job. The "claude" preset resumes the submitting Claude Code session
+// headlessly with a one-line report (it fails, and is retried, while the session is rate-limited). It runs claude
+// directly, with no shell, so it works the same under sh and cmd.exe and no job text needs quoting.
+func notifyCommand(j *model.Job) *exec.Cmd {
+	if j.Request.Notify == "claude" {
+		return exec.Command("claude", "--resume", j.Request.Session, "-p", claudeReport(j))
 	}
-	return r.Notify
+	return proc.Shell(j.Request.Notify)
 }
 
 // armNotifyLocked schedules the callback of a job that just finished.
@@ -54,12 +72,12 @@ func (d *Daemon) notifyDueLocked(now time.Time) {
 		}
 		d.notifying[j.ID] = true
 		env := d.notifyEnv(j)
-		cmdline := notifyCommand(j.Request)
+		c := notifyCommand(j)
 		dir := j.Request.Cwd
 		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
 			dir = d.Paths.Root // submitted from another machine: its directory is not here
 		}
-		go d.runNotify(j.ID, cmdline, dir, env)
+		go d.runNotify(j.ID, c, dir, env)
 	}
 }
 
@@ -74,10 +92,9 @@ func (d *Daemon) notifyEnv(j *model.Job) []string {
 		"DALEQ_SESSION="+j.Request.Session, "DALEQ_HOOK=off")
 }
 
-func (d *Daemon) runNotify(id, cmdline, dir string, env []string) {
+func (d *Daemon) runNotify(id string, c *exec.Cmd, dir string, env []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
 	defer cancel()
-	c := proc.Shell(cmdline)
 	c.Dir, c.Env = dir, env
 	proc.NewGroup(c)
 	devnull, _ := os.Open(os.DevNull)
