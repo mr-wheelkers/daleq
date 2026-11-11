@@ -24,7 +24,8 @@ type topSnapshot struct {
 	Jobs  []model.View
 	Pools map[string]server.Pool
 	Nodes []server.NodeView
-	Err   error // the daemon could not be reached; the frame says so
+	Awake *model.AwakeStatus // the daemon's keep-awake state
+	Err   error              // the daemon could not be reached; the frame says so
 }
 
 func fetchTop(cl client.Client, recent int) topSnapshot {
@@ -40,6 +41,9 @@ func fetchTop(cl client.Client, recent int) topSnapshot {
 	}
 	if res, err = cl.Call(server.Request{Op: server.OpNodes}); err == nil {
 		s.Nodes = res.Nodes
+	}
+	if res, err = cl.Call(server.Request{Op: server.OpPing}); err == nil {
+		s.Awake = res.Awake
 	}
 	return s
 }
@@ -184,6 +188,9 @@ func renderTop(s topSnapshot, now time.Time, width int, st topStyle) string {
 
 	add("%s   running %d   queued %d   nodes %d%s   %s", st.bold("daleq"), len(running), len(queued),
 		len(s.Nodes), lostNote(s.Nodes, st), st.dim(now.Format("15:04:05")))
+	if line := awakeLine(s.Awake, now); line != "" {
+		add("%s", st.dim(line))
+	}
 
 	// The node column is only worth its width when there is more than one node to tell apart.
 	idWidth := 0
@@ -437,4 +444,31 @@ func cutVisible(s string, width int) string {
 		}
 	}
 	return s
+}
+
+// awakeLine is the header's keep-awake line: "awake: held 1h12m for 3 job(s): … (at most until 21:40)". Nothing when
+// the daemon is idle and all is well.
+func awakeLine(a *model.AwakeStatus, now time.Time) string {
+	if a == nil {
+		return ""
+	}
+	switch a.State {
+	case "held":
+		line := "awake: held"
+		if a.Since != nil {
+			line += " " + now.Sub(*a.Since).Round(time.Minute).String()
+		}
+		if a.Reason != "" {
+			line += " for " + a.Reason
+		}
+		if a.Until != nil {
+			line += " (at most until " + a.Until.Local().Format("15:04") + ")"
+		}
+		return line
+	case "capped":
+		return "awake: released at keep_awake_max_hours; the machine may sleep"
+	case "failed", "unsupported":
+		return "awake: cannot hold this machine awake: " + a.Error
+	}
+	return ""
 }

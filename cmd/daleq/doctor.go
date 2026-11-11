@@ -95,6 +95,23 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 	} else {
 		ok("daemon %s on %s", daemon, cl.Paths.Socket())
 	}
+	if a := res.Awake; a != nil {
+		switch a.State {
+		case "held":
+			ok("keep-awake: holding this machine for %s%s", a.Reason, awakeLimit())
+		case "idle":
+			ok("keep-awake: on; holds the machine while builds and tests run%s", awakeLimit())
+		case "off":
+			ok("keep-awake: off (keep_awake in config.json)")
+		case "capped":
+			warn("keep-awake: released after keep_awake_max_hours; work still active may stall if the machine sleeps")
+		default:
+			warn("keep-awake: cannot hold this machine awake: %s", a.Error)
+		}
+		if a.LastSleep != "" {
+			ok("this machine %s", a.LastSleep)
+		}
+	}
 	if pr, err := cl.Call(server.Request{Op: server.OpPools}); err == nil {
 		for name, p := range pr.Pools {
 			for i, sl := range p.Slots {
@@ -265,4 +282,17 @@ func stopAdvice(pidFile string) string {
 		return "stop it (taskkill /F /PID " + pid + ", or in PowerShell Stop-Process -Id " + pid + ")"
 	}
 	return "stop it (kill " + pid + ")"
+}
+
+// awakeLimit names what keep-awake cannot do on this OS.
+func awakeLimit() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return " (closing the lid still sleeps the Mac)"
+	case "linux":
+		return " (closing the lid may still suspend)"
+	case "windows":
+		return " (Modern Standby on battery may still sleep)"
+	}
+	return ""
 }

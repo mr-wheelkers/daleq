@@ -302,6 +302,24 @@ git tracks it, it counts as the repository's and may not set them either. A tool
 (`TOOL_BIN` above), which the command names (`$TOOL_BIN --check`), is the intended way to reach the repository's
 tools.
 
+**Keeping the machine awake.** While daleq has a build, test or other job that ends by itself (running, or queued
+to start), it asks the OS not to idle-sleep, so a laptop left alone finishes the work. The display may still turn
+off, and closing the lid still sleeps the machine: daleq does not fight either. Dev servers (`ready_on`) and `io`
+jobs without outputs don't count, since they would hold the machine until their wall clock; `--keep-awake` (MCP
+`keep_awake`) makes one count, `--no-keep-awake` stops one from counting, and `.daleq.toml` `[defaults]
+keep_awake = false` changes a project's default. `"keep_awake": "off"` in `config.json` turns it off for the
+machine, whatever a job asks. One unbroken hold lasts at most `keep_awake_max_hours` (default 12); then daleq lets go,
+notes it on the active jobs, and holds again only after a moment with no work.
+
+- macOS: `caffeinate -i` (see `pmset -g assertions`). Linux: a logind inhibitor through `systemd-inhibit` (see
+  `systemd-inhibit --list`); without logind, or where polkit refuses (an ssh session with no seat), it can't, and
+  `daleq doctor` says so. WSL: sleep is the Windows host's; run daleq there. Windows: a power request
+  (`powercfg /requests` shows it); Modern Standby on battery may still sleep.
+- The hold belongs to the daemon (the coordinator, for work anywhere in its cluster) or to a node on a machine of
+  its own, for the jobs it runs. It ends with the process, so a daemon that dies leaves nothing holding.
+- `daleq top` shows `awake: held 1h12m for 3 job(s): …`, and `daleq doctor` the state, what it can't stop on this
+  OS, and the last time the machine slept anyway (daleq notices a sleep from its clocks and notes it on the jobs).
+
 **Watching.** `daleq top` redraws a panel in place every second: each node's CPU and IO use, running jobs with
 their phase, progress counts, slots and how long they have been quiet, the queue in order, pool health (free, busy, healing,
 broken) and the last finished jobs. Ctrl-C quits. With `--once`, or when stdout is not a terminal, it prints one

@@ -322,3 +322,17 @@ func TestACommittedLocalFileIsTheRepositorys(t *testing.T) {
 		t.Fatalf("err = %v, want one saying the local file is committed", err)
 	}
 }
+
+func TestKeepAwakeDefault(t *testing.T) {
+	dir := repo(t)
+	write(t, filepath.Join(dir, File), "[defaults]\nkeep_awake = false\n")
+	r := model.Request{Cwd: dir, Cmd: "make"}
+	if _, err := Apply(&r); err != nil || r.KeepAwake == nil || *r.KeepAwake {
+		t.Fatalf("%v %v", r.KeepAwake, err)
+	}
+	yes := true
+	r = model.Request{Cwd: dir, Cmd: "make", KeepAwake: &yes}
+	if _, err := Apply(&r); err != nil || !*r.KeepAwake {
+		t.Fatal("the request wins")
+	}
+}

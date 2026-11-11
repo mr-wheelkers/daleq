@@ -45,6 +45,7 @@ type config struct {
 	weight      int
 	timeout     int
 	idleTimeout *int
+	keepAwake   *bool
 	privileged  []string // variables the local file set that a committed file may not (see refused)
 }
 
@@ -84,6 +85,9 @@ func Apply(r *model.Request) (Applied, error) {
 	}
 	if r.IdleTimeoutSec == nil {
 		r.IdleTimeoutSec = cfg.idleTimeout
+	}
+	if r.KeepAwake == nil {
+		r.KeepAwake = cfg.keepAwake
 	}
 
 	local := false
@@ -234,8 +238,14 @@ func (c *config) set(key string, v tomlite.Value, root, main string, local bool)
 			return err
 		}
 		c.idleTimeout = &n
+	case "defaults.keep_awake":
+		b, ok := v.Bool()
+		if !ok {
+			return fmt.Errorf("%s must be true or false", key)
+		}
+		c.keepAwake = &b
 	default:
-		return fmt.Errorf("unknown key %s (expected [env] variables or defaults.kind, weight, timeout, idle_timeout)", key)
+		return fmt.Errorf("unknown key %s (expected [env] variables or defaults.kind, weight, timeout, idle_timeout, keep_awake)", key)
 	}
 	return nil
 }

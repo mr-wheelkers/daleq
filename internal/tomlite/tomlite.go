@@ -24,6 +24,14 @@ func (v Value) String() (string, bool) {
 	return "", false
 }
 
+// Bool returns the value when it is a boolean.
+func (v Value) Bool() (bool, bool) {
+	if v.b != nil {
+		return *v.b, true
+	}
+	return false, false
+}
+
 // Int returns the value when it is an integer.
 func (v Value) Int() (int, bool) {
 	if v.num != nil {

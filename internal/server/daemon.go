@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/awake"
 	"github.com/mr-wheelkers/daleq/internal/blob"
 	"github.com/mr-wheelkers/daleq/internal/capability"
 	"github.com/mr-wheelkers/daleq/internal/fingerprint"
@@ -55,6 +56,10 @@ type Config struct {
 	StateEverySec int `json:"state_every_sec,omitempty"`
 	// MaxBlobMB caps one blob a cluster member uploads to the coordinator (job outputs, snapshots); default 4096.
 	MaxBlobMB int `json:"max_blob_mb,omitempty"`
+	// KeepAwake: "auto" (default) keeps this machine from idle-sleeping while it has work that ends by itself;
+	// "off" never. KeepAwakeMaxHours caps one unbroken hold (default 12).
+	KeepAwake         string `json:"keep_awake,omitempty"`
+	KeepAwakeMaxHours int    `json:"keep_awake_max_hours,omitempty"`
 }
 
 func (c Config) withDefaults() Config {
@@ -78,6 +83,7 @@ func (c Config) withDefaults() Config {
 	def(&c.LeaseTTLSec, 120)
 	def(&c.LeaseLapseSec, 900)
 	def(&c.LeaseMaxSec, 7200)
+	def(&c.KeepAwakeMaxHours, 12)
 	if c.MaxLogMB == 0 {
 		c.MaxLogMB = 200
 	}
@@ -107,6 +113,10 @@ type Daemon struct {
 
 	notifying   map[string]bool // callbacks in flight
 	releaseLock func()          // the daemon lock, once serving
+
+	// Awake holds this machine awake while jobs that count are active (nil = never; tests leave it nil).
+	Awake awake.Holder
+	awake awakeState
 
 	// NodeID names this machine's node (its hostname by default).
 	NodeID string
@@ -191,6 +201,7 @@ func (d *Daemon) Start() {
 				return
 			case <-t.C:
 				d.poll()
+				d.keepAwake()
 				if time.Since(lastPrune) > time.Hour {
 					lastPrune = time.Now()
 					d.Prune()
@@ -200,8 +211,11 @@ func (d *Daemon) Start() {
 	}()
 }
 
-// Stop ends the background loop (running supervisors are not touched).
-func (d *Daemon) Stop() { close(d.stop) }
+// Stop ends the background loop (running supervisors are not touched) and lets the machine sleep again.
+func (d *Daemon) Stop() {
+	close(d.stop)
+	d.releaseAwake()
+}
 
 func (d *Daemon) notifyLocked() {
 	close(d.changed)
@@ -523,7 +537,7 @@ func (d *Daemon) startLocked(j *model.Job, node string, now time.Time) {
 	// On disk before the node gets it: a crash right after must not run the command twice (it ends orphaned).
 	d.saveLocked(j)
 	spec.Outputs = r.Outputs
-	o := StartOrder{ID: j.ID, Spec: spec, Inputs: d.stageInputsLocked(j)}
+	o := StartOrder{ID: j.ID, Spec: spec, Inputs: d.stageInputsLocked(j), KeepAwake: CountsForAwake(r)}
 	if r.Snapshot != nil && !r.Here {
 		o.Snapshot, o.OriginHost, o.OriginOS = r.Snapshot, r.OriginHost, r.OriginOS
 	}

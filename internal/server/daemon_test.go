@@ -28,6 +28,12 @@ func inProcess(paths store.Paths, id string) (int, error) {
 
 func newDaemon(t *testing.T, cfg Config) *Daemon {
 	t.Helper()
+	return newDaemonWith(t, cfg, nil)
+}
+
+// newDaemonWith is newDaemon with a chance to set the daemon up before it starts.
+func newDaemonWith(t *testing.T, cfg Config, setup func(*Daemon)) *Daemon {
+	t.Helper()
 	if cfg.PollMillis == 0 {
 		cfg.PollMillis = 30
 	}
@@ -36,6 +42,9 @@ func newDaemon(t *testing.T, cfg Config) *Daemon {
 		t.Fatal(err)
 	}
 	d.SignalSupervisor = func(int) {} // the "supervisor" is this test process
+	if setup != nil {
+		setup(d)
+	}
 	d.Start()
 	t.Cleanup(func() {
 		for _, v := range d.List(0, true) {
