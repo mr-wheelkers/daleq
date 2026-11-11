@@ -14,6 +14,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/mr-wheelkers/daleq/internal/proc"
 )
 
 // Label is the launchd label; Unit the systemd unit name.
@@ -34,7 +36,7 @@ type Spec struct {
 type Runner func(name string, args ...string) (string, error)
 
 func execRunner(name string, args ...string) (string, error) {
-	out, err := exec.Command(name, args...).CombinedOutput()
+	out, err := proc.Hidden(exec.Command(name, args...)).CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
 
