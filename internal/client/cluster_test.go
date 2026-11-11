@@ -61,7 +61,7 @@ func TestClusterOverHTTPS(t *testing.T) {
 
 	// A wrong fingerprint never gets the token across.
 	node := store.Paths{Root: t.TempDir()}
-	tok, _, err := cluster.NewToken(coord, time.Hour)
+	tok, _, err := cluster.NewToken(coord, time.Hour, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,6 +75,16 @@ func TestClusterOverHTTPS(t *testing.T) {
 	other := store.Paths{Root: t.TempDir()}
 	if err := cluster.Join(other, addr, tok, ccfg.CAFingerprint, "second"); err == nil {
 		t.Fatal("a used token worked again")
+	}
+	// A new token cannot take an id the cluster has: the coordinator's or a member's.
+	tok2, _, err := cluster.NewToken(coord, time.Hour, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"boss", "worker"} {
+		if err := cluster.Join(store.Paths{Root: t.TempDir()}, addr, tok2, ccfg.CAFingerprint, id); err == nil || !strings.Contains(err.Error(), "already in this cluster") {
+			t.Fatalf("joined as %s: %v", id, err)
+		}
 	}
 
 	cl, err := client.ForHome(node, false)

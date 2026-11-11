@@ -53,6 +53,8 @@ type Config struct {
 	Tags    []string                   `json:"tags,omitempty"`    // this machine's node tags, for jobs that ask for them
 	// StateEverySec is how often a cluster's coordinator refreshes the state snapshot nodes keep (default 300).
 	StateEverySec int `json:"state_every_sec,omitempty"`
+	// MaxBlobMB caps one blob a cluster member uploads to the coordinator (job outputs, snapshots); default 4096.
+	MaxBlobMB int `json:"max_blob_mb,omitempty"`
 }
 
 func (c Config) withDefaults() Config {
@@ -72,6 +74,7 @@ func (c Config) withDefaults() Config {
 	def(&c.OrphanGraceSec, 10)
 	def(&c.LeaseSec, 30)
 	def(&c.StateEverySec, 300)
+	def(&c.MaxBlobMB, 4096)
 	def(&c.LeaseTTLSec, 120)
 	def(&c.LeaseLapseSec, 900)
 	def(&c.LeaseMaxSec, 7200)
@@ -122,6 +125,7 @@ type Daemon struct {
 	demote      chan struct{}               // closed when this daemon should become a node of the new coordinator
 	homeID      string                      // this home's id; nodes with another id have their own files
 	mirrors     map[string]*store.LogWriter // open log mirrors of jobs running on own-home nodes
+	joins       joinLimiter                 // join attempts per address (the one call without a certificate)
 }
 
 type liveInfo struct {

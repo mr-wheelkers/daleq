@@ -20,10 +20,11 @@ import (
 
 const clusterUsage = `usage:
   daleq cluster init [--listen ADDR] [--advertise HOST[:PORT]] [--id ID]   make this machine the coordinator
-  daleq cluster token [--ttl 1h]                       a new one-time join command (coordinator)
+  daleq cluster token [--ttl 1h] [--for NODE]          a new one-time join command (coordinator); --for
+                                                       re-admits NODE, replacing its certificate
   daleq cluster join ADDR TOKEN --ca FINGERPRINT [--id ID]   join this machine as a node
   daleq cluster status [--json]                        role, coordinator, nodes
-  daleq cluster remove NODE                            stop accepting a node's certificate (coordinator)
+  daleq cluster remove NODE                            revoke a node's certificates (coordinator)
   daleq cluster leave                                  forget this machine's membership (node)
   daleq cluster backup-ca DIR                          copy the CA key out, for move-coordinator --force
   daleq cluster move-coordinator NODE [--advertise HOST:PORT]   hand the coordinator role to a node (on the coordinator)
@@ -49,10 +50,11 @@ func clusterCmd(paths store.Paths, args []string, stdout, stderr io.Writer) (int
 		}
 		fmt.Fprintf(stdout, "this machine (%s) now coordinates a cluster; it listens on %s\n", cfg.NodeID, cfg.Listen)
 		restartDaemon(paths, stderr)
-		return printJoin(paths, cfg, time.Hour, stdout)
+		return printJoin(paths, cfg, time.Hour, "", stdout)
 	case "token":
 		fs := flag.NewFlagSet("cluster token", flag.ContinueOnError)
 		ttl := fs.Duration("ttl", time.Hour, "how long the token works")
+		forNode := fs.String("for", "", "re-admit this node id: the token works only for it and replaces its certificate")
 		if _, err := parse(fs, args[1:]); err != nil {
 			return 64, err
 		}
@@ -60,7 +62,7 @@ func clusterCmd(paths store.Paths, args []string, stdout, stderr io.Writer) (int
 		if err != nil || cfg.Role != cluster.Coordinator {
 			return 64, usageError{"daleq cluster token runs on the coordinator"}
 		}
-		return printJoin(paths, cfg, *ttl, stdout)
+		return printJoin(paths, cfg, *ttl, *forNode, stdout)
 	case "join":
 		fs := flag.NewFlagSet("cluster join", flag.ContinueOnError)
 		ca := fs.String("ca", "", "the CA fingerprint printed with the join command")
@@ -116,7 +118,7 @@ func clusterCmd(paths store.Paths, args []string, stdout, stderr io.Writer) (int
 		if err := cluster.Deny(paths, args[1]); err != nil {
 			return 4, err
 		}
-		fmt.Fprintf(stdout, "node %s removed: its certificate is refused from now on (its running jobs end orphaned when its lease lapses)\n", args[1])
+		fmt.Fprintf(stdout, "node %s removed: its certificates are revoked and its name refused from now on (its running jobs end orphaned when its lease lapses; daleq cluster token --for %s lets it back)\n", args[1], args[1])
 		return 0, nil
 	case "leave":
 		if err := cluster.Leave(paths); err != nil {
@@ -164,12 +166,17 @@ func clusterCmd(paths store.Paths, args []string, stdout, stderr io.Writer) (int
 	return 64, usageError{clusterUsage}
 }
 
-func printJoin(paths store.Paths, cfg cluster.Config, ttl time.Duration, stdout io.Writer) (int, error) {
-	tok, exp, err := cluster.NewToken(paths, ttl)
+func printJoin(paths store.Paths, cfg cluster.Config, ttl time.Duration, node string, stdout io.Writer) (int, error) {
+	tok, exp, err := cluster.NewToken(paths, ttl, node)
 	if err != nil {
 		return 4, err
 	}
-	fmt.Fprintf(stdout, "on each machine to add, run (works once, until %s):\n\n  daleq cluster join %s %s --ca %s\n\n",
+	if node != "" {
+		fmt.Fprintf(stdout, "on %s, run (works once, until %s; its earlier certificates stop working when it joins):\n\n  daleq cluster join %s %s --ca %s --id %s\n\n",
+			node, exp.Local().Format("15:04"), cfg.Coordinator, tok, cfg.CAFingerprint, node)
+		return 0, nil
+	}
+	fmt.Fprintf(stdout, "on the machine to add, run (works once, until %s; every node needs an id of its own):\n\n  daleq cluster join %s %s --ca %s\n\n",
 		exp.Local().Format("15:04"), cfg.Coordinator, tok, cfg.CAFingerprint)
 	return 0, nil
 }
