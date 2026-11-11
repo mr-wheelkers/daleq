@@ -127,6 +127,10 @@ daleq logs ID --tail 100
 daleq cancel ID
 ```
 
+`daleq submit -- 'make test | tail'` (one argument) is a shell command. Several arguments (`-- grep "a b" f`)
+reach the program as typed, quoted for the job's shell; under cmd.exe (the Windows default) an argument with
+`"`, `%`, `!` or a line break is refused (exit 64): write the command as one cmd string, or add `--shell bash`.
+
 Run these in the foreground with a 600000 ms Bash timeout: `--wait` hands back after 540 s at most. If your Bash
 calls use a shorter timeout (a command that outlives it is moved to the background), wait less than that:
 `--max-wait 110`, or `DALEQ_MAX_WAIT=110` in the environment. Exit codes: 0 succeeded, 1 failed, 3 timed out /
