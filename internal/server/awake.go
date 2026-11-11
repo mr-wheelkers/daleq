@@ -1,6 +1,6 @@
 package server
 
-// Keep awake (notes/KEEP-AWAKE.md): while it has work that ends by itself, a daemon asks the OS not to idle-sleep.
+// Keep awake: while it has work that ends by itself, a daemon asks the OS not to idle-sleep.
 // It never keeps the display on and never fights a closed lid.
 
 import (
