@@ -110,8 +110,15 @@ func NewRemote(addr string, tlsCfg *tls.Config) *Remote {
 // BlobStall is how long a blob transfer may make no progress before it is abandoned (and an upload retried).
 var BlobStall = 60 * time.Second
 
-// blobRetries are the pauses before an upload is tried again after a network failure or a stall.
-var blobRetries = []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second}
+// blobRetries are the pauses before an upload is tried again after a network failure or a stall: about ten minutes
+// in all, so a coordinator restart (connection refused for a while) or a flaky link does not use them up.
+var blobRetries = func() []time.Duration {
+	d := []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 20 * time.Second}
+	for len(d) < 22 {
+		d = append(d, 30*time.Second)
+	}
+	return d
+}()
 
 // stallGuard cancels a transfer that has made no progress for BlobStall.
 type stallGuard struct {
