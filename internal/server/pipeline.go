@@ -8,11 +8,11 @@ package server
 
 import (
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/pack"
 )
 
 // StageInput is an input a node unpacks before it starts a job.
@@ -59,7 +59,7 @@ func (d *Daemon) resolvePipelineLocked(r *model.Request) error {
 		if !declared {
 			return fmt.Errorf("job %s declares no output %q (it has: %s)", j.ID, in.Name, strings.Join(j.Request.Outputs, ", "))
 		}
-		if in.As != "" && (filepath.IsAbs(in.As) || strings.HasPrefix(filepath.Clean(in.As), "..")) {
+		if pack.CheckRel(in.As) != nil { // checked for every OS: the job may run on a node with another one
 			return fmt.Errorf("input %q: as must be a directory inside the job's cwd", in.As)
 		}
 		r.Inputs[i].Job = j.ID
@@ -71,7 +71,7 @@ func (d *Daemon) resolvePipelineLocked(r *model.Request) error {
 	sort.Strings(after)
 	r.After = after
 	for _, o := range r.Outputs {
-		if o == "" || filepath.IsAbs(o) || strings.HasPrefix(filepath.Clean(o), "..") {
+		if o == "" || pack.CheckRel(o) != nil {
 			return fmt.Errorf("output %q must be a path inside the job's cwd", o)
 		}
 	}
