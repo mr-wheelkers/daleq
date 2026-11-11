@@ -78,17 +78,28 @@ func openRead(path string) (*os.File, error) {
 
 // readFile is os.ReadFile for files that other processes replace by rename: it shares delete, so it never blocks
 // a writer, and retries the moments where the file is busy.
+//
+// A file being replaced can also be missing by name for an instant on Windows, even with a POSIX-semantics rename
+// (seen under load: about one test run in 24). "Missing" means something to callers (no status yet, so maybe no
+// supervisor), so a not-found is believed only after a few quick retries, under 10 ms in all.
 func readFile(path string) ([]byte, error) {
 	var data []byte
-	err := retryBusy(func() error {
-		f, err := openShared(path)
-		if err != nil {
+	read := func() error {
+		return retryBusy(func() error {
+			f, err := openShared(path)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			data, err = io.ReadAll(f)
 			return err
-		}
-		defer f.Close()
-		data, err = io.ReadAll(f)
-		return err
-	})
+		})
+	}
+	err := read()
+	for delay := time.Millisecond; err != nil && errors.Is(err, fs.ErrNotExist) && delay <= 4*time.Millisecond; delay *= 2 {
+		time.Sleep(delay)
+		err = read()
+	}
 	return data, err
 }
 
