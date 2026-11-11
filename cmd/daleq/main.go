@@ -97,6 +97,8 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq hook pretooluse              Claude Code PreToolUse hook: send long/waiting Bash commands to daleq
   daleq serve [--standby]            run the daemon in the foreground (normally started on demand); --standby
                                      waits for a running daemon to exit instead of failing
+  daleq stop                         stop the daemon (after an update; the next call starts one on the new
+                                     binary). Running jobs keep going under their supervisors
   daleq service install|uninstall|status
                                      keep the daemon always on as a launchd agent (macOS) or systemd user unit
                                      (Linux); optional, since any call starts the daemon anyway
@@ -145,6 +147,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		code, err = serve(paths, args[1:], stderr)
 	case "service":
 		code, err = serviceCmd(paths, args[1:], stdout)
+	case "stop":
+		code, err = stopCmd(paths, args[1:], stdout)
 	case "supervise":
 		if len(args) != 2 {
 			return 64
@@ -254,6 +258,9 @@ func serve(paths store.Paths, args []string, stderr io.Writer) (int, error) {
 	signal.Notify(sigs, syscall.SIGTERM, os.Interrupt)
 	if err := paths.Ensure(); err != nil {
 		return 4, err
+	}
+	if err := paths.SecureHome(); err != nil {
+		fmt.Fprintf(stderr, "daleq: warning: %v; other users of this machine may be able to read job environments\n", err)
 	}
 	release, err := proc.HoldLock(paths.DaemonLock())
 	for *standby && errors.Is(err, proc.ErrLocked) {

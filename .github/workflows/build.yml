@@ -1,6 +1,8 @@
 # Cross-compiles daleq for macOS, Linux and Windows (amd64 and arm64) on every push to main, and publishes those
 # binaries as a GitHub release when a v* tag is pushed. One Linux job, vet and build only: the test suite runs
 # locally (it is long and mostly exercises process trees, which would burn CI minutes for little gain).
+# Released binaries carry GitHub build provenance attestations, which scripts/install-release.sh verifies with
+# `gh attestation verify`.
 name: build
 
 on:
@@ -19,6 +21,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write # only used by the release step, on tags
+      id-token: write # attestation: the OIDC token that Sigstore signs the provenance with
+      attestations: write # attestation: storing it with the repository
     steps:
       - uses: actions/checkout@v4
 
@@ -37,6 +41,12 @@ jobs:
           name: daleq-${{ github.sha }}
           path: dist/*
           retention-days: 7
+
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/daleq_*
 
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
