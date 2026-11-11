@@ -285,7 +285,7 @@ func (c Client) startDaemon() error {
 		return err
 	}
 	defer logf.Close()
-	cmd := exec.Command(exe, "serve")
+	cmd := exec.Command(exe, "serve") // detached below: no console, so no window
 	cmd.Env = append(os.Environ(), "DALEQ_HOME="+c.Paths.Root)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	proc.Detach(cmd)

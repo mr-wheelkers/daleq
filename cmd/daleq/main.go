@@ -223,7 +223,7 @@ func launchSupervisor(paths store.Paths, id string) (int, error) {
 		return 0, err
 	}
 	defer logf.Close()
-	cmd := exec.Command(exe, "supervise", id)
+	cmd := exec.Command(exe, "supervise", id) // detached below: no console, so no window
 	cmd.Env = append(os.Environ(), "DALEQ_HOME="+paths.Root)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	proc.Detach(cmd)

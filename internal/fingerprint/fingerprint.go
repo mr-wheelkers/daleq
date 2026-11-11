@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/mr-wheelkers/daleq/internal/proc"
 )
 
 // Of returns a fingerprint of the git work tree containing dir (HEAD + tracked changes + untracked files), or ""
@@ -23,7 +25,7 @@ func Of(dir string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	git := func(args ...string) ([]byte, error) {
-		c := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+		c := proc.Hidden(exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...))
 		c.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
 		return c.Output()
 	}
