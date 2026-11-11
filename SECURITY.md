@@ -13,8 +13,43 @@ Fixes go into the next release, and the report is credited unless you ask otherw
   passes. It never runs anything on its own, except the heal commands you configure for device pools.
 - Its state (commands, environments, output) is stored in its home directory, readable only by your user.
 - The daemon listens on a unix socket in its home, not on the network. A cluster coordinator listens on one TCP
-  port, and every call to it uses mutual TLS with certificates from the cluster's own CA.
+  port, and every call to it except a join uses mutual TLS with certificates from the cluster's own CA (see
+  [Clusters](#clusters)).
 - It has no telemetry.
+
+## Clusters
+
+The machines of a cluster are one trust domain. Join only machines, and users on them, that you would let run
+commands as you on every other member.
+
+**What any member can do.** A node certificate is accepted for every call over `/v1/rpc`, not only for its own
+node's work. Any member (and anyone who can use daleq as its user on that machine) can submit jobs, which may run on
+any node, the coordinator's machine included; cancel any job; and read any job's status and output, including its
+command, directory and environment variables with their values. It can upload blobs to the coordinator and fetch
+any blob whose sha256 it knows (job outputs and snapshots of source trees).
+
+**What every member keeps.** Every few minutes the coordinator sends all nodes a state snapshot (for
+`move-coordinator --force`), and each node keeps the latest one as `cluster/state.tgz`: every job's record
+(command, directory, labels, outcome, and the *names* of its environment variables, never their values), the
+device pools, the CA certificate, and the membership records (hashes of unused join tokens, certificate serials,
+removed node names). It holds no log, no CA key and no private key. A removed node keeps the last snapshot it got
+until `daleq cluster leave` deletes it.
+
+**What daleq enforces.**
+
+- A node's identity is the name in its certificate. A join token works exactly once, even when several joins race
+  with it, and only for a node id the cluster does not have: not the coordinator's, not a member's, not a removed
+  node's. `daleq cluster token --for NODE` is the one way to reuse an id; it revokes that id's earlier
+  certificates when the node joins.
+- `daleq cluster remove NODE` revokes every certificate the coordinator signed for NODE, by serial, and refuses
+  the name, which also covers certificates issued before the coordinator kept serials (`members.json`).
+- Only the target of `move-coordinator` can fetch the full state (it holds the CA key), and the coordinator
+  deletes it from its blob store once the target has it.
+- Job ids that come from the network must have daleq's own form (`20261110-215550-55d3`) before they name a
+  directory, on the coordinator and on nodes.
+- The coordinator's HTTPS port wants request headers within 10 s and cuts off request bodies that stall for a
+  minute; join requests must arrive within 30 s, and each address gets 5 join attempts, then one more every 12 s;
+  a blob upload is capped at `max_blob_mb` (4096). Nothing caps how much a member stores in total.
 
 ## daleq and Claude Code's permissions
 

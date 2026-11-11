@@ -191,7 +191,8 @@ Configuration lives in `config.json` in daleq's home. Every key is optional: `cp
 `aging_minutes`, `starvation_minutes`, `max_timeout_sec`, `reuse_hours`, `retain_days` (7; finished jobs and their
 logs are pruned after this), `poll_millis`, `orphan_grace_sec`, `lease_sec` (30), `no_local_node`, `max_log_mb` (200 per
 job, keeping head and tail; `-1` = no cap), `lease_ttl_sec` (120), `lease_lapse_sec` (900), `lease_max_sec` (7200)
-(agent leases, below), `plugins` (per-plugin settings, below).
+(agent leases, below), `plugins` (per-plugin settings, below), and for a cluster's coordinator `state_every_sec` (300)
+and `max_blob_mb` (4096, the largest blob a member may upload).
 
 Home is `$DALEQ_HOME`, else `~/Library/Application Support/daleq` (macOS), `$XDG_STATE_HOME/daleq` or
 `~/.local/state/daleq` (Linux), or `%LOCALAPPDATA%\daleq` (Windows). The socket is `daleq.sock` there, or
@@ -327,16 +328,21 @@ daleq cluster init --advertise mac.local        # on the coordinator: prints a o
 daleq cluster join mac.local:7787 TOKEN --ca FP # on each other machine
 daleq cluster status                            # role, coordinator, nodes and what each has
 daleq cluster token                             # another join command (each works once, for an hour)
-daleq cluster remove NODE                       # stop accepting a node's certificate
+daleq cluster token --for NODE                  # a join command that re-admits NODE with a new certificate
+daleq cluster remove NODE                       # revoke a node's certificates
 daleq cluster leave                             # make this machine single again
 daleq cluster backup-ca DIR                     # keep the CA key safe (needed to recover the coordinator)
 ```
 
 - **Security.** `cluster init` creates a small certificate authority. Joining sends a certificate request with
   the token over TLS pinned to the CA fingerprint in the join command, so the token never reaches an impostor.
-  From then on every call is mutual TLS (TLS 1.3): the coordinator only answers certificates its CA signed, a
-  node can only sync as itself, and a removed node is refused at once. Nothing is installed or opened beyond the
-  coordinator's listening port (`--listen`, default `:7787`).
+  A token works once, and only for a node id the cluster does not have yet; `cluster token --for NODE` makes one
+  that re-admits NODE (a machine that lost its key, or was removed) and retires its earlier certificate. From
+  then on every call is mutual TLS (TLS 1.3): the coordinator only answers certificates its CA signed, a node can
+  only sync as itself, and `cluster remove` revokes a node's certificates at once. Nothing is installed or opened
+  beyond the coordinator's listening port (`--listen`, default `:7787`). The machines of a cluster trust each
+  other: any of them can submit, cancel and read any job. [SECURITY.md](SECURITY.md#clusters) says exactly what
+  each member can see and do.
 - **Agents need no cluster knowledge.** On a joined machine, `daleq submit`, MCP and the hook talk to the
   coordinator; the local daemon only runs that machine's node. What needs the submitter's files (the cwd check,
   a plugin's `Prepare`, the source fingerprint) happens on the submitting machine.
@@ -417,7 +423,8 @@ history) avoid nodes without access to it. Remote URLs lose any credentials in t
 machine while jobs keep running: the new coordinator takes the whole state, every node follows it, and the old
 coordinator becomes one of its nodes. If the coordinator is gone for good, run `daleq cluster move-coordinator NODE
 --force --ca-key FILE` on the node taking over: it rebuilds the state from the snapshot every node keeps (refreshed
-every `state_every_sec`, 300) and the CA key from `daleq cluster backup-ca`; the other nodes find it among their
+every `state_every_sec`, 300) and the CA key from `daleq cluster backup-ca`. That snapshot keeps job environment
+variables by name only, so queued jobs that had any fail on takeover and need submitting again; the other nodes find it among their
 peers once their coordinator has been quiet for twice `lease_sec`, and the jobs they run are adopted.
 
 ## Roadmap

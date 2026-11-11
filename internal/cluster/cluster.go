@@ -9,7 +9,7 @@
 // pinned CA), but key usages are, so a node's certificate can never pose as the coordinator.
 //
 // Everything lives in <home>/cluster: cluster.json (role, addresses, node id, CA fingerprint), ca.pem, and per role
-// ca.key + server.pem/key + tokens.json + denied.json (coordinator) or node.pem/key (node). Without cluster.json,
+// ca.key + server.pem/key + tokens.json + members.json + revoked.json + denied.json (coordinator) or node.pem/key (node). Without cluster.json,
 // daleq is the single-machine daemon it always was.
 package cluster
 
@@ -37,8 +37,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/store"
 )
 
@@ -187,27 +189,61 @@ func loadCA(p store.Paths) (*x509.Certificate, *ecdsa.PrivateKey, error) {
 type token struct {
 	Hash    string    `json:"hash"`
 	Expires time.Time `json:"expires"`
+	// Node, when set, is the only id the token admits, and it replaces that node's certificate (re-admit).
+	Node string `json:"node,omitempty"`
 }
 
-// NewToken makes a one-time join token, valid for ttl. Only its hash is kept.
-func NewToken(p store.Paths, ttl time.Duration) (string, time.Time, error) {
+// admitMu and admit.lock serialize everything that reads and rewrites the coordinator's membership files
+// (tokens.json, members.json, revoked.json, denied.json): the daemon admits nodes while `daleq cluster token` and
+// `cluster remove` run as other processes.
+var admitMu sync.Mutex
+
+func withLock(p store.Paths, fn func() error) error {
+	admitMu.Lock()
+	defer admitMu.Unlock()
+	if err := os.MkdirAll(Dir(p), 0o700); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		release, err := proc.HoldLock(file(p, "admit.lock"))
+		if err == nil {
+			defer release()
+			return fn()
+		}
+		if !errors.Is(err, proc.ErrLocked) || time.Now().After(deadline) {
+			return fmt.Errorf("cluster membership lock: %w", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// NewToken makes a one-time join token, valid for ttl. Only its hash is kept. With node set, the token admits
+// only that id and replaces the node's certificate: for a machine that lost its key or was removed.
+func NewToken(p store.Paths, ttl time.Duration, node string) (string, time.Time, error) {
+	if node != "" && !validNodeID(node) {
+		return "", time.Time{}, fmt.Errorf("node id %q: use lower-case letters, digits, '-', '_' or '.'", node)
+	}
 	b := make([]byte, 18)
 	if _, err := rand.Read(b); err != nil {
 		return "", time.Time{}, err
 	}
 	t := hex.EncodeToString(b)
-	var tokens []token
-	_ = store.ReadJSON(file(p, "tokens.json"), &tokens)
-	now := time.Now()
-	kept := tokens[:0]
-	for _, x := range tokens {
-		if x.Expires.After(now) {
-			kept = append(kept, x)
+	exp := time.Now().Add(ttl)
+	err := withLock(p, func() error {
+		var tokens []token
+		_ = store.ReadJSON(file(p, "tokens.json"), &tokens)
+		now := time.Now()
+		kept := tokens[:0]
+		for _, x := range tokens {
+			if x.Expires.After(now) {
+				kept = append(kept, x)
+			}
 		}
-	}
-	exp := now.Add(ttl)
-	kept = append(kept, token{Hash: hashToken(t), Expires: exp})
-	return t, exp, store.WriteJSON(file(p, "tokens.json"), kept)
+		kept = append(kept, token{Hash: hashToken(t), Expires: exp, Node: node})
+		return store.WriteJSON(file(p, "tokens.json"), kept)
+	})
+	return t, exp, err
 }
 
 func hashToken(t string) string {
@@ -218,25 +254,57 @@ func hashToken(t string) string {
 // ErrBadToken means a join token is unknown, used or expired.
 var ErrBadToken = errors.New("join token is unknown, already used or expired (make a new one: daleq cluster token)")
 
-// consumeToken checks a join token and uses it up.
+// findToken looks a live join token up; call it under withLock.
+func findToken(p store.Paths, t string) (token, error) {
+	var tokens []token
+	if err := store.ReadJSON(file(p, "tokens.json"), &tokens); err != nil {
+		return token{}, ErrBadToken
+	}
+	h := hashToken(t)
+	for _, x := range tokens {
+		if subtle.ConstantTimeCompare([]byte(x.Hash), []byte(h)) == 1 {
+			if x.Expires.Before(time.Now()) {
+				return token{}, ErrBadToken
+			}
+			return x, nil
+		}
+	}
+	return token{}, ErrBadToken
+}
+
+// consumeToken uses a join token up; call it under withLock.
 func consumeToken(p store.Paths, t string) error {
 	var tokens []token
 	if err := store.ReadJSON(file(p, "tokens.json"), &tokens); err != nil {
 		return ErrBadToken
 	}
 	h := hashToken(t)
-	now := time.Now()
 	for i, x := range tokens {
 		if subtle.ConstantTimeCompare([]byte(x.Hash), []byte(h)) == 1 {
-			if x.Expires.Before(now) {
-				return ErrBadToken
-			}
 			tokens = append(tokens[:i], tokens[i+1:]...)
 			return store.WriteJSON(file(p, "tokens.json"), tokens)
 		}
 	}
 	return ErrBadToken
 }
+
+// Member is a node certificate the coordinator signed (members.json).
+type Member struct {
+	ID          string    `json:"id"`
+	Serial      string    `json:"serial"` // hex
+	Fingerprint string    `json:"fingerprint"`
+	Issued      time.Time `json:"issued"`
+	Revoked     bool      `json:"revoked,omitempty"`
+}
+
+// Members lists the node certificates this coordinator signed, revoked ones included.
+func Members(p store.Paths) []Member {
+	var out []Member
+	_ = store.ReadJSON(file(p, "members.json"), &out)
+	return out
+}
+
+func serialHex(n *big.Int) string { return n.Text(16) }
 
 // JoinRequest is what a joining node sends.
 type JoinRequest struct {
@@ -264,34 +332,86 @@ func validNodeID(id string) bool {
 	return true
 }
 
-// Admit is the coordinator's side of a join: it uses up the token and signs the node's certificate request.
-func Admit(p store.Paths, req JoinRequest) (JoinResponse, error) {
+// ErrIDTaken means a join asked for a node id the cluster already has.
+var ErrIDTaken = errors.New("node id is already in this cluster")
+
+// Admit is the coordinator's side of a join: it checks the token and the node id, uses the token up and signs the
+// node's certificate request. The certificate's name is a node's whole identity, so an id the cluster already has
+// (the coordinator's, a member's, a removed node's, or one taken reports true for) is refused unless the token was
+// made for that id (daleq cluster token --for ID); such a re-admit revokes the id's earlier certificates. Admits
+// are serialized, in this process and across processes, so a token works exactly once.
+func Admit(p store.Paths, req JoinRequest, taken func(id string) bool) (JoinResponse, error) {
 	if !validNodeID(req.NodeID) {
 		return JoinResponse{}, fmt.Errorf("node id %q: use lower-case letters, digits, '-', '_' or '.'", req.NodeID)
 	}
-	if Denied(p, req.NodeID) {
-		return JoinResponse{}, fmt.Errorf("node %s was removed from this cluster", req.NodeID)
-	}
-	block, _ := pem.Decode(req.CSR)
-	if block == nil {
-		return JoinResponse{}, errors.New("no certificate request")
-	}
-	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	csr, err := parseCSR(req.CSR)
 	if err != nil {
 		return JoinResponse{}, err
 	}
+	cfg, err := Load(p)
+	if err != nil {
+		return JoinResponse{}, err
+	}
+	var res JoinResponse
+	err = withLock(p, func() error {
+		tok, err := findToken(p, req.Token)
+		if err != nil {
+			return err
+		}
+		readmit := tok.Node != ""
+		switch {
+		case readmit && tok.Node != req.NodeID:
+			return fmt.Errorf("this join token is for node %s, not %s", tok.Node, req.NodeID)
+		case req.NodeID == cfg.NodeID:
+			return fmt.Errorf("%w: %s is the coordinator's own id; join with another --id", ErrIDTaken, req.NodeID)
+		case !readmit && Denied(p, req.NodeID):
+			return fmt.Errorf("%w: node %s was removed; to let it back, run on the coordinator: daleq cluster token --for %s", ErrIDTaken, req.NodeID, req.NodeID)
+		case !readmit && (memberKnown(p, req.NodeID) || (taken != nil && taken(req.NodeID))):
+			return fmt.Errorf("%w: %s; join with another --id, or to replace that node's certificate run on the coordinator: daleq cluster token --for %s", ErrIDTaken, req.NodeID, req.NodeID)
+		}
+		if err := consumeToken(p, req.Token); err != nil {
+			return err
+		}
+		res, err = sign(p, req.NodeID, csr, readmit)
+		return err
+	})
+	return res, err
+}
+
+func parseCSR(data []byte) (*x509.CertificateRequest, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, errors.New("no certificate request")
+	}
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
 	if err := csr.CheckSignature(); err != nil {
-		return JoinResponse{}, err
+		return nil, err
 	}
-	if err := consumeToken(p, req.Token); err != nil {
-		return JoinResponse{}, err
+	return csr, nil
+}
+
+func memberKnown(p store.Paths, id string) bool {
+	for _, m := range Members(p) {
+		if m.ID == id && !m.Revoked {
+			return true
+		}
 	}
+	return false
+}
+
+// sign issues a node certificate and records it in members.json; call it under withLock. With replace, the id's
+// earlier certificates are revoked and the id is no longer denied.
+func sign(p store.Paths, id string, csr *x509.CertificateRequest, replace bool) (JoinResponse, error) {
 	ca, caKey, err := loadCA(p)
 	if err != nil {
 		return JoinResponse{}, err
 	}
+	sn := serial()
 	tmpl := &x509.Certificate{
-		SerialNumber: serial(), Subject: pkix.Name{CommonName: req.NodeID},
+		SerialNumber: sn, Subject: pkix.Name{CommonName: id},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().AddDate(10, 0, 0),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
@@ -303,24 +423,80 @@ func Admit(p store.Paths, req JoinRequest) (JoinResponse, error) {
 	if err != nil {
 		return JoinResponse{}, err
 	}
+	members := Members(p)
+	if replace {
+		members = revokeLocked(p, members, id)
+		if err := undeny(p, id); err != nil {
+			return JoinResponse{}, err
+		}
+	}
+	members = append(members, Member{ID: id, Serial: serialHex(sn), Fingerprint: Fingerprint(der), Issued: time.Now().UTC()})
+	if err := store.WriteJSON(file(p, "members.json"), members); err != nil {
+		return JoinResponse{}, err
+	}
 	return JoinResponse{Cert: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), CA: caPEM}, nil
 }
 
-// Deny removes a node from the cluster: its certificate stops working at once.
-func Deny(p store.Paths, nodeID string) error {
-	var ids []string
-	_ = store.ReadJSON(file(p, "denied.json"), &ids)
-	for _, id := range ids {
-		if id == nodeID {
-			return nil
+// revokeLocked marks every certificate of id revoked and adds their serials to revoked.json.
+func revokeLocked(p store.Paths, members []Member, id string) []Member {
+	revoked := map[string]bool{}
+	var list []string
+	_ = store.ReadJSON(file(p, "revoked.json"), &list)
+	for _, s := range list {
+		revoked[s] = true
+	}
+	for i := range members {
+		if members[i].ID == id && !members[i].Revoked {
+			members[i].Revoked = true
+			if !revoked[members[i].Serial] {
+				revoked[members[i].Serial] = true
+				list = append(list, members[i].Serial)
+			}
 		}
 	}
-	ids = append(ids, nodeID)
-	sort.Strings(ids)
-	return store.WriteJSON(file(p, "denied.json"), ids)
+	sort.Strings(list)
+	_ = store.WriteJSON(file(p, "revoked.json"), list)
+	return members
 }
 
-// Denied reports whether a node was removed.
+func undeny(p store.Paths, id string) error {
+	var ids []string
+	_ = store.ReadJSON(file(p, "denied.json"), &ids)
+	kept := ids[:0]
+	for _, x := range ids {
+		if x != id {
+			kept = append(kept, x)
+		}
+	}
+	if len(kept) == len(ids) {
+		return nil
+	}
+	return store.WriteJSON(file(p, "denied.json"), kept)
+}
+
+// Deny removes a node from the cluster: every certificate signed for it is revoked (by serial, so a second
+// certificate under another name is not missed when it was issued for this id) and the name is refused, which
+// also covers certificates issued before the coordinator kept members.json. It takes effect at once.
+func Deny(p store.Paths, nodeID string) error {
+	return withLock(p, func() error {
+		members := revokeLocked(p, Members(p), nodeID)
+		if err := store.WriteJSON(file(p, "members.json"), members); err != nil {
+			return err
+		}
+		var ids []string
+		_ = store.ReadJSON(file(p, "denied.json"), &ids)
+		for _, id := range ids {
+			if id == nodeID {
+				return nil
+			}
+		}
+		ids = append(ids, nodeID)
+		sort.Strings(ids)
+		return store.WriteJSON(file(p, "denied.json"), ids)
+	})
+}
+
+// Denied reports whether a node's name was removed.
 func Denied(p store.Paths, nodeID string) bool {
 	var ids []string
 	_ = store.ReadJSON(file(p, "denied.json"), &ids)
@@ -330,6 +506,39 @@ func Denied(p store.Paths, nodeID string) bool {
 		}
 	}
 	return false
+}
+
+// Refused reports whether a verified node certificate must be turned away: its name was removed, its serial
+// was revoked, or the coordinator has signed certificates for its name and this is not one of the live ones (a
+// re-admit replaced it). Certificates of names the coordinator has no record of (signed before members.json
+// existed, or by an earlier coordinator) are judged by name alone.
+func Refused(p store.Paths, cert *x509.Certificate) bool {
+	if cert == nil {
+		return true
+	}
+	id := cert.Subject.CommonName
+	if Denied(p, id) {
+		return true
+	}
+	sn := serialHex(cert.SerialNumber)
+	var revoked []string
+	_ = store.ReadJSON(file(p, "revoked.json"), &revoked)
+	for _, s := range revoked {
+		if s == sn {
+			return true
+		}
+	}
+	recorded := false
+	for _, m := range Members(p) {
+		if m.ID != id {
+			continue
+		}
+		recorded = true
+		if m.Serial == sn && !m.Revoked {
+			return false
+		}
+	}
+	return recorded
 }
 
 // ServerTLS is the coordinator's TLS config: its serving certificate, and client certificates checked against the
@@ -353,10 +562,18 @@ func ServerTLS(p store.Paths) (*tls.Config, error) {
 
 // PeerNode is the node id of a verified client certificate, or "" when the caller showed none.
 func PeerNode(cs *tls.ConnectionState) string {
-	if cs == nil || len(cs.VerifiedChains) == 0 || len(cs.VerifiedChains[0]) == 0 {
-		return ""
+	if c := PeerCert(cs); c != nil {
+		return c.Subject.CommonName
 	}
-	return cs.VerifiedChains[0][0].Subject.CommonName
+	return ""
+}
+
+// PeerCert is the caller's verified client certificate, or nil.
+func PeerCert(cs *tls.ConnectionState) *x509.Certificate {
+	if cs == nil || len(cs.VerifiedChains) == 0 || len(cs.VerifiedChains[0]) == 0 {
+		return nil
+	}
+	return cs.VerifiedChains[0][0]
 }
 
 // BackupCA copies the CA certificate and key to dir (needed to recover the coordinator role on another machine
@@ -491,9 +708,10 @@ func CompleteJoin(p store.Paths, res JoinResponse, nodeID, coordinator, fingerpr
 	return Save(p, Config{Role: Node, NodeID: nodeID, Coordinator: coordinator, CAFingerprint: strings.ToLower(fingerprint)})
 }
 
-// Leave forgets this home's cluster membership (the coordinator should also `cluster remove` the node).
+// Leave forgets this home's cluster membership, with the state snapshot and peer list it kept (the coordinator
+// should also `cluster remove` the node).
 func Leave(p store.Paths) error {
-	for _, name := range []string{"cluster.json", "node.pem", "node.key"} {
+	for _, name := range []string{"cluster.json", "node.pem", "node.key", "state.tgz", "peers.json"} {
 		if err := os.Remove(file(p, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
