@@ -390,38 +390,6 @@ func defaultMaxWait() int {
 	return 540
 }
 
-// parse accepts flags anywhere before "--" (Go's flag package stops at the first positional).
-// joinCommand turns the arguments after -- into the shell command a job runs. One argument is a shell command
-// as written (`-- 'make test | tail'`). Several are a command and its arguments, each quoted where the shell
-// would split or expand it, so `-- grep "a b" f` runs grep with "a b" as one argument, as typed.
-func joinCommand(args []string) string {
-	if len(args) == 1 {
-		return args[0]
-	}
-	out := make([]string, len(args))
-	for i, a := range args {
-		out[i] = shellQuote(a)
-	}
-	return strings.Join(out, " ")
-}
-
-func shellQuote(a string) string {
-	safe := a != ""
-	for _, c := range a {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("_@%+=:,./-", c)) {
-			safe = false
-			break
-		}
-	}
-	switch {
-	case safe:
-		return a
-	case runtime.GOOS == "windows": // cmd.exe: double quotes, no expansion to guard against inside them but %VAR%
-		return `"` + strings.ReplaceAll(a, `"`, `\"`) + `"`
-	}
-	return "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
-}
-
 // parse parses flags anywhere among the positional arguments, until a "--": everything after it is positional,
 // verbatim (`daleq submit --wait -- dotnet build -warnaserror`).
 func parse(fs *flag.FlagSet, args []string) ([]string, error) {
@@ -516,7 +484,16 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		}
 		r.Args = json.RawMessage(*argsJSON)
 	}
-	r.Cmd = joinCommand(pos)
+	if len(pos) > 0 {
+		cmd, pin, qerr := commandFor(pos, r.Shell, r.OS, r.Node)
+		if qerr != nil {
+			return 64, usageError{qerr.Error()}
+		}
+		r.Cmd = cmd
+		if pin != "" {
+			r.Shell = pin
+		}
+	}
 	r.Kind = model.Kind(*kind)
 	if *idle >= 0 {
 		r.IdleTimeoutSec = idle

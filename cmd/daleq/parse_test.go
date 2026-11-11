@@ -2,9 +2,7 @@ package main
 
 import (
 	"flag"
-	"os/exec"
 	"reflect"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -32,31 +30,6 @@ func TestParseStopsAtDoubleDash(t *testing.T) {
 	fs := flag.NewFlagSet("submit", flag.ContinueOnError)
 	if _, err := parse(fs, []string{"echo", "-n", "hi"}); err == nil || !strings.Contains(err.Error(), "after --") {
 		t.Errorf("an unknown flag after the command should point at --: %v", err)
-	}
-}
-
-func TestJoinCommandQuotesArguments(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("cmd.exe quoting")
-	}
-	for _, c := range []struct {
-		args []string
-		want string
-	}{
-		{[]string{"make test | tail -30"}, "make test | tail -30"}, // one argument: a shell command as written
-		{[]string{"echo", "-n", "hi"}, "echo -n hi"},
-		{[]string{"go", "test", "./...", "-run=TestX"}, "go test ./... -run=TestX"},
-		{[]string{"grep", "a b", "f"}, "grep 'a b' f"},
-		{[]string{"sh", "-c", `printf "[%s]\n" "$@"`, "x", "it's"}, `sh -c 'printf "[%s]\n" "$@"' x 'it'\''s'`},
-		{[]string{"echo", ""}, "echo ''"},
-	} {
-		if got := joinCommand(c.args); got != c.want {
-			t.Errorf("joinCommand(%q) = %s, want %s", c.args, got, c.want)
-		}
-	}
-	out, err := exec.Command("/bin/sh", "-c", joinCommand([]string{"printf", "[%s]", "a b", "$HOME", "it's"})).Output()
-	if err != nil || string(out) != "[a b][$HOME][it's]" {
-		t.Fatalf("%q %v", out, err)
 	}
 }
 

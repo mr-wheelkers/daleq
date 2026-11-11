@@ -176,7 +176,7 @@ Exit codes: 0 succeeded, 1 failed, 3 timed out / idle-killed, 4 orphaned or daem
 ```bash
 daleq submit [flags] -- CMD...      # prints the id; --wait / --until-ready to block (bounded); -q: short result, -qq: tail only on failure (a test summary line on success; --summary RE)
     # jobs get the daemon's environment: --env K=V, --pass-env NAME|PREFIX* for the shell's; --ok-exit 77
-    # one CMD argument is a shell command ('make test | tail'); several are quoted as typed (-- grep "a b" f)
+    # one CMD argument is a shell command ('make test | tail'); several reach the program as typed (-- grep "a b" f)
     --kind cpu|io  --weight N  --priority N  --key K  --force
     --timeout SEC  --idle-timeout SEC  --fail-on RE  --ready-on RE
     --lock NAME[:shared]  --resource POOL[:N]  --env K=V  --cwd DIR  --label TEXT  --max-wait SEC  --json
@@ -190,6 +190,15 @@ daleq lease POOL [--wait SEC]        # take a device for yourself (below); daleq
 daleq prune
 daleq service install|uninstall|status   # optional: keep the daemon always on (launchd agent / systemd user unit)
 ```
+
+**Several arguments after `--`** are a program and its arguments, not shell syntax: daleq quotes each one for
+the shell that will run the job, so `$(…)`, `` ` ``, `;`, `&`, `|` and `%VAR%` inside an argument stay text. That
+shell is `--shell`, else the default of `--os` (cmd.exe on Windows, sh elsewhere). If neither is given and an
+argument needs quoting, the job is pinned to the client's own default shell (cmd.exe from Windows, sh from
+elsewhere), so in a cluster it runs on a node with that shell; with `--node` and no `--shell` or `--os`, submit
+refuses instead. cmd.exe has no safe way to receive `"`, `%`, `!` or a line break inside an argument, so under
+cmd those arguments are refused (exit 64): pass the whole command as one argument written for cmd, or use
+`--shell bash` or `--shell pwsh`. One argument is always a shell command, run as written.
 
 Configuration lives in `config.json` in daleq's home. Every key is optional: `cpu_budget`, `io_slots`,
 `aging_minutes`, `starvation_minutes`, `max_timeout_sec`, `reuse_hours`, `retain_days` (7; finished jobs and their
