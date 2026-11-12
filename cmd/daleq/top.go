@@ -446,6 +446,15 @@ func cutVisible(s string, width int) string {
 	return s
 }
 
+// heldFor is how long a hold has lasted: seconds under a minute, then minutes ("45s", "12m", "1h12m").
+func heldFor(d time.Duration) string {
+	if d < time.Minute {
+		return d.Round(time.Second).String()
+	}
+	s := d.Round(time.Minute).String()
+	return strings.TrimSuffix(s, "0s")
+}
+
 // awakeLine is the header's keep-awake line: "awake: held 1h12m for 3 job(s): … (at most until 21:40)". Nothing when
 // the daemon is idle and all is well.
 func awakeLine(a *model.AwakeStatus, now time.Time) string {
@@ -456,7 +465,7 @@ func awakeLine(a *model.AwakeStatus, now time.Time) string {
 	case "held":
 		line := "awake: held"
 		if a.Since != nil {
-			line += " " + now.Sub(*a.Since).Round(time.Minute).String()
+			line += " " + heldFor(now.Sub(*a.Since))
 		}
 		if a.Reason != "" {
 			line += " for " + a.Reason

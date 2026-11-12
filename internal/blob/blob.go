@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -104,10 +105,16 @@ func (s Store) GC(keep map[string]bool, minAge time.Duration) int {
 	removed := 0
 	cutoff := time.Now().Add(-minAge)
 	_ = filepath.WalkDir(s.Root, func(path string, e fs.DirEntry, err error) error {
-		if err != nil || e.IsDir() || !Valid(e.Name()) || keep[e.Name()] {
+		// Temporary files (.put-*, .out-*, .state-*) are left only by a transfer or a daemon that died midway.
+		temp := strings.HasPrefix(e.Name(), ".put-") || strings.HasPrefix(e.Name(), ".out-") || strings.HasPrefix(e.Name(), ".state-")
+		if err != nil || e.IsDir() || (!Valid(e.Name()) && !temp) || keep[e.Name()] {
 			return nil
 		}
-		if fi, err := e.Info(); err == nil && fi.ModTime().Before(cutoff) {
+		before := cutoff
+		if temp && minAge < time.Hour {
+			before = time.Now().Add(-time.Hour) // never one a transfer may still be writing
+		}
+		if fi, err := e.Info(); err == nil && fi.ModTime().Before(before) {
 			if os.Remove(path) == nil {
 				removed++
 			}

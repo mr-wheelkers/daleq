@@ -220,7 +220,13 @@ func (p Paths) readLogOnce(id string, offset, max int64) (data []byte, next int6
 		return data, next, false, err
 	}
 	if offset < segs[0].start {
-		marker := fmt.Sprintf("\n[daleq] %d bytes of output dropped here (log cap; max_log_mb)\n", segs[0].start-headSize)
+		// Counted from where this read starts: a reader that falls behind more than once (a follower on a log
+		// over its cap) gets one marker per jump, each with the bytes it skipped, not the total dropped so far.
+		from := offset
+		if from < headSize {
+			from = headSize
+		}
+		marker := fmt.Sprintf("\n[daleq] %d bytes of output dropped here (log cap; max_log_mb)\n", segs[0].start-from)
 		return []byte(marker), segs[0].start, true, nil
 	}
 	for i := len(segs) - 1; i >= 0; i-- {

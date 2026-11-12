@@ -50,7 +50,8 @@ type Remote struct {
 	mu   sync.Mutex
 	addr string // host:port
 	TLS  *tls.Config
-	http *http.Client
+	http *http.Client // calls (sync, submit…): short requests that must never wait behind a transfer
+	bulk *http.Client // blob transfers, on connections of their own
 }
 
 // Addr is where the coordinator is.
@@ -88,9 +89,103 @@ func ForHome(p store.Paths, autoStart bool) (Client, error) {
 }
 
 // NewRemote is a coordinator at addr reached with tlsCfg.
+// Calls and blob transfers use separate connections: over one HTTP/2 connection a node's sync would queue
+// behind a large upload on a slow link, miss its lease and get the node declared lost although it is healthy.
 func NewRemote(addr string, tlsCfg *tls.Config) *Remote {
-	return &Remote{addr: addr, TLS: tlsCfg, http: &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg,
-		ForceAttemptHTTP2: true, DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext, MaxIdleConnsPerHost: 4}}}
+	dial := (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}).DialContext
+	var bulkTLS *tls.Config
+	if tlsCfg != nil {
+		bulkTLS = tlsCfg.Clone()
+		bulkTLS.NextProtos = nil
+	}
+	return &Remote{addr: addr, TLS: tlsCfg,
+		http: &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg, ForceAttemptHTTP2: true,
+			DialContext: dial, MaxIdleConnsPerHost: 4}},
+		// HTTP/1.1 (no h2): each transfer has a TCP connection of its own.
+		bulk: &http.Client{Transport: &http.Transport{TLSClientConfig: bulkTLS, ForceAttemptHTTP2: false,
+			TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}, DialContext: dial,
+			MaxIdleConnsPerHost: 2, ResponseHeaderTimeout: 2 * time.Minute}}}
+}
+
+// BlobStall is how long a blob transfer may make no progress before it is abandoned (and an upload retried).
+var BlobStall = 60 * time.Second
+
+// blobRetries are the pauses before an upload is tried again after a network failure or a stall: about ten minutes
+// in all, so a coordinator restart (connection refused for a while) or a flaky link does not use them up.
+var blobRetries = func() []time.Duration {
+	d := []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 20 * time.Second}
+	for len(d) < 22 {
+		d = append(d, 30*time.Second)
+	}
+	return d
+}()
+
+// stallGuard cancels a transfer that has made no progress for BlobStall.
+type stallGuard struct {
+	mu   sync.Mutex
+	last time.Time
+	done chan struct{}
+	once sync.Once
+}
+
+func newStallGuard(cancel context.CancelFunc) *stallGuard {
+	g := &stallGuard{last: time.Now(), done: make(chan struct{})}
+	limit := BlobStall
+	go func() {
+		t := time.NewTicker(limit / 6)
+		defer t.Stop()
+		for {
+			select {
+			case <-g.done:
+				return
+			case <-t.C:
+				g.mu.Lock()
+				stalled := time.Since(g.last) > limit
+				g.mu.Unlock()
+				if stalled {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return g
+}
+
+func (g *stallGuard) progress() {
+	g.mu.Lock()
+	g.last = time.Now()
+	g.mu.Unlock()
+}
+
+func (g *stallGuard) stop() { g.once.Do(func() { close(g.done) }) }
+
+// guardedReader notes progress on every read.
+type guardedReader struct {
+	r io.Reader
+	g *stallGuard
+}
+
+func (r guardedReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if n > 0 {
+		r.g.progress()
+	}
+	return n, err
+}
+
+// guardedBody is a response body under a stall guard; closing it ends the guard.
+type guardedBody struct {
+	guardedReader
+	c      io.Closer
+	cancel context.CancelFunc
+}
+
+func (b guardedBody) Close() error {
+	b.g.stop()
+	err := b.c.Close()
+	b.cancel()
+	return err
 }
 
 // heldLeases is what a call carries to renew the caller's leases.
@@ -109,6 +204,17 @@ func (c Client) heldLeases() []string {
 
 // ErrUnavailable means the daemon could not be reached (and could not be started).
 var ErrUnavailable = errors.New("daleq daemon unavailable")
+
+// coordinatorDown is ErrUnavailable on a node: the coordinator, not a local daemon, could not be reached.
+type coordinatorDown struct {
+	addr string
+	err  error
+}
+
+func (e coordinatorDown) Error() string {
+	return fmt.Sprintf("the coordinator at %s is unreachable (%v); jobs running here keep running", e.addr, e.err)
+}
+func (e coordinatorDown) Unwrap() []error { return []error{ErrUnavailable, e.err} }
 
 // Call sends one request and returns the response. A response with ok=false becomes an error.
 func (c Client) Call(req server.Request) (server.Response, error) {
@@ -138,11 +244,18 @@ func (c Client) Call(req server.Request) (server.Response, error) {
 		req.Job = &j
 	}
 	if c.Cluster && req.Op == server.OpSubmit && req.Job != nil && req.Job.Snapshot == nil && !req.Job.Here && req.Job.Cwd != "" {
-		if err := c.attachSnapshot(req.Job); err != nil {
+		err := c.attachSnapshot(req.Job)
+		if err != nil && isUnreachable(err) && c.useJoined() {
+			err = c.attachSnapshot(req.Job)
+		}
+		if err != nil {
 			return server.Response{}, err
 		}
 	}
 	res, err := c.send(req)
+	if err != nil && isUnreachable(err) && c.useJoined() {
+		res, err = c.send(req)
+	}
 	if err != nil && c.AutoStart && isUnreachable(err) && c.Remote == nil {
 		if serr := c.startDaemon(); serr != nil {
 			return res, fmt.Errorf("%w: %v (start failed: %v)", ErrUnavailable, c.Paths.ExplainSocketError(err), serr)
@@ -151,10 +264,10 @@ func (c Client) Call(req server.Request) (server.Response, error) {
 	}
 	if err != nil {
 		if isUnreachable(err) {
-			if c.Remote == nil {
-				err = c.Paths.ExplainSocketError(err)
+			if c.Remote != nil {
+				return res, coordinatorDown{c.Remote.Addr(), err}
 			}
-			return res, fmt.Errorf("%w: %v", ErrUnavailable, err)
+			return res, fmt.Errorf("%w: %v", ErrUnavailable, c.Paths.ExplainSocketError(err))
 		}
 		return res, err
 	}
@@ -183,6 +296,9 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Msg }
 
+// ErrorCode is the daemon's code for the error (the node agent checks for "removed" without importing this package).
+func (e *Error) ErrorCode() string { return e.Code }
+
 // IsUsage reports whether err is the caller's mistake (unknown job, invalid request) rather than daleq's.
 func IsUsage(err error) bool {
 	var e *Error
@@ -193,6 +309,26 @@ func IsUsage(err error) bool {
 // A command handed to daleq never passes Claude Code's own Bash check, so this is where the user's rules hold.
 // It runs where the job is submitted (the agent's machine), with the settings of the job's directory and of the
 // submitter's (Claude Code starts the MCP server in its project).
+// jobShells is the shell, or the shells, that may run a job's command, for the deny check: the one it names, else
+// the default of the OS or shell family it is pinned to, else any (it may land on a node of either kind).
+func jobShells(j model.Request) []string {
+	switch j.Shell {
+	case "sh", "bash":
+		return []string{claudeperm.Sh}
+	case "cmd":
+		return []string{claudeperm.Cmd}
+	case "powershell", "pwsh":
+		return []string{claudeperm.PowerShell}
+	}
+	switch {
+	case j.OS == "windows" || j.ShellFamily == "cmd":
+		return []string{claudeperm.Cmd}
+	case j.OS != "" || j.ShellFamily == "sh":
+		return []string{claudeperm.Sh}
+	}
+	return claudeperm.AnyShell
+}
+
 func checkClaudeDeny(j model.Request) error {
 	wd, _ := os.Getwd()
 	rules, err := claudeperm.Load(j.Cwd, wd)
@@ -200,14 +336,31 @@ func checkClaudeDeny(j model.Request) error {
 		return &Error{Code: "denied", Msg: fmt.Sprintf("refused: cannot read Claude Code's permission rules (%v); "+
 			"fix the file so its Bash deny rules can be checked", err)}
 	}
-	for _, c := range []struct{ what, cmd string }{{"command", j.Cmd}, {"notify command", j.Notify}} {
-		if r, denied := claudeperm.Denied(rules, c.cmd); denied {
+	for _, c := range []struct {
+		what, cmd string
+		shells    []string
+	}{{"command", j.Cmd, jobShells(j)}, {"notify command", j.Notify, claudeperm.AnyShell}} {
+		if r, denied := claudeperm.DeniedIn(rules, c.cmd, c.shells...); denied {
 			return &Error{Code: "denied", Msg: fmt.Sprintf("refused: the job's %s matches the Claude Code permission rule "+
 				"deny %s (in %s). daleq honours Bash deny rules; this command is not to be run. Ask the user.",
 				c.what, r.Text(), r.Source)}
 		}
 	}
 	return nil
+}
+
+// useJoined points a node's client back at the address it joined with, when the coordinator was last followed under
+// another name and that one no longer answers. It reports whether it changed anything.
+func (c Client) useJoined() bool {
+	if c.Remote == nil {
+		return false
+	}
+	cfg, err := cluster.Load(c.Paths)
+	if err != nil || cfg.Role != cluster.Node || cfg.Joined == "" || cfg.Joined == c.Remote.Addr() {
+		return false
+	}
+	c.Remote.SetAddr(cfg.Joined)
+	return true
 }
 
 func isUnreachable(err error) bool {
@@ -374,7 +527,7 @@ func (c Coordinator) Blob(sha string) (io.ReadCloser, error) { return c.Client.B
 // PutBlob hands the coordinator a blob of the node's store.
 func (c Coordinator) PutBlob(store blob.Store, sha string) error {
 	if c.Client.Remote != nil {
-		return c.Client.Remote.putBlob(store, sha)
+		return c.Client.Remote.putBlob(store, sha, true)
 	}
 	return server.CopyBlob(store, blob.In(c.Client.Paths.Root), sha)
 }
@@ -403,7 +556,10 @@ func (c Client) attachSnapshot(j *model.Request) error {
 	}
 	if c.Remote != nil {
 		for _, sha := range snap.Blobs() {
-			if err := c.Remote.putBlob(local, sha); err != nil {
+			if err := c.Remote.putBlob(local, sha, false); err != nil {
+				if isUnreachable(err) {
+					return coordinatorDown{c.Remote.Addr(), err}
+				}
 				return fmt.Errorf("upload snapshot: %w", err)
 			}
 		}
@@ -416,37 +572,69 @@ func (c Client) attachSnapshot(j *model.Request) error {
 }
 
 // putBlob uploads a blob to the coordinator unless it has it already.
-func (r *Remote) putBlob(store blob.Store, sha string) error {
-	url := "https://" + r.Addr() + "/v1/blobs/" + sha
-	head, err := http.NewRequest(http.MethodHead, url, nil)
-	if err != nil {
-		return err
+// A node's output upload is retried (a transient failure must not turn a finished build into a failure); a
+// submit's snapshot upload fails at once, so the person submitting hears about it.
+func (r *Remote) putBlob(store blob.Store, sha string, retry bool) error {
+	var err error
+	for attempt := 0; ; attempt++ {
+		var again bool
+		if again, err = r.putBlobOnce(store, sha); err == nil || !again || !retry || attempt >= len(blobRetries) {
+			if err != nil && attempt > 0 {
+				err = fmt.Errorf("%w (after %d tries)", err, attempt+1)
+			}
+			return err
+		}
+		time.Sleep(blobRetries[attempt])
 	}
-	if res, err := r.http.Do(head); err == nil {
+}
+
+// putBlobOnce uploads a blob once and says whether a failure is worth retrying (network trouble, a stall, a
+// coordinator error), as opposed to a refusal.
+func (r *Remote) putBlobOnce(store blob.Store, sha string) (retry bool, err error) {
+	url := "https://" + r.Addr() + "/v1/blobs/" + sha
+	hctx, hcancel := context.WithTimeout(context.Background(), 30*time.Second)
+	head, err := http.NewRequestWithContext(hctx, http.MethodHead, url, nil)
+	if err != nil {
+		hcancel()
+		return false, err
+	}
+	if res, err := r.bulk.Do(head); err == nil {
 		res.Body.Close()
 		if res.StatusCode == http.StatusOK {
-			return nil
+			hcancel()
+			return false, nil
 		}
 	}
+	hcancel()
 	f, err := store.Open(sha)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer f.Close()
-	put, err := http.NewRequest(http.MethodPut, url, f)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g := newStallGuard(cancel)
+	defer g.stop()
+	put, err := http.NewRequestWithContext(ctx, http.MethodPut, url, guardedReader{r: f, g: g})
 	if err != nil {
-		return err
+		return false, err
 	}
-	res, err := r.http.Do(put)
+	if fi, err := f.Stat(); err == nil {
+		put.ContentLength = fi.Size()
+	}
+	res, err := r.bulk.Do(put)
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return true, fmt.Errorf("upload of blob %s made no progress for %s", sha[:10], BlobStall)
+		}
+		return true, err
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusCreated {
 		msg, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
-		return fmt.Errorf("coordinator refused blob %s: %s %s", sha[:10], res.Status, strings.TrimSpace(string(msg)))
+		return res.StatusCode >= 500, fmt.Errorf("coordinator refused blob %s: %s %s", sha[:10], res.Status, strings.TrimSpace(string(msg)))
 	}
-	return nil
+	return false, nil
 }
 
 // Blob opens a blob of the coordinator's store: over HTTPS, or straight from a home it shares.
@@ -454,15 +642,26 @@ func (c Client) Blob(sha string) (io.ReadCloser, error) {
 	if c.Remote == nil {
 		return blob.In(c.Paths.Root).Open(sha)
 	}
-	res, err := c.Remote.http.Get("https://" + c.Remote.Addr() + "/v1/blobs/" + sha)
-	if err != nil {
+	ctx, cancel := context.WithCancel(context.Background())
+	g := newStallGuard(cancel)
+	fail := func(err error) (io.ReadCloser, error) {
+		g.stop()
+		cancel()
 		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+c.Remote.Addr()+"/v1/blobs/"+sha, nil)
+	if err != nil {
+		return fail(err)
+	}
+	res, err := c.Remote.bulk.Do(req)
+	if err != nil {
+		return fail(err)
 	}
 	if res.StatusCode != http.StatusOK {
 		res.Body.Close()
-		return nil, fmt.Errorf("blob %s: %s", sha[:10], res.Status)
+		return fail(fmt.Errorf("blob %s: %s", sha[:10], res.Status))
 	}
-	return res.Body, nil
+	return guardedBody{guardedReader: guardedReader{r: res.Body, g: g}, c: res.Body, cancel: cancel}, nil
 }
 
 // prepareHere checks the cwd, runs a plugin job's Prepare and takes the source fingerprint on the submitting

@@ -11,6 +11,7 @@ timeout = 1500
 [tasks.race]
 cmd = "go vet ./... && go test -race -count=1 ./..."
 description = "vet and all tests with the race detector (needs cgo)"
+needs = ["cc"]
 weight = 6
 timeout = 1800
 

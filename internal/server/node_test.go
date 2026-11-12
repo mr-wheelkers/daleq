@@ -119,15 +119,17 @@ func TestSilentNodeLosesItsLease(t *testing.T) {
 	}
 }
 
-func TestLostStartOrderEndsAsOrphan(t *testing.T) {
+// A lost start order on a node sharing the coordinator's home: the job is queued again and runs (see
+// TestLostStartOrderIsQueuedAgain for a node with a home of its own).
+func TestLostStartOrderRunsAgain(t *testing.T) {
 	d, a := coordinatorOnly(t, Config{OrphanGraceSec: 1})
-	v, _ := d.Submit(req(t, "echo never"))
+	v, _ := d.Submit(req(t, "echo ran"))
 	d.Sync(SyncRequest{Node: a.Info}) // the answer with the start order is lost on the way
 	stop := make(chan struct{})
 	defer close(stop)
 	a.Every = 30 * time.Millisecond
 	go a.Run(stop)
-	if v = waitDone(t, d, v.ID); v.State != model.Orphaned {
+	if v = waitDone(t, d, v.ID); v.State != model.Succeeded {
 		t.Fatalf("%s %q", v.State, v.KillReason)
 	}
 }

@@ -16,17 +16,20 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/awake"
 	"github.com/mr-wheelkers/daleq/internal/blob"
 	"github.com/mr-wheelkers/daleq/internal/capability"
+	"github.com/mr-wheelkers/daleq/internal/cluster"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/pack"
 	"github.com/mr-wheelkers/daleq/internal/plugin"
@@ -78,6 +81,9 @@ type NodeReport struct {
 	Launch   *Launch       `json:"launch,omitempty"`   // the supervisor was started (or could not be)
 	Status   *model.Status `json:"status,omitempty"`   // the supervisor's status file
 	Orphaned bool          `json:"orphaned,omitempty"` // the supervisor died without an outcome; leftovers killed
+	// NeverStarted, with Orphaned: the node has no trace of the job (its start order was lost, say to a coordinator
+	// restart right after it was sent), so it never ran here.
+	NeverStarted bool `json:"never_started,omitempty"`
 	// Own-home nodes only:
 	Log    []LogPiece      `json:"log,omitempty"`    // output from the coordinator's mirror offset on
 	Result json.RawMessage `json:"result,omitempty"` // result.json, with the outcome
@@ -148,6 +154,9 @@ type SyncResponse struct {
 	Promote  *Promote `json:"promote,omitempty"`  // this node becomes the coordinator
 	State    string   `json:"state,omitempty"`    // blob: the latest state snapshot, kept by nodes for --force
 	Peers    []string `json:"peers,omitempty"`    // where a coordinator of this cluster may be found
+	// Inventory asks the node to list the jobs it runs (SyncRequest.Running) in its next sync: it is new to
+	// this coordinator or came back after its lease lapsed.
+	Inventory bool `json:"inventory,omitempty"`
 }
 
 // NodeView is a node as `daleq nodes` shows it.
@@ -196,12 +205,14 @@ func (d *Daemon) Sync(req SyncRequest) SyncResponse {
 			Redirect: d.move.advertise}
 	}
 	n := d.nodes[id]
+	back := n == nil // a node new to this coordinator, or back after its lease lapsed, lists what it runs
 	if n == nil {
 		n = &nodeState{}
 		d.nodes[id] = n
 		d.Logf("node %s joined (%s/%s)", id, req.Node.OS, req.Node.Arch)
 	} else if n.lost {
 		d.Logf("node %s is back", id)
+		back = true
 	}
 	// Leases run on the wall clock: they measure whether a node is still there, not scheduling time.
 	n.info, n.lastSync, n.lost = req.Node, time.Now(), false
@@ -210,7 +221,7 @@ func (d *Daemon) Sync(req SyncRequest) SyncResponse {
 	}
 
 	own := req.Node.Home != "" && req.Node.Home != d.homeID // no id: a node from before homes had ids, sharing ours
-	d.adoptLocked(id, req.Running, now)
+	stop := d.adoptLocked(id, req.Running, now)
 	for _, r := range req.Reports {
 		if !model.ValidID(r.ID) {
 			continue
@@ -239,6 +250,8 @@ func (d *Daemon) Sync(req SyncRequest) SyncResponse {
 	if d.move != nil && d.move.target == id && d.move.blob != "" {
 		res.Promote = &Promote{Blob: d.move.blob, Advertise: d.move.advertise}
 	}
+	res.Cancel = append(res.Cancel, stop...)
+	res.Inventory = back && len(req.Running) == 0
 	for jid, o := range d.starts {
 		if j := d.jobs[jid]; j != nil && j.Node == id {
 			res.Start = append(res.Start, o)
@@ -290,7 +303,13 @@ func (d *Daemon) applyReportLocked(j *model.Job, r NodeReport, now time.Time) {
 			if st.ReadyAt != nil && j.ReadyAt == nil {
 				j.ReadyAt = st.ReadyAt
 			}
-			d.finishLocked(j, now, state, st.ExitCode, reason)
+			// A job that ended while the coordinator was away keeps the node's end time, not the time the
+			// coordinator heard of it; a node clock off past the job's start or into the future is not trusted.
+			ended := now
+			if f := st.FinishedAt; f != nil && f.Before(now) && (j.StartedAt == nil || f.After(*j.StartedAt)) {
+				ended = *f
+			}
+			d.finishLocked(j, ended, state, st.ExitCode, reason)
 			delete(d.live, j.ID)
 			return
 		}
@@ -302,8 +321,18 @@ func (d *Daemon) applyReportLocked(j *model.Job, r NodeReport, now time.Time) {
 		}
 	}
 	if r.Orphaned {
-		d.finishLocked(j, now, model.Orphaned, nil, "supervisor gone without an outcome")
 		delete(d.live, j.ID)
+		if r.NeverStarted && j.SupervisorPID == 0 && len(j.Slots) == 0 && j.Request.HealSlot == nil && !j.CancelRequested {
+			// It never ran: the start order went astray. Run it again rather than give up on it.
+			delete(d.starts, j.ID)
+			node := j.Node
+			j.State, j.StartedAt, j.Node = model.Queued, nil, ""
+			j.AddEvent(now, "node %s never got its start order; queued again", node)
+			d.saveLocked(j)
+			d.notifyLocked()
+			return
+		}
+		d.finishLocked(j, now, model.Orphaned, nil, "supervisor gone without an outcome")
 	}
 }
 
@@ -463,8 +492,11 @@ type NodeAgent struct {
 	AwakeMaxHours int
 	awake         awakeState
 	awakeJobs     map[string]bool // jobs started here that count
+	cancelMu      sync.Mutex
+	cancelReq     map[string]bool // jobs the coordinator cancelled: a start still under way keeps their cancel file
 
 	failingSince  time.Time
+	removed       bool // the coordinator refused this node's certificate: it was removed from the cluster
 	lastInventory time.Time
 	lastState     string
 
@@ -506,10 +538,14 @@ func (a *NodeAgent) Run(stop <-chan struct{}) {
 		if a.Wake != nil {
 			wake = a.Wake()
 		}
+		every := a.Every
+		if a.removed {
+			every = time.Minute // a removed node only checks now and then whether it was let back in
+		}
 		select {
 		case <-stop:
 			return
-		case <-time.After(a.Every):
+		case <-time.After(every):
 		case <-wake:
 		}
 	}
@@ -545,6 +581,17 @@ func (a *NodeAgent) SyncOnce() bool {
 		if a.OnSyncFailing != nil {
 			a.OnSyncFailing(time.Since(a.failingSince))
 		}
+		var coded interface{ ErrorCode() string }
+		if errors.As(err, &coded) && coded.ErrorCode() == "removed" {
+			if !a.removed {
+				a.removed = true
+				n := StopLocalJobs(a.Paths)
+				_ = os.Remove(cluster.StateFile(a.Paths)) // other jobs' records are no business of a removed node
+				a.Logf("node %s was removed from the cluster: stopped %d job(s) it ran and dropped the cluster state; "+
+					"`daleq cluster leave` makes this machine a single-machine daleq again", a.Info.ID, n)
+			}
+			return false
+		}
 		a.Logf("node %s: sync failed: %v", a.Info.ID, err)
 		for _, r := range reports {
 			if r.Launch != nil {
@@ -555,6 +602,10 @@ func (a *NodeAgent) SyncOnce() bool {
 		return false
 	}
 	a.failingSince = time.Time{}
+	a.removed = false
+	if res.Inventory {
+		a.lastInventory = time.Time{} // list what runs here in the next sync
+	}
 	if res.Redirect != "" {
 		a.Logf("node %s: the coordinator moved to %s", a.Info.ID, res.Redirect)
 		a.Retarget()
@@ -605,7 +656,9 @@ func (a *NodeAgent) SyncOnce() bool {
 		}
 	}
 	for id := range a.worktrees {
-		if !keep[id] && !a.preparing[id] {
+		// A job that still runs keeps its checkout, also when the coordinator no longer counts it (it is told to
+		// stop it): removing the directory under a live process breaks it in ways no one sees.
+		if !keep[id] && !a.preparing[id] && !proc.LockHeld(a.Paths.SupervisorLock(id)) {
 			snapshot.Remove(a.Paths.Root, id) // the job is over: its checkout goes, the repository cache stays
 			delete(a.worktrees, id)
 		}
@@ -614,6 +667,15 @@ func (a *NodeAgent) SyncOnce() bool {
 		if !model.ValidID(id) {
 			continue
 		}
+		// The job may still be checking out or starting: its directory may not exist yet, and its start must keep
+		// the cancel file, which its supervisor then finds at once.
+		a.cancelMu.Lock()
+		if a.cancelReq == nil {
+			a.cancelReq = map[string]bool{}
+		}
+		a.cancelReq[id] = true
+		a.cancelMu.Unlock()
+		_ = os.MkdirAll(a.Paths.JobDir(id), 0o700)
 		_ = os.WriteFile(a.Paths.Cancel(id), nil, 0o600)
 		if a.Signal != nil && a.pids[id] > 0 {
 			a.Signal(a.pids[id])
@@ -625,6 +687,8 @@ func (a *NodeAgent) SyncOnce() bool {
 			a.Logf("node %s: ignored a start order with a malformed job id %q", a.Info.ID, o.ID)
 			continue
 		}
+		delete(a.reported, o.ID) // a job queued again after its first start order went astray starts afresh
+		delete(a.pids, o.ID)
 		if a.needsCheckout(o) || len(o.Inputs) > 0 {
 			a.prepareAsync(o) // a checkout can take a while: never in the sync loop
 			continue
@@ -714,7 +778,8 @@ func (a *NodeAgent) inventory() []RunningJob {
 			continue
 		}
 		st, ok, _ := a.Paths.ReadStatus(id)
-		if (ok && st.State.Terminal()) || (!proc.LockHeld(a.Paths.SupervisorLock(id)) && !a.preparing[id]) {
+		// A job launched a moment ago may not hold its supervisor lock yet: what this agent launched counts too.
+		if (ok && st.State.Terminal()) || (!proc.LockHeld(a.Paths.SupervisorLock(id)) && !a.preparing[id] && a.pids[id] == 0) {
 			continue
 		}
 		started := time.Now()
@@ -726,11 +791,40 @@ func (a *NodeAgent) inventory() []RunningJob {
 	return out
 }
 
+// StopLocalJobs asks every job still running in this home to stop (as a cancel does) and returns how many: a
+// node that left or was removed from its cluster must not go on running work no coordinator counts.
+func StopLocalJobs(p store.Paths) int {
+	entries, err := os.ReadDir(p.Jobs())
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range entries {
+		id := e.Name()
+		if !e.IsDir() || !model.ValidID(id) || !proc.LockHeld(p.SupervisorLock(id)) {
+			continue
+		}
+		if st, ok, _ := p.ReadStatus(id); ok && st.State.Terminal() {
+			continue
+		}
+		if os.WriteFile(p.Cancel(id), nil, 0o600) == nil {
+			n++
+		}
+	}
+	return n
+}
+
 // needsCheckout reports whether a job's files are on another machine, so it runs in a snapshot checkout.
 func (a *NodeAgent) needsCheckout(o StartOrder) bool {
 	if o.Snapshot == nil || o.OriginHost == "" {
 		return false
 	}
+	return !a.onOrigin(o)
+}
+
+// onOrigin reports whether this node runs on the machine the job was submitted from (WSL and its Windows host are
+// two machines: they share a hostname, not an OS).
+func (a *NodeAgent) onOrigin(o StartOrder) bool {
 	info := a.Info
 	if info.Hostname == "" {
 		info.Hostname, _ = os.Hostname()
@@ -738,7 +832,7 @@ func (a *NodeAgent) needsCheckout(o StartOrder) bool {
 	if info.OS == "" {
 		info.OS = runtime.GOOS
 	}
-	return !sameMachine(info, o.OriginHost, o.OriginOS)
+	return sameMachine(info, o.OriginHost, o.OriginOS)
 }
 
 // prepareAsync checks out a job's snapshot and then launches it, reporting "checking out" until then.
@@ -911,6 +1005,9 @@ func (a *NodeAgent) start(o StartOrder) *Launch {
 	if o.Spec.Cwd == "" {
 		o.Spec.Cwd = a.Paths.Root // jobs with no directory of their own (heals) run in the node's home
 	}
+	if !a.onOrigin(o) {
+		o.Spec.Path = "" // the submitter's PATH names its own machine's tools: here the job runs with this node's
+	}
 	if o.Spec.Plugin != "" && a.PluginConfig != nil {
 		o.Spec.PluginConfig = a.PluginConfig[o.Spec.Plugin] // plugin jobs and heals run with this node's settings
 	}
@@ -918,7 +1015,12 @@ func (a *NodeAgent) start(o StartOrder) *Launch {
 		return &Launch{Err: err.Error()}
 	}
 	os.Remove(a.Paths.Status(o.ID))
-	os.Remove(a.Paths.Cancel(o.ID))
+	a.cancelMu.Lock()
+	cancelled := a.cancelReq[o.ID]
+	a.cancelMu.Unlock()
+	if !cancelled {
+		os.Remove(a.Paths.Cancel(o.ID))
+	}
 	if err := store.WriteJSON(a.Paths.Spec(o.ID), o.Spec); err != nil {
 		return &Launch{Err: "could not write spec: " + err.Error()}
 	}
@@ -1002,6 +1104,9 @@ func (a *NodeAgent) observe() []NodeReport {
 				}
 			}
 			r.Status, r.Orphaned = nil, true
+			if _, err := os.Stat(a.Paths.Spec(h.ID)); errors.Is(err, os.ErrNotExist) && !ok {
+				r.NeverStarted = true
+			}
 		}
 		out = append(out, r)
 		a.reported[h.ID] = true

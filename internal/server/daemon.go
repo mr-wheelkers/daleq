@@ -122,9 +122,13 @@ type Daemon struct {
 	NodeID string
 	// ClusterPort is the port this coordinator serves the cluster on ("" = not in a cluster).
 	ClusterPort string
+	// ClusterAddr is the host:port this coordinator advertises (cluster.json's coordinator): first in the peers
+	// it hands nodes, so a node that loses it tries the address everyone joined with before any other name.
+	ClusterAddr string
 	nodes       map[string]*nodeState
 	starts      map[string]StartOrder // assigned to a node, not yet handed to it
 	cancelSent  map[string]bool
+	stopSent    map[string]bool // jobs a node was told to stop because they ended here (logged once)
 	pools       map[string]*Pool
 	savedPools  map[string]*Pool  // pools.json as loaded: other nodes' pools come back from it
 	waiting     map[string]string // queued job → why it has not started (from the last scheduling pass)
@@ -208,7 +212,7 @@ func New(paths store.Paths, cfg Config, launch Launcher) (*Daemon, error) {
 	d := &Daemon{Paths: paths, Config: cfg.withDefaults(), Launch: launch, Now: time.Now,
 		Logf: func(string, ...any) {}, jobs: map[string]*model.Job{}, changed: make(chan struct{}),
 		live: map[string]*liveInfo{}, stop: make(chan struct{}), notifying: map[string]bool{},
-		NodeID: LocalNodeID(), nodes: map[string]*nodeState{}, starts: map[string]StartOrder{}, cancelSent: map[string]bool{},
+		NodeID: LocalNodeID(), nodes: map[string]*nodeState{}, starts: map[string]StartOrder{}, cancelSent: map[string]bool{}, stopSent: map[string]bool{},
 		homeID: paths.HomeID(), mirrors: map[string]*store.LogWriter{}, waiting: map[string]string{},
 		peerAddrs: map[string]string{}, demote: make(chan struct{})}
 	jobs, problems := paths.LoadAll()
@@ -444,7 +448,10 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	}
 	var detected map[string]string
 	var present map[string]bool
-	if names := capability.NeedNames(r.Needs); len(names) > 0 && !d.Config.NoLocalNode {
+	// Only a submit from this machine can be probed here: another machine's PATH names its tools, not ours, and
+	// placement judges remote nodes by the capabilities they report.
+	local := r.Origin == "" || r.Origin == d.NodeID
+	if names := capability.NeedNames(r.Needs); len(names) > 0 && !d.Config.NoLocalNode && local {
 		detected, present = d.detectTools(names, r.Path) // outside the lock: it runs the tools
 	}
 	key := r.Key

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/mr-wheelkers/daleq/internal/blob"
@@ -195,5 +196,91 @@ func TestCheckoutRefusesHostileSnapshot(t *testing.T) {
 		if _, err := os.Stat(marker); err == nil {
 			t.Fatalf("%+v ran a command", s)
 		}
+	}
+}
+
+// A clone with core.autocrlf=true has CRLF in its work tree and LF in its commits. Its snapshot carries only the
+// real edits, as LF: a clean tree arrives clean, and a script runs on Linux.
+func TestSnapshotOfAutocrlfCloneShipsCommittedLineEndings(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	base := t.TempDir()
+	src := filepath.Join(base, "src")
+	run(t, base, "git", "init", "-q", src)
+	run(t, src, "git", "config", "core.autocrlf", "true")
+	write(t, filepath.Join(src, "run.sh"), "#!/bin/sh\necho ok\n")
+	write(t, filepath.Join(src, "a.txt"), "one\n")
+	run(t, src, "git", "add", "-A")
+	run(t, src, "git", "commit", "-q", "-m", "first")
+	// The work tree as a Windows checkout has it.
+	write(t, filepath.Join(src, "run.sh"), "#!/bin/sh\r\necho ok\r\n")
+	write(t, filepath.Join(src, "a.txt"), "one\r\n")
+	old := Warnf
+	Warnf = t.Logf // a retry is logged: how often git needs one shows in -v
+	defer func() { Warnf = old }()
+	here := blob.Store{Root: filepath.Join(base, "blobs-here")}
+	snap, err := Take(src, here)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Patch != "" {
+		t.Fatalf("a clean autocrlf tree made a patch")
+	}
+	write(t, filepath.Join(src, "a.txt"), "one\r\ntwo\r\n")
+	if snap, err = Take(src, here); err != nil || snap.Patch == "" {
+		t.Fatalf("an edit made no patch: %v", err)
+	}
+	rc, err := here.Open(snap.Patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch, _ := io.ReadAll(rc)
+	rc.Close()
+	if files := crlfAdded(patch); len(files) > 0 {
+		t.Fatalf("the patch adds CRLF lines to %v:\n%q", files, patch)
+	}
+	node := filepath.Join(base, "node")
+	fetch := func(sha string) (io.ReadCloser, error) { return here.Open(sha) }
+	cwd, err := Checkout(context.Background(), node, "j", snap, blob.Store{Root: filepath.Join(node, "blobs")}, fetch, t.Logf, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, filepath.Join(cwd, "run.sh")); got != "#!/bin/sh\necho ok\n" {
+		t.Errorf("run.sh %q", got)
+	}
+	if got := read(t, filepath.Join(cwd, "a.txt")); got != "one\ntwo\n" {
+		t.Errorf("a.txt %q", got)
+	}
+}
+
+func TestCrlfAdded(t *testing.T) {
+	patch := "diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n@@ -1 +1,2 @@\n-one\n+one\r\n+two\r\n" +
+		"diff --git a/y.txt b/y.txt\n--- a/y.txt\n+++ b/y.txt\n@@ -1 +1 @@\n-a\r\n+b\n"
+	if got := crlfAdded([]byte(patch)); len(got) != 1 || got[0] != "x.txt" {
+		t.Fatalf("%v", got)
+	}
+}
+
+// Only what git itself converts on add is staged as LF: a -text file keeps its CRLF.
+func TestConvertingOnAddFollowsGitsRules(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	src := filepath.Join(t.TempDir(), "src")
+	run(t, filepath.Dir(src), "git", "init", "-q", src)
+	run(t, src, "git", "config", "core.autocrlf", "true")
+	write(t, filepath.Join(src, ".gitattributes"), "*.raw -text\n*.txt text\n")
+	write(t, filepath.Join(src, "keep.raw"), "a\r\n")
+	write(t, filepath.Join(src, "conv.txt"), "a\r\n")
+	write(t, filepath.Join(src, "plain.md"), "a\r\n")
+	got := convertingOnAdd(context.Background(), src, gitEnv(), []string{"keep.raw", "conv.txt", "plain.md"})
+	if strings.Join(got, ",") != "conv.txt,plain.md" {
+		t.Fatalf("converting: %v", got)
+	}
+	run(t, src, "git", "config", "core.autocrlf", "false")
+	got = convertingOnAdd(context.Background(), src, gitEnv(), []string{"keep.raw", "conv.txt", "plain.md"})
+	if strings.Join(got, ",") != "conv.txt" {
+		t.Fatalf("converting without autocrlf: %v", got)
 	}
 }

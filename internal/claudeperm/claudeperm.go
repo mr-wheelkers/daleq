@@ -22,6 +22,7 @@ type Rule struct {
 	Spec   string // the text inside Bash(…); "" for a bare "Bash", which denies every command
 	Source string // the settings file
 	re     *regexp.Regexp
+	fold   *regexp.Regexp // re ignoring case, for shells whose program names do
 }
 
 // Text is the rule as written in settings.
@@ -162,76 +163,41 @@ func parseRule(s, source string) (Rule, bool) {
 	if err != nil {
 		return Rule{}, false
 	}
-	return Rule{Spec: spec, Source: source, re: re}, true
+	return Rule{Spec: spec, Source: source, re: re, fold: regexp.MustCompile(`(?is)^` + pat + `$`)}, true
 }
 
-// Denied returns the first rule that denies cmd, if any. The command is checked as a whole and part by part
-// (split at ; & && || | and newlines, leading VAR=value assignments dropped), as Claude Code checks compound
-// commands, so `cd x && rm -rf y` is caught by Bash(rm:*).
-func Denied(rules []Rule, cmd string) (Rule, bool) {
+// Denied returns the first rule that denies cmd under any shell, for a command whose shell is not known.
+func Denied(rules []Rule, cmd string) (Rule, bool) { return DeniedIn(rules, cmd, AnyShell...) }
+
+// DeniedIn returns the first rule that denies cmd, run by one of shells. The command is checked as a whole and as
+// each command it runs (see candidates), as Claude Code checks compound commands, so `cd x && rm -rf y` is caught
+// by Bash(rm:*), and so are `echo $(rm y)`, `nohup rm y`, `/bin/rm y`, `cmd /c del y` and `ri y`. Program names
+// ignore case where the shell does (cmd.exe, PowerShell).
+func DeniedIn(rules []Rule, cmd string, shells ...string) (Rule, bool) {
 	if strings.TrimSpace(cmd) == "" || len(rules) == 0 {
 		return Rule{}, false
 	}
-	candidates := append([]string{strings.TrimSpace(cmd)}, parts(cmd)...)
+	if len(shells) == 0 {
+		shells = AnyShell
+	}
+	fold := false
+	for _, sh := range shells {
+		fold = fold || sh == Cmd || sh == PowerShell
+	}
+	cands := candidates(cmd, shells)
 	for _, r := range rules {
 		if r.re == nil {
 			return r, true // bare Bash: every command
 		}
-		for _, c := range candidates {
-			if r.re.MatchString(c) {
+		re := r.re
+		if fold {
+			re = r.fold
+		}
+		for _, c := range cands {
+			if re.MatchString(c) {
 				return r, true
 			}
 		}
 	}
 	return Rule{}, false
-}
-
-var assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=\S*\s+`)
-
-// parts splits a command at unquoted ; & | and newlines (&& and || included), drops leading VAR=value
-// assignments and surrounding ( ) { } of subshells and groups.
-func parts(cmd string) []string {
-	var out []string
-	var cur strings.Builder
-	var quote rune
-	flush := func() {
-		s := strings.TrimSpace(cur.String())
-		cur.Reset()
-		s = strings.TrimSpace(strings.TrimLeft(s, "({ "))
-		s = strings.TrimSpace(strings.TrimRight(s, ")} "))
-		for {
-			loc := assignment.FindStringIndex(s)
-			if loc == nil {
-				break
-			}
-			s = s[loc[1]:]
-		}
-		if s != "" {
-			out = append(out, s)
-		}
-	}
-	rs := []rune(cmd)
-	for i := 0; i < len(rs); i++ {
-		r := rs[i]
-		switch {
-		case quote != 0:
-			if r == quote {
-				quote = 0
-			}
-			cur.WriteRune(r)
-		case r == '\'' || r == '"':
-			quote = r
-			cur.WriteRune(r)
-		case r == '\\' && i+1 < len(rs):
-			cur.WriteRune(r)
-			i++
-			cur.WriteRune(rs[i])
-		case r == ';' || r == '&' || r == '|' || r == '\n':
-			flush()
-		default:
-			cur.WriteRune(r)
-		}
-	}
-	flush()
-	return out
 }

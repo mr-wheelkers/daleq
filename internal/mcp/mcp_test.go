@@ -317,7 +317,7 @@ func TestSubmitAppliesProjectConfig(t *testing.T) {
 	if res, err := cl.Call(server.Request{Op: server.OpStatus, Ref: out["id"].(string)}); err != nil || res.Job.Request.Weight != 2 {
 		t.Fatalf("defaults not applied: %v %+v", err, res)
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".daleq.toml"), []byte("[defaults]\nwieght = 2\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".daleq.toml"), []byte("[defaults]\nweight = 0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if out, isErr := s.tool("daleq_submit", map[string]any{"cmd": "true", "cwd": dir}); !isErr {

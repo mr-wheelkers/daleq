@@ -20,6 +20,7 @@ import (
 
 	"github.com/mr-wheelkers/daleq/internal/client"
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/project"
 	"github.com/mr-wheelkers/daleq/internal/server"
 )
@@ -380,41 +381,42 @@ func tools() []any {
 
 // summary is what tools return about a job: everything needed to act, nothing more.
 type summary struct {
-	ID           string                  `json:"id"`
-	Key          string                  `json:"key,omitempty"`
-	State        model.State             `json:"state"`
-	Attached     bool                    `json:"attached,omitempty"`
-	Position     *int                    `json:"queue_position,omitempty"`
-	Waiting      string                  `json:"waiting,omitempty"` // queued: why it has not started
-	Node         string                  `json:"node,omitempty"`
-	ExitCode     *int                    `json:"exit_code,omitempty"`
-	KillReason   string                  `json:"kill_reason,omitempty"`
-	SubmittedAt  *time.Time              `json:"submitted_at,omitempty"` // only until it starts
-	StartedAt    *time.Time              `json:"started_at,omitempty"`
-	ReadyAt      *time.Time              `json:"ready_at,omitempty"`
-	FinishedAt   *time.Time              `json:"finished_at,omitempty"`
-	DurationSec  *float64                `json:"duration_sec,omitempty"`
-	LastOutputAt *time.Time              `json:"last_output_at,omitempty"`
-	LogSize      int64                   `json:"log_bytes"`
-	LogDropped   int64                   `json:"log_dropped_bytes,omitempty"`
-	Cmd          string                  `json:"cmd"`
-	Cwd          string                  `json:"cwd,omitempty"`
-	StopsAt      *time.Time              `json:"stops_at,omitempty"` // ready: when timeout_sec stops it
-	Tail         string                  `json:"tail,omitempty"`
-	Phase        string                  `json:"phase,omitempty"`
-	Progress     *model.Progress         `json:"progress,omitempty"` // real counts (tests done/total); total 0 = unknown
-	Slots        []model.SlotRef         `json:"slots,omitempty"`
-	Outputs      map[string]model.Output `json:"outputs,omitempty"`
-	After        []string                `json:"after,omitempty"`
-	Result       json.RawMessage         `json:"result,omitempty"`
-	Task         string                  `json:"task,omitempty"`          // submit: the .daleq.toml task it ran
-	ProjectEnv   []string                `json:"project_env,omitempty"`   // submit: variables set from .daleq.toml (names only)
-	ProjectNeeds []string                `json:"project_needs,omitempty"` // submit: tool requirements added from .daleq.toml
-	Previous     string                  `json:"previous,omitempty"`      // submit ran it again: the last run of the same key, and why it was not reused
-	Highlights   []string                `json:"highlights,omitempty"`    // failed: the first failure lines above the tail, "OFFSET: line"
-	Warning      string                  `json:"warning,omitempty"`       // succeeded, yet the tail reads like a failure
-	Adjusted     []string                `json:"adjusted,omitempty"`      // submit: arguments the daemon changed (a cap)
-	Next         string                  `json:"next,omitempty"`
+	ID             string                  `json:"id"`
+	Key            string                  `json:"key,omitempty"`
+	State          model.State             `json:"state"`
+	Attached       bool                    `json:"attached,omitempty"`
+	Position       *int                    `json:"queue_position,omitempty"`
+	Waiting        string                  `json:"waiting,omitempty"` // queued: why it has not started
+	Node           string                  `json:"node,omitempty"`
+	ExitCode       *int                    `json:"exit_code,omitempty"`
+	KillReason     string                  `json:"kill_reason,omitempty"`
+	SubmittedAt    *time.Time              `json:"submitted_at,omitempty"` // only until it starts
+	StartedAt      *time.Time              `json:"started_at,omitempty"`
+	ReadyAt        *time.Time              `json:"ready_at,omitempty"`
+	FinishedAt     *time.Time              `json:"finished_at,omitempty"`
+	DurationSec    *float64                `json:"duration_sec,omitempty"`
+	LastOutputAt   *time.Time              `json:"last_output_at,omitempty"`
+	LogSize        int64                   `json:"log_bytes"`
+	LogDropped     int64                   `json:"log_dropped_bytes,omitempty"`
+	Cmd            string                  `json:"cmd"`
+	Cwd            string                  `json:"cwd,omitempty"`
+	StopsAt        *time.Time              `json:"stops_at,omitempty"` // ready: when timeout_sec stops it
+	Tail           string                  `json:"tail,omitempty"`
+	Phase          string                  `json:"phase,omitempty"`
+	Progress       *model.Progress         `json:"progress,omitempty"` // real counts (tests done/total); total 0 = unknown
+	Slots          []model.SlotRef         `json:"slots,omitempty"`
+	Outputs        map[string]model.Output `json:"outputs,omitempty"`
+	After          []string                `json:"after,omitempty"`
+	Result         json.RawMessage         `json:"result,omitempty"`
+	Task           string                  `json:"task,omitempty"`            // submit: the .daleq.toml task it ran
+	ProjectEnv     []string                `json:"project_env,omitempty"`     // submit: variables set from .daleq.toml (names only)
+	ProjectNeeds   []string                `json:"project_needs,omitempty"`   // submit: tool requirements added from .daleq.toml
+	ProjectIgnored []string                `json:"project_ignored,omitempty"` // submit: .daleq.toml keys this daleq does not know, skipped
+	Previous       string                  `json:"previous,omitempty"`        // submit ran it again: the last run of the same key, and why it was not reused
+	Highlights     []string                `json:"highlights,omitempty"`      // failed: the first failure lines above the tail, "OFFSET: line"
+	Warning        string                  `json:"warning,omitempty"`         // succeeded, yet the tail reads like a failure
+	Adjusted       []string                `json:"adjusted,omitempty"`        // submit: arguments the daemon changed (a cap)
+	Next           string                  `json:"next,omitempty"`
 
 	// submit: those of project_env that replace a variable the submitter had, which the job would have inherited
 	ProjectEnvOverrides []string `json:"project_env_overrides,omitempty"`
@@ -697,6 +699,9 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		if err != nil {
 			return "", err // don't run without the environment the project asked for
 		}
+		if r.Shell == "" && r.OS == "" && r.Node == "" && r.Plugin == "" {
+			r.ShellFamily = proc.SyntaxFamily(r.Cmd) // see model.Request.ShellFamily
+		}
 		if r.Session == "" {
 			r.Session = client.SessionID()
 		}
@@ -717,6 +722,7 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		return jobTextWith(cl, v, func(s *summary) {
 			s.ProjectEnv = applied.Env
 			s.ProjectNeeds = applied.Needs
+			s.ProjectIgnored = applied.Ignored
 			s.Task = applied.Task
 			if !v.Attached && a.TimeoutSec > 0 && v.Request.TimeoutSec != a.TimeoutSec {
 				s.Adjusted = append(s.Adjusted, fmt.Sprintf("timeout_sec %d is over the daemon's cap: the job runs with %d", a.TimeoutSec, v.Request.TimeoutSec))

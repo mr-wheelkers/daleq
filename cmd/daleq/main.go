@@ -338,6 +338,7 @@ func serveCoordinator(paths store.Paths, cfg server.Config, ccfg cluster.Config,
 		if _, port, err := net.SplitHostPort(ccfg.Listen); err == nil {
 			d.ClusterPort = port
 		}
+		d.ClusterAddr = ccfg.Coordinator
 	}
 	d.AdoptLock(release)
 	if err := paths.PrepareSocket(); err != nil {
@@ -611,6 +612,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	if err != nil {
 		return 64, usageError{err.Error()} // don't run without the environment the project asked for
 	}
+	r.ShellFamily = shellFamily(r)
 	if applied.Task != "" && !*quieter {
 		fmt.Fprintf(stderr, "daleq: task %s: %s\n", applied.Task, r.Cmd)
 	}
@@ -626,6 +628,22 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	}
 	if len(applied.Needs) > 0 && !*quieter {
 		fmt.Fprintln(stderr, "daleq: project requires: "+strings.Join(applied.Needs, ", "))
+	}
+	for _, in := range r.Inputs {
+		if *quieter {
+			break
+		}
+		where := "into its checkout on whichever machine runs it"
+		if r.Here || !cl.Cluster {
+			where = "into " + filepath.Join(r.Cwd, filepath.FromSlash(in.As)) + " (your work tree: give the input a DIR to keep it apart)"
+		} else {
+			where = "into " + filepath.Join(r.Cwd, filepath.FromSlash(in.As)) + " if it runs on this machine, else " + where
+		}
+		fmt.Fprintf(stderr, "daleq: input %s:%s unpacks %s\n", in.Job, in.Name, where)
+	}
+	if len(applied.Ignored) > 0 {
+		fmt.Fprintln(stderr, "daleq: warning: skipped keys this daleq does not know (a newer daleq, or a typo): "+
+			strings.Join(applied.Ignored, ", "))
 	}
 	if r.Session == "" {
 		r.Session = client.SessionID()
@@ -766,8 +784,13 @@ func summaryLines(cl client.Client, v model.View, re string) []string {
 	offset := max(v.LogSize-window, 0)
 	var run []string
 	var runEnd int64 = -1
+	goRan, goNone := 0, 0 // in the run: go test's "ok" lines for packages whose tests ran, and where -run matched none
+	grep := re
+	if re == summaryLine {
+		grep = re + "|" + goNoTests // go test's "?" lines join its "ok" lines into one run, and are not shown
+	}
 	for {
-		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: v.ID, Offset: offset, MaxBytes: 1 << 20, Grep: re})
+		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: v.ID, Offset: offset, MaxBytes: 1 << 20, Grep: grep})
 		if err != nil || res.Grep == nil {
 			return run
 		}
@@ -779,19 +802,55 @@ func summaryLines(cl client.Client, v model.View, re string) []string {
 			}
 			if n != runEnd && n != runEnd+1 { // +1: the grep drops a CRLF line's \r
 				run = run[:0]
+				goRan, goNone = 0, 0
+			}
+			runEnd = n + int64(len(line)) + 1
+			if goNoTestsRE.MatchString(line) {
+				continue
 			}
 			run = append(run, strings.TrimRight(line, " \t"))
-			runEnd = n + int64(len(line)) + 1
+			if goOK.MatchString(line) {
+				if strings.Contains(line, "[no tests to run]") {
+					goNone++
+				} else {
+					goRan++
+				}
+			}
 		}
 		if !res.Grep.More || res.Grep.NextOffset <= offset {
 			break
 		}
 		offset = res.Grep.NextOffset
 	}
+	// A go test ./... ends with one ok line per package (separated by "?" lines for packages without tests), so its
+	// last lines say little: the last package may have had nothing matching -run while others ran. Count them.
+	if goRan+goNone > 1 && allMatch(run, goOK) {
+		line := fmt.Sprintf("go test: tests ran in %d package(s)", goRan)
+		if goNone > 0 {
+			line += fmt.Sprintf(", %d had no tests to run", goNone)
+		}
+		return []string{line}
+	}
 	if len(run) > 6 {
 		run = run[len(run)-6:]
 	}
 	return run
+}
+
+var goOK = regexp.MustCompile(`^ok\s+\S+\s`)
+
+// goNoTests is go test's line for a package without test files.
+const goNoTests = `^\?\s+\S+\s+\[no test files\]`
+
+var goNoTestsRE = regexp.MustCompile(goNoTests)
+
+func allMatch(lines []string, re *regexp.Regexp) bool {
+	for _, l := range lines {
+		if !re.MatchString(l) {
+			return false
+		}
+	}
+	return len(lines) > 0
 }
 
 // quietLevel is 0 (full output), 1 (-q: state line and last lines) or 2 (-qq: the last lines only on failure).
@@ -1225,7 +1284,13 @@ func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <
 			return
 		}
 		lastSearch = time.Now()
-		for _, peer := range cluster.LoadPeers(paths) {
+		// The address this node joined with first: a peer name (a .local hostname, another node's address) may
+		// reach the same coordinator for now, but resolve badly later.
+		candidates := cluster.LoadPeers(paths)
+		if ccfg.Joined != "" {
+			candidates = append([]string{ccfg.Joined}, candidates...)
+		}
+		for _, peer := range candidates {
 			if peer == remote.Addr() {
 				continue
 			}
