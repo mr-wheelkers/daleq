@@ -54,6 +54,19 @@ func TestIdleWatchdogKillsSilentCommand(t *testing.T) {
 	}
 }
 
+// A command that sends everything to a file looks silent to daleq: the kill reason says why.
+func TestIdleKillAfterARedirectSaysWhy(t *testing.T) {
+	out := t.TempDir() + "/run.log"
+	st, _, _ := run(t, Spec{Cmd: "sh -c 'echo working > " + out + "; sleep 60'", IdleTimeoutSec: 1}, nil)
+	if st.State != model.IdleKilled || !strings.Contains(st.KillReason, "output to a file") {
+		t.Fatalf("%s: %s", st.State, st.KillReason)
+	}
+	st, _, _ = run(t, Spec{Cmd: "echo start > /dev/stderr; echo x > " + out + "; sleep 60", IdleTimeoutSec: 1}, nil)
+	if strings.Contains(st.KillReason, "output to a file") {
+		t.Fatalf("it wrote something, so no hint: %s", st.KillReason)
+	}
+}
+
 func TestIdleWatchdogSparesChattyCommand(t *testing.T) {
 	st, _, _ := run(t, Spec{Cmd: "for i in 1 2 3 4 5 6 7 8 9 10; do echo $i; sleep 0.25; done", IdleTimeoutSec: 1}, nil)
 	if st.State != model.Succeeded {

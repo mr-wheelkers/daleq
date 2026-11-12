@@ -36,7 +36,8 @@ States: `queued`, `running`, `ready` (ready_on matched, still running), `succeed
 
 Pipelines run with pipefail: `cmd | tail -30` fails when `cmd` does. You rarely need the pipe: the result has
 the last 30 lines and `daleq_logs` (with `grep`) reads the rest. Avoid `| head` and `| grep -q`: a reader that
-quits early kills the writer (exit 141). A `warning` on a succeeded job means its output looks like a failure.
+quits early kills the writer (exit 141). Don't redirect output to a file (`> out.log 2>&1`): daleq then sees
+nothing, the idle watchdog kills the job after 10 minutes of silence, and the log is empty. A `warning` on a succeeded job means its output looks like a failure.
 
 Repositories with nested checkouts (agent worktrees under `.claude/worktrees/`) catch tools that walk the tree:
 `gofmt -l .`, `grep -r`, `find .`, `prettier .` report the other checkouts' files too. Go's `./...` skips
