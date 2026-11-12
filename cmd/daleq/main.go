@@ -78,7 +78,7 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq status [REF] [--json]       one job (REF = id, key, or a unique part of an id); without REF: list
   daleq list [--all] [--limit N] [--label TEXT] [--json]   labels show in full; --label: only those containing TEXT
   daleq wait REF [--max-wait SEC] [--until-ready] [--json | -q | -qq] [--summary RE]
-  daleq logs REF [--tail N | --offset N] [--follow [--max-wait SEC]]
+  daleq logs REF [--tail N | --offset N | --grep RE [--offset N]] [--follow [--max-wait SEC]]
   daleq cancel REF
   daleq pools [--json]               resource pools of plugins and the state of each slot
   daleq pools reset POOL/SLOT        heal a slot again (e.g. a broken one after you fixed it)

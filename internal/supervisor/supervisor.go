@@ -230,6 +230,7 @@ type watch struct {
 	Capture bool
 	Quiet   bool              // output is not written to the job's log
 	OnLine  func(line string) // sees each output line as it arrives (plugins counting progress)
+	Cmd     string            // the shell command, for the hint when an idle kill follows silence
 }
 
 // stepResult is how a step ended.
@@ -284,6 +285,7 @@ func (s *session) exec(cmd *exec.Cmd, w watch) stepResult {
 
 	var captured []byte
 	var lines lineSplitter
+	wrote := false // guarded by s.mu
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
@@ -302,6 +304,7 @@ func (s *session) exec(cmd *exec.Cmd, w watch) stepResult {
 					s.endsNL = buf[n-1] == '\n'
 				}
 				s.lastOutput = time.Now()
+				wrote = true
 				m.feed(buf[:n])
 				if w.Capture && len(captured) < maxCapture {
 					captured = append(captured, buf[:n]...)
@@ -349,7 +352,7 @@ loop:
 			break loop
 		case now := <-ticker.C:
 			s.mu.Lock()
-			lo, failHit, readyHit := s.lastOutput, m.failHit, m.readyHit
+			lo, failHit, readyHit, anything := s.lastOutput, m.failHit, m.readyHit, wrote
 			s.mu.Unlock()
 			if s.checkCancel() {
 				stop(model.Cancelled, "cancelled")
@@ -368,7 +371,12 @@ loop:
 				}
 			}
 			if w.Idle > 0 && !ready && now.Sub(lo) >= w.Idle { // a ready server may go quiet
-				stop(model.IdleKilled, fmt.Sprintf("no output for %s", w.Idle))
+				why := fmt.Sprintf("no output for %s", w.Idle)
+				if !anything && RedirectsOutput(w.Cmd) {
+					why += "; the command sends its output to a file (>), so daleq saw none: let it write to " +
+						"stdout (daleq keeps the log; read it with daleq logs), or raise idle_timeout_sec"
+				}
+				stop(model.IdleKilled, why)
 			}
 			if !killAt.IsZero() && now.After(killAt) {
 				proc.Kill(pid)
@@ -455,6 +463,7 @@ func Run(paths store.Paths, id string, opt Options) error {
 	}
 	w.Timeout = time.Duration(spec.TimeoutSec) * time.Second
 	w.Idle = time.Duration(spec.IdleTimeoutSec) * time.Second
+	w.Cmd = spec.Cmd
 	if s.log, err = store.OpenLog(paths, id, spec.LogCapBytes); err != nil {
 		return fail(fmt.Errorf("open log: %w", err))
 	}
@@ -532,4 +541,13 @@ func buildEnv(path string, extra map[string]string) []string {
 		env = append(env, k+"="+v)
 	}
 	return env
+}
+
+// redirectNoise is redirection that leaves output on the job's stdout or throws away what nobody wanted.
+var redirectNoise = regexp.MustCompile(`[0-9]?>&[0-9]|[0-9]?>>?\s*(/dev/null|nul|NUL|\$null)\b`)
+
+// RedirectsOutput reports whether cmd sends output to a file (`> out.log`, `>> x`, `&> f`), which leaves the job's
+// own output empty. It is a guess for a hint, quoting included: the redirect is often inside sh -c '…'.
+func RedirectsOutput(cmd string) bool {
+	return strings.Contains(redirectNoise.ReplaceAllString(cmd, ""), ">")
 }
