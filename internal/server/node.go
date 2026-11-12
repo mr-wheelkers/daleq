@@ -303,7 +303,13 @@ func (d *Daemon) applyReportLocked(j *model.Job, r NodeReport, now time.Time) {
 			if st.ReadyAt != nil && j.ReadyAt == nil {
 				j.ReadyAt = st.ReadyAt
 			}
-			d.finishLocked(j, now, state, st.ExitCode, reason)
+			// A job that ended while the coordinator was away keeps the node's end time, not the time the
+			// coordinator heard of it; a node clock off past the job's start or into the future is not trusted.
+			ended := now
+			if f := st.FinishedAt; f != nil && f.Before(now) && (j.StartedAt == nil || f.After(*j.StartedAt)) {
+				ended = *f
+			}
+			d.finishLocked(j, ended, state, st.ExitCode, reason)
 			delete(d.live, j.ID)
 			return
 		}

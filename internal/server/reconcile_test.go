@@ -4,6 +4,7 @@ package server
 
 import (
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -158,4 +159,43 @@ func TestLostStartOrderIsQueuedAgain(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// A job that ends while the coordinator is away keeps the end time its node saw, not the time the coordinator
+// heard of it.
+func TestJobEndedDuringAnOutageKeepsItsEndTime(t *testing.T) {
+	var mu sync.Mutex
+	var skew time.Duration
+	d := newDaemonWith(t, Config{LeaseSec: 3600, NoLocalNode: true}, func(d *Daemon) {
+		d.Now = func() time.Time { mu.Lock(); defer mu.Unlock(); return time.Now().Add(skew) } // set before its goroutines start
+	})
+	far := ownHomeNode(t, d, "far")
+	v, err := d.Submit(req(t, "echo done"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	far.SyncOnce() // start order
+	var end time.Time
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if st, ok, _ := far.Paths.ReadStatus(v.ID); ok && st.State.Terminal() && st.FinishedAt != nil {
+			end = *st.FinishedAt
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the job did not end on the node")
+		}
+	}
+	mu.Lock()
+	skew = 5 * time.Minute // the coordinator hears of it five minutes later
+	mu.Unlock()
+	for i := 0; i < 50; i++ {
+		far.SyncOnce()
+		if s, _ := d.Status(v.ID); s.State.Terminal() {
+			if s.FinishedAt == nil || s.FinishedAt.Sub(end).Abs() > time.Second {
+				t.Fatalf("finished at %v, the node ended it at %v", s.FinishedAt, end)
+			}
+			return
+		}
+	}
+	t.Fatal("the coordinator never heard the outcome")
 }
