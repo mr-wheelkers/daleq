@@ -159,17 +159,35 @@ func Take(dir string, store blob.Store) (*model.Snapshot, error) {
 	}
 
 	// The work tree against HEAD, untracked files included, through a throwaway index.
-	index := filepath.Join(tmp, "index")
-	ienv := gitEnv("GIT_INDEX_FILE=" + index)
+	ienv := gitEnv("GIT_INDEX_FILE=" + filepath.Join(tmp, "index"))
 	if _, err := git(ctx, root, ienv, "read-tree", "HEAD"); err != nil {
 		return nil, err
 	}
 	if _, err := gitOwnEol(ctx, root, ienv, "add", "-A", "--", "."); err != nil {
 		return nil, err
 	}
-	patch, err := git(ctx, root, ienv, "diff", "--cached", "--binary", "--no-ext-diff", "--no-color", "--full-index", "HEAD")
+	diff := func() ([]byte, error) {
+		return git(ctx, root, ienv, "diff", "--cached", "--binary", "--no-ext-diff", "--no-color", "--full-index", "HEAD")
+	}
+	patch, err := diff()
 	if err != nil {
 		return nil, err
+	}
+	// Now and then git stages a CRLF work-tree file of a repository that converts on add as it is (seen on Git for
+	// Windows and on macOS, under load; the same add later converts, retrying soon after does not). Where git's own
+	// rules convert the file, stage its LF form here instead.
+	if paths := crlfAdded(patch); len(paths) > 0 {
+		fixed, err := stageLF(ctx, root, ienv, convertingOnAdd(ctx, root, env, paths))
+		if err != nil {
+			return nil, err
+		}
+		if len(fixed) > 0 {
+			Warnf("snapshot: git staged CRLF for %s although the repository converts line endings on add; staged the LF form",
+				strings.Join(fixed, ", "))
+			if patch, err = diff(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if len(patch) > 0 {
 		sha, n, err := store.Put(bytes.NewReader(patch), "")
@@ -371,4 +389,89 @@ func short(sha string) string {
 		return sha[:10]
 	}
 	return sha
+}
+
+// Warnf reports something a submitter should know about its snapshot (on stderr by default).
+var Warnf = func(format string, args ...any) { fmt.Fprintf(os.Stderr, "daleq: "+format+"\n", args...) }
+
+// crlfAdded lists the files of a patch that gain lines ending in CR.
+func crlfAdded(patch []byte) []string {
+	var out []string
+	file, seen := "", map[string]bool{}
+	for _, l := range bytes.Split(patch, []byte("\n")) {
+		switch {
+		case bytes.HasPrefix(l, []byte("diff --git ")):
+			if i := bytes.LastIndex(l, []byte(" b/")); i >= 0 {
+				file = string(l[i+3:])
+			}
+		case bytes.HasPrefix(l, []byte("+")) && !bytes.HasPrefix(l, []byte("+++")) && bytes.HasSuffix(l, []byte("\r")):
+			if file != "" && !seen[file] {
+				seen[file] = true
+				out = append(out, file)
+			}
+		}
+	}
+	return out
+}
+
+// convertingOnAdd lists the paths whose CRLF git turns into LF when it adds them: those with a text attribute set
+// (or auto), or with none while core.autocrlf is true or input; never -text.
+func convertingOnAdd(ctx context.Context, root string, env []string, paths []string) []string {
+	autocrlf := false
+	if out, err := gitOwnEol(ctx, root, env, "config", "--get", "core.autocrlf"); err == nil {
+		v := strings.ToLower(strings.TrimSpace(string(out)))
+		autocrlf = v == "true" || v == "input"
+	}
+	out, err := gitOwnEol(ctx, root, env, append([]string{"check-attr", "text", "--"}, paths...)...)
+	if err != nil {
+		return nil
+	}
+	var conv []string
+	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		i := strings.LastIndex(l, ": text: ")
+		if i < 0 {
+			continue
+		}
+		path, v := l[:i], l[i+len(": text: "):]
+		if v == "set" || v == "auto" || (v == "unspecified" && autocrlf) {
+			conv = append(conv, path)
+		}
+	}
+	return conv
+}
+
+// stageLF puts the LF form of each path's work-tree file into the index of ienv, as git's conversion on add would,
+// unless the file is not text (has a NUL or a lone CR) or HEAD already has it with CRs (git keeps those as they are).
+// It returns the paths it staged.
+func stageLF(ctx context.Context, root string, ienv []string, paths []string) ([]string, error) {
+	var done []string
+	for _, p := range paths {
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(p)))
+		if err != nil || bytes.IndexByte(data, 0) >= 0 || !bytes.Contains(data, []byte("\r\n")) {
+			continue
+		}
+		lf := bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+		if bytes.IndexByte(lf, '\r') >= 0 {
+			continue // a lone CR: git leaves such a file alone
+		}
+		if head, err := git(ctx, root, ienv, "cat-file", "-p", "HEAD:"+p); err == nil && bytes.IndexByte(head, '\r') >= 0 {
+			continue
+		}
+		ls, err := git(ctx, root, ienv, "ls-files", "-s", "--", p)
+		mode, _, _ := strings.Cut(strings.TrimSpace(string(ls)), " ")
+		if err != nil || mode == "" {
+			continue
+		}
+		c := proc.Hidden(exec.CommandContext(ctx, "git", "-C", root, "-c", "core.autocrlf=false", "hash-object", "-w", "--stdin"))
+		c.Env, c.Stdin = ienv, bytes.NewReader(lf)
+		sha, err := c.Output()
+		if err != nil {
+			return done, fmt.Errorf("git hash-object: %v", err)
+		}
+		if _, err := git(ctx, root, ienv, "update-index", "--cacheinfo", mode+","+strings.TrimSpace(string(sha))+","+p); err != nil {
+			return done, err
+		}
+		done = append(done, p)
+	}
+	return done, nil
 }
