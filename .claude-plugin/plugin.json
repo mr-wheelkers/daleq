@@ -1,6 +1,6 @@
 {
   "name": "daleq",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Run long and waiting commands (builds, tests, installs, servers, polling) through a local daemon with watchdogs, so agents never hang on a process and results survive cooldowns.",
   "author": {
     "name": "Sviatoslav Kolesnyk"
