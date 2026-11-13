@@ -426,13 +426,23 @@ Plugins add job types and resource pools, all compiled into the one binary. A pl
 supervisor and watchdogs, leases slots from its pools, and returns a structured result. Slots left in a bad state
 (timeout, hang, crash) are healed before anyone reuses them.
 
-**iOS** (`--plugin ios`, simulator test runs with a pool of simulators):
+**iOS** (`--plugin ios`, simulator test runs; pools of iPhone, iPad and Apple Watch simulators):
 
 ```bash
 cd MyApp && daleq submit --plugin ios --args '{"kind":"unit"}' --wait   # 0 passed, 1 failed, 2 build failed, 3 timeout, 4 infra
-daleq pools                                                             # sim/1 ready, sim/2 busy …
+daleq submit --plugin ios --args '{"pool":"watch"}' --wait              # the same on a watch simulator
+daleq submit --resource watch -- ./sim.sh test                          # any command, with a booted watch simulator
+daleq lease watch                                                       # one for yourself (screenshots, UI work)
+daleq pools                                                             # simulators: 2 of at most 3 up; sim/1 ready up …
 daleq pools reset sim/2                                                 # heal a slot again after fixing it
 ```
+
+The pools are `sim` (iPhone), `ipad` and `watch`. They share one limit, `max_devices` (default 3, about what an
+M4 MacBook Air runs well): at most that many simulators are up at once across all three. A job or lease gets a
+booted simulator; one is booted for it on demand (cloned from a per-pool golden simulator the first time), and
+it stays up after use so the next job starts at once. When the limit is reached and another pool needs a device,
+an idle one is shut down for it. A job given a slot finds its simulator's name in `DALEQ_SLOT_<POOL>`
+(`simq-watch-1`), which `xcrun simctl` accepts in place of a UDID.
 
 While it runs, `daleq status`, `wait`, `top` and the MCP summaries show real counts read from xcodebuild's
 output: `running (building, targets 2/3)`, then `running (testing, tests 37)`. Targets are those the build has
@@ -444,8 +454,15 @@ Per project it reads `.simq.toml` (the settings file of simq, the tool this plug
 `config.json`:
 
 ```json
-{"plugins": {"ios": {"workers": 2, "model": "iPhone 17", "runtime": "26.5"}}}
+{"plugins": {"ios": {"max_devices": 3, "pools": {
+  "sim":   {"model": "iPhone 17", "runtime": "26.5"},
+  "watch": {"model": "Apple Watch Series 11 (46mm)", "size": 2},
+  "ipad":  {}}}}}
 ```
+
+A pool's `kind` (iphone, ipad, watch) comes from its name unless set; `model` defaults to the newest device of
+its kind for the runtime, `runtime` to the newest installed, `size` to `max_devices`. Without `pools`, the older
+`workers`, `model` and `runtime` keys set the `sim` pool.
 
 **Your own devices.** The `shell` plugin turns any list of devices into a pool, with an optional heal command
 that gets `DALEQ_POOL` and `DALEQ_SLOT`:

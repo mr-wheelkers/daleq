@@ -131,6 +131,7 @@ type Daemon struct {
 	stopSent    map[string]bool // jobs a node was told to stop because they ended here (logged once)
 	pools       map[string]*Pool
 	savedPools  map[string]*Pool  // pools.json as loaded: other nodes' pools come back from it
+	leaseWaits  map[string]int    // pool key → agent leases waiting for a slot of it (demand for group-limited pools)
 	waiting     map[string]string // queued job → why it has not started (from the last scheduling pass)
 	move        *moveState        // handing the coordinator role to another node
 	stateBlob   string            // the latest state snapshot (for nodes to keep)
@@ -620,7 +621,7 @@ func (d *Daemon) startLocked(j *model.Job, node string, now time.Time) {
 		}
 	}
 	if r.HealSlot != nil {
-		spec.Heal = &plugin.Slot{Pool: r.HealSlot.Pool, Index: r.HealSlot.Index}
+		spec.Heal = &plugin.Slot{Pool: r.HealSlot.Pool, Index: r.HealSlot.Index, Mode: plugin.HealMode(r.HealMode)}
 		spec.Cwd = "" // the node runs heals in its own home
 	}
 	t := now.UTC()

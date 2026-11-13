@@ -170,6 +170,16 @@ func (d *Daemon) AcquireLease(r LeaseRequest, maxWait time.Duration) (Lease, err
 	if origin == "" {
 		origin = d.NodeID
 	}
+	waitingOn := ""
+	defer func() {
+		if waitingOn != "" {
+			d.mu.Lock()
+			if d.leaseWaits[waitingOn]--; d.leaseWaits[waitingOn] <= 0 {
+				delete(d.leaseWaits, waitingOn)
+			}
+			d.mu.Unlock()
+		}
+	}()
 	for {
 		d.mu.Lock()
 		// An agent leases a device on its own machine: the pool of that name on the asking node.
@@ -196,6 +206,16 @@ func (d *Daemon) AcquireLease(r LeaseRequest, maxWait time.Duration) (Lease, err
 		if d.usableLocked(key) == 0 {
 			d.mu.Unlock()
 			return Lease{}, fmt.Errorf("%w: pool %s has no usable slot (daleq doctor; daleq pools reset)", ErrBadRequest, key)
+		}
+		if waitingOn != key {
+			if waitingOn != "" {
+				d.leaseWaits[waitingOn]--
+			}
+			if d.leaseWaits == nil {
+				d.leaseWaits = map[string]int{}
+			}
+			d.leaseWaits[key]++ // a group-limited pool brings a device up for us
+			waitingOn = key
 		}
 		d.scheduleLocked() // queued jobs get first pick of what is free
 		if free := d.freeSlotsLocked(key); len(free) > 0 && !d.poolStarvedLocked(key) {
@@ -369,7 +389,7 @@ func (d *Daemon) endLeaseLocked(ref model.SlotRef, now time.Time, why string) Le
 		p.Recent = p.Recent[len(p.Recent)-recentLeases:]
 	}
 	sl.Lease, sl.Job = nil, ""
-	sl.State, sl.Note = plugin.SlotDirty, "lease "+l.ID+" "+why
+	sl.State, sl.Note, sl.HealMode = plugin.SlotDirty, "lease "+l.ID+" "+why, ""
 	d.enqueueHealLocked(ref)
 	d.savePoolsLocked()
 	d.notifyLocked()

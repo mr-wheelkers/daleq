@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -20,9 +21,15 @@ import (
 
 // Config is the plugin's section of daleq's config.json: "plugins": {"ios": {...}}.
 type Config struct {
-	Workers                   int    `json:"workers,omitempty"` // simulators in the pool; default 2
-	Model                     string `json:"model,omitempty"`   // default "iPhone 17"
-	Runtime                   string `json:"runtime,omitempty"` // default: newest installed
+	// MaxDevices is how many simulators of all the plugin's pools may be up at once on this machine; default 3
+	// (an M4 MacBook Air). A pool's devices stay up after use and are shut down when another pool needs the room.
+	MaxDevices int `json:"max_devices,omitempty"`
+	// Pools are the simulator pools by name; default sim (iPhone), ipad and watch, each up to MaxDevices deep.
+	Pools map[string]PoolConfig `json:"pools,omitempty"`
+	// Workers, Model and Runtime set the sim pool when Pools does not (the settings before there were several).
+	Workers                   int    `json:"workers,omitempty"`
+	Model                     string `json:"model,omitempty"`
+	Runtime                   string `json:"runtime,omitempty"`
 	Xcodebuild                string `json:"xcodebuild,omitempty"`
 	Xcrun                     string `json:"xcrun,omitempty"`
 	Home                      string `json:"home,omitempty"` // DerivedData, locks; default <daleq home>/ios
@@ -31,16 +38,31 @@ type Config struct {
 	FakeSimulators            bool   `json:"fake_simulators,omitempty"` // tests: no simctl at all
 }
 
+// PoolConfig is one simulator pool.
+type PoolConfig struct {
+	Kind    string `json:"kind,omitempty"`    // iphone, ipad or watch; default from the pool's name (sim = iphone)
+	Model   string `json:"model,omitempty"`   // device type, e.g. "iPhone 17"; default the newest of its kind
+	Runtime string `json:"runtime,omitempty"` // e.g. "26.5"; default the newest installed for its platform
+	Size    int    `json:"size,omitempty"`    // simulators in the pool; default MaxDevices
+}
+
+// kinds: a pool kind's simctl product family, runtime platform and xcodebuild destination platform.
+var kinds = map[string]struct{ Family, Platform, Destination string }{
+	"iphone": {"iPhone", "iOS", "iOS Simulator"},
+	"ipad":   {"iPad", "iOS", "iOS Simulator"},
+	"watch":  {"Apple Watch", "watchOS", "watchOS Simulator"},
+}
+
+// DefaultMaxDevices: simulators up at once on a machine that sets no max_devices.
+const DefaultMaxDevices = 3
+
 func readConfig(raw json.RawMessage) Config {
 	var c Config
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &c)
 	}
-	if c.Workers <= 0 {
-		c.Workers = 2
-	}
-	if c.Model == "" {
-		c.Model = "iPhone 17"
+	if c.MaxDevices <= 0 {
+		c.MaxDevices = DefaultMaxDevices
 	}
 	if c.Xcodebuild == "" {
 		c.Xcodebuild = "/usr/bin/xcodebuild"
@@ -57,6 +79,57 @@ func readConfig(raw json.RawMessage) Config {
 	return c
 }
 
+// pools resolves the configured pools: names, kinds and sizes filled in.
+func (c Config) pools() (map[string]PoolConfig, error) {
+	in := c.Pools
+	if len(in) == 0 {
+		sim := PoolConfig{Model: c.Model, Runtime: c.Runtime, Size: c.Workers}
+		in = map[string]PoolConfig{"sim": sim, "ipad": {}, "watch": {}}
+	}
+	out := map[string]PoolConfig{}
+	for name, pc := range in {
+		if pc.Kind == "" {
+			switch name {
+			case "sim", "iphone":
+				pc.Kind = "iphone"
+			case "ipad", "watch":
+				pc.Kind = name
+			default:
+				return nil, fmt.Errorf("pool %q: set its kind (iphone, ipad or watch)", name)
+			}
+		}
+		if _, ok := kinds[pc.Kind]; !ok {
+			return nil, fmt.Errorf("pool %q: kind is iphone, ipad or watch, not %q", name, pc.Kind)
+		}
+		if pc.Size <= 0 {
+			pc.Size = c.MaxDevices
+		}
+		out[name] = pc
+	}
+	return out, nil
+}
+
+// simPool is the pool of a name, with this plugin's tools. ctx and env run its simctl calls as watched steps.
+func (c Config) simPool(name string, ctx context.Context, env plugin.Env) (SimPool, error) {
+	pools, err := c.pools()
+	if err != nil {
+		return SimPool{}, err
+	}
+	pc, ok := pools[name]
+	if !ok {
+		names := make([]string, 0, len(pools))
+		for n := range pools {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		return SimPool{}, fmt.Errorf("no simulator pool %q (have: %s)", name, strings.Join(names, ", "))
+	}
+	k := kinds[pc.Kind]
+	return SimPool{Simctl: Simctl{Xcrun: c.Xcrun, run: envRunner(ctx, env)}, Pool: name, Family: k.Family, Platform: k.Platform,
+		Destination: k.Destination, Model: pc.Model, Runtime: pc.Runtime, Home: c.Home, Fake: c.FakeSimulators,
+		AllowCoreSimulatorRestart: c.AllowCoreSimulatorRestart}, nil
+}
+
 // Args are an iOS test job's arguments (as `simq submit` flags).
 type Args struct {
 	Dir          string   `json:"dir,omitempty"` // project directory; default the job's cwd
@@ -67,6 +140,7 @@ type Args struct {
 	Kind         TestKind `json:"kind,omitempty"` // all, unit, ui
 	Only         []string `json:"only,omitempty"`
 	Skip         []string `json:"skip,omitempty"`
+	Pool         string   `json:"pool,omitempty"`          // simulator pool to test on: sim (default), ipad, watch…
 	TimeoutSec   int      `json:"timeout,omitempty"`       // test run wall clock; default 1800
 	BuildTimeout int      `json:"build_timeout,omitempty"` // default 1800
 	TestTimeout  int      `json:"test_timeout,omitempty"`  // per test, handed to XCTest; default 600
@@ -99,12 +173,23 @@ func (Plugin) Pools(raw json.RawMessage) ([]plugin.PoolSpec, error) {
 	if runtime.GOOS != "darwin" && !c.FakeSimulators {
 		return nil, nil // no simulators off macOS
 	}
-	// Slots are named after their simulators (simq-N), so jobs and agent leases get a device simctl knows.
-	ids := make([]string, c.Workers)
-	for i := range ids {
-		ids[i] = WorkerName(i + 1)
+	pools, err := c.pools()
+	if err != nil {
+		return nil, err
 	}
-	return []plugin.PoolSpec{{Name: "sim", Size: c.Workers, IDs: ids}}, nil
+	var specs []plugin.PoolSpec
+	for name, pc := range pools {
+		// Slots are named after their simulators (simq-N, simq-watch-N), so jobs and agent leases get a device
+		// simctl knows.
+		p := SimPool{Pool: name}
+		ids := make([]string, pc.Size)
+		for i := range ids {
+			ids[i] = p.WorkerName(i + 1)
+		}
+		specs = append(specs, plugin.PoolSpec{Name: name, Size: pc.Size, IDs: ids, Group: "simulators", GroupMax: c.MaxDevices})
+	}
+	sort.Slice(specs, func(a, b int) bool { return specs[a].Name < specs[b].Name })
+	return specs, nil
 }
 
 func (Plugin) Prepare(_ context.Context, r plugin.PrepareRequest) (plugin.Prepared, error) {
@@ -160,12 +245,20 @@ func (Plugin) Prepare(_ context.Context, r plugin.PrepareRequest) (plugin.Prepar
 	if a.IdleTimeout == nil {
 		a.IdleTimeout = cfg.IdleTimeout
 	}
+	if a.Pool == "" {
+		a.Pool = "sim"
+	}
+	if pools, err := readConfig(r.Config).pools(); err != nil {
+		return plugin.Prepared{}, err
+	} else if _, ok := pools[a.Pool]; !ok {
+		return plugin.Prepared{}, fmt.Errorf("no simulator pool %q (daleq pools lists them)", a.Pool)
+	}
 	a.Dir = dir
 	a.Project_ = &cfg
 	out, _ := json.Marshal(a)
 	// The job's wall clock: a build, two test attempts and a simulator heal.
 	total := a.BuildTimeout + 2*a.TimeoutSec + 900
-	prep := plugin.Prepared{Args: out, Resources: map[string]int{"sim": 1}, Weight: 2, TimeoutSec: total}
+	prep := plugin.Prepared{Args: out, Resources: map[string]int{a.Pool: 1}, Weight: 2, TimeoutSec: total}
 	if !readConfig(r.Config).FakeSimulators { // stand-in tools (tests, CI) run anywhere; real ones only on a Mac
 		prep.OS, prep.Needs = "darwin", []string{"ios-sim"}
 	}
@@ -212,17 +305,29 @@ func (l *fileLock) unlock() {
 	}
 }
 
-func (Plugin) pool(env plugin.Env, ctx context.Context, c Config) SimPool {
-	return SimPool{Simctl: Simctl{Xcrun: c.Xcrun, run: envRunner(ctx, env)}, Model: c.Model, Runtime: c.Runtime,
-		Home: c.Home, Fake: c.FakeSimulators, AllowCoreSimulatorRestart: c.AllowCoreSimulatorRestart}
-}
-
+// Heal repairs a dirty slot (reboot, then erase, re-clone…), brings an unused one up, or shuts an idle one down.
 func (p Plugin) Heal(ctx context.Context, env plugin.Env, s plugin.Slot) error {
-	c := readConfig(env.Config())
-	env.Phase("healing " + WorkerName(s.Index))
-	_, notes, err := p.pool(env, ctx, c).BootHealthy(env, s.Index, 1)
+	pool, err := readConfig(env.Config()).simPool(s.PoolName(), ctx, env)
+	if err != nil {
+		return err
+	}
+	name := pool.WorkerName(s.Index)
+	switch s.Mode {
+	case plugin.SlotPark:
+		env.Phase("shutting down " + name)
+		return pool.Park(s.Index)
+	case plugin.SlotWarm:
+		env.Phase("booting " + name)
+	default:
+		env.Phase("healing " + name)
+	}
+	level := 1
+	if s.Mode == plugin.SlotWarm {
+		level = 0
+	}
+	_, notes, err := pool.BootHealthy(env, s.Index, level)
 	if len(notes) > 0 {
-		env.Logf("heal %s: %s", WorkerName(s.Index), strings.Join(notes, "; "))
+		env.Logf("heal %s: %s", name, strings.Join(notes, "; "))
 	}
 	return err
 }
@@ -330,7 +435,10 @@ func (p Plugin) Run(ctx context.Context, env plugin.Env, job plugin.Job) plugin.
 		return plugin.Result{}, false
 	}
 
-	pool := p.pool(env, ctx, c)
+	pool, err := c.simPool(job.Slots[0].PoolName(), ctx, env)
+	if err != nil {
+		return res(plugin.Infra, err.Error())
+	}
 	env.Phase("booting simulator")
 	t0 := time.Now()
 	dev, healed, err := pool.BootHealthy(env, idx, 0)
@@ -347,7 +455,11 @@ func (p Plugin) Run(ctx context.Context, env plugin.Env, job plugin.Job) plugin.
 			xcodeBuild = strings.TrimPrefix(l, "Build version ")
 		}
 	}
-	dd := filepath.Join(c.Home, "DerivedData", derivedKey(cfg))
+	ddName := derivedKey(cfg)
+	if pool.platform() != "iOS" { // watchOS products are their own build; iPhone and iPad share one
+		ddName += "-" + pool.platform()
+	}
+	dd := filepath.Join(c.Home, "DerivedData", ddName)
 	stampPath := filepath.Join(dd, "daleq-stamp.json")
 	products := filepath.Join(dd, "Build", "Products")
 	key := func(fp string) string {
@@ -431,7 +543,7 @@ func (p Plugin) Run(ctx context.Context, env plugin.Env, job plugin.Job) plugin.
 				}
 			}
 			args := append([]string{c.Xcodebuild, "build-for-testing"}, containerArgs(cfg)...)
-			args = append(args, "-destination", "platform=iOS Simulator,id="+dev.UDID, "-derivedDataPath", dd)
+			args = append(args, "-destination", "platform="+pool.Destination+",id="+dev.UDID, "-derivedDataPath", dd)
 			args = append(args, cfg.BuildArgs...)
 			t1 := time.Now()
 			var targets TargetCounter
@@ -471,7 +583,7 @@ func (p Plugin) Run(ctx context.Context, env plugin.Env, job plugin.Job) plugin.
 	}
 	bundle := filepath.Join(job.Dir, "Test.xcresult")
 	testArgs := []string{c.Xcodebuild, "test-without-building", "-xctestrun", xctestrun,
-		"-destination", "platform=iOS Simulator,id=" + dev.UDID, "-resultBundlePath", bundle,
+		"-destination", "platform=" + pool.Destination + ",id=" + dev.UDID, "-resultBundlePath", bundle,
 		// One simulator per job; parallelism comes from the pool, not from xcodebuild's clones.
 		"-parallel-testing-enabled", "NO"}
 	if a.TestTimeout > 0 {

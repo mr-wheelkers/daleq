@@ -23,6 +23,11 @@ type Slot struct {
 	Lease    *Lease           `json:"lease,omitempty"` // the agent holding it (state busy, no job)
 	Failures int              `json:"failures,omitempty"`
 	Note     string           `json:"note,omitempty"`
+	// Up: the slot's device is up (booted), as far as the daemon knows. Kept only for pools with a GroupMax, where
+	// it counts against the group's limit. A slot being brought up counts as up; one being parked, until it is.
+	Up bool `json:"up,omitempty"`
+	// HealMode is the pending or running heal's mode (plugin.HealMode): warm, park, or "" to repair.
+	HealMode string `json:"heal_mode,omitempty"`
 }
 
 // Pool is a plugin's set of slots on one node. Pools are keyed by name on the coordinator's own node and by
@@ -34,7 +39,13 @@ type Pool struct {
 	IDs    []string `json:"ids,omitempty"` // external slot ids, when the plugin names its slots
 	Slots  []*Slot  `json:"slots"`
 	Recent []*Lease `json:"recent_leases,omitempty"` // the last few agent leases that ended
+	// Group and GroupMax: at most GroupMax slots of the node's pools in Group are up at once (plugin.PoolSpec).
+	Group    string `json:"group,omitempty"`
+	GroupMax int    `json:"group_max,omitempty"`
 }
+
+// grouped reports whether the pool's devices count against a group limit.
+func (p *Pool) grouped() bool { return p != nil && p.GroupMax > 0 && p.Group != "" }
 
 // HealAttempts before a slot is marked broken.
 const HealAttempts = 3
@@ -75,7 +86,7 @@ func (d *Daemon) initPools() {
 				d.Logf("plugin %s: pool %q is already provided by plugin %s; ignored", name, spec.Name, other.Plugin)
 				continue
 			}
-			pool := &Pool{Plugin: name, Node: d.NodeID, Name: spec.Name}
+			pool := &Pool{Plugin: name, Node: d.NodeID, Name: spec.Name, Group: spec.Group, GroupMax: spec.GroupMax}
 			if len(spec.IDs) == spec.Size {
 				pool.IDs = spec.IDs
 			}
@@ -87,6 +98,11 @@ func (d *Daemon) initPools() {
 				sl := &Slot{State: plugin.SlotReady}
 				if old != nil && i < len(old.Slots) && old.Slots[i] != nil {
 					sl = old.Slots[i]
+					if pool.grouped() && !old.grouped() {
+						// Saved before the pool had a limit: nobody tracked which devices are up, so count them
+						// all as up. Parking one that is down costs a moment; overrunning the limit costs memory.
+						sl.Up = true
+					}
 				}
 				pool.Slots = append(pool.Slots, sl)
 			}
@@ -143,6 +159,15 @@ func (d *Daemon) syncNodePoolsLocked(node string, pools []NodePool) {
 		}
 		if len(np.IDs) == np.Size {
 			p.IDs = np.IDs
+		}
+		if p.Group != np.Group || p.GroupMax != np.GroupMax {
+			if np.GroupMax > 0 && !p.grouped() {
+				for _, sl := range p.Slots {
+					sl.Up = true // as in initPools: unknown counts as up
+				}
+			}
+			p.Group, p.GroupMax = np.Group, np.GroupMax
+			changed = true
 		}
 		for len(p.Slots) < np.Size {
 			p.Slots = append(p.Slots, &Slot{State: plugin.SlotReady})
@@ -297,12 +322,13 @@ func (d *Daemon) slotEnvLocked(refs []model.SlotRef) map[string]string {
 	return env
 }
 
-// freeSlotsLocked returns the ready slots of a pool, lowest first.
+// freeSlotsLocked returns the ready slots of a pool, lowest first. In a pool with a group limit only slots that
+// are up count: a job or lease gets a device that is booted, and warmPoolsLocked brings more up on demand.
 func (d *Daemon) freeSlotsLocked(name string) []model.SlotRef {
 	var out []model.SlotRef
 	if p := d.pools[name]; p != nil {
 		for i, sl := range p.Slots {
-			if sl.State == plugin.SlotReady {
+			if sl.State == plugin.SlotReady && (sl.Up || !p.grouped()) {
 				out = append(out, model.SlotRef{Pool: name, Index: i + 1})
 			}
 		}
@@ -349,12 +375,15 @@ func (d *Daemon) releaseLocked(j *model.Job, state model.State) {
 			return
 		}
 		if state == model.Succeeded {
-			sl.State, sl.Job, sl.Failures, sl.Note = plugin.SlotReady, "", 0, ""
+			if p := d.pools[h.Pool]; p.grouped() {
+				sl.Up = sl.HealMode != string(plugin.SlotPark)
+			}
+			sl.State, sl.Job, sl.Failures, sl.Note, sl.HealMode = plugin.SlotReady, "", 0, "", ""
 		} else {
 			sl.Failures++
 			sl.Job, sl.Note = "", j.KillReason
 			if sl.Failures >= HealAttempts {
-				sl.State = plugin.SlotBroken
+				sl.State, sl.HealMode = plugin.SlotBroken, ""
 				d.Logf("slot %s broken after %d failed heals: %s", h, sl.Failures, j.KillReason)
 			} else {
 				sl.State = plugin.SlotDirty
@@ -380,7 +409,7 @@ func (d *Daemon) releaseLocked(j *model.Job, state model.State) {
 			continue
 		}
 		if dirty {
-			sl.State, sl.Job = plugin.SlotDirty, ""
+			sl.State, sl.Job, sl.HealMode = plugin.SlotDirty, "", ""
 			d.enqueueHealLocked(ref)
 		} else {
 			sl.State, sl.Job = plugin.SlotReady, ""
@@ -404,15 +433,22 @@ func (d *Daemon) enqueueHealLocked(ref model.SlotRef) {
 		t := now.UTC().Add(time.Duration(sl.Failures) * HealBackoff)
 		notBefore = &t
 	}
-	r := model.Request{Schema: model.SchemaVersion, Cmd: "[heal " + ref.String() + "]", Cwd: d.Paths.Root, Kind: model.IO,
+	what := "heal"
+	switch plugin.HealMode(sl.HealMode) {
+	case plugin.SlotWarm:
+		what = "bring up"
+	case plugin.SlotPark:
+		what = "park"
+	}
+	r := model.Request{Schema: model.SchemaVersion, Cmd: "[" + what + " " + ref.String() + "]", Cwd: d.Paths.Root, Kind: model.IO,
 		Node: pool.Node, Origin: pool.Node,
-		Weight: 1, Priority: 1000, Label: "heal " + ref.String(), Plugin: pool.Plugin, HealSlot: &ref,
+		Weight: 1, Priority: 1000, Label: what + " " + ref.String(), Plugin: pool.Plugin, HealSlot: &ref, HealMode: sl.HealMode,
 		TimeoutSec: 1800, IdleTimeoutSec: &idle, NotBefore: notBefore}
 	j := &model.Job{Schema: model.SchemaVersion, ID: newID(now), Seq: d.seq, Request: r, State: model.Queued, SubmittedAt: now.UTC()}
 	if notBefore != nil {
-		j.AddEvent(now, "heal %s queued, retry %d not before %s", ref, sl.Failures, notBefore.Format(time.RFC3339))
+		j.AddEvent(now, "%s %s queued, retry %d not before %s", what, ref, sl.Failures, notBefore.Format(time.RFC3339))
 	} else {
-		j.AddEvent(now, "heal %s queued", ref)
+		j.AddEvent(now, "%s %s queued", what, ref)
 	}
 	if err := os.MkdirAll(d.Paths.JobDir(j.ID), 0o700); err != nil {
 		d.Logf("heal %s: %v", ref, err)
@@ -430,7 +466,7 @@ func (d *Daemon) Pools() map[string]Pool {
 	out := map[string]Pool{}
 	for name, p := range d.pools {
 		now := d.Now().UTC()
-		cp := Pool{Plugin: p.Plugin, IDs: p.IDs}
+		cp := Pool{Plugin: p.Plugin, IDs: p.IDs, Group: p.Group, GroupMax: p.GroupMax}
 		for _, s := range p.Slots {
 			c := *s
 			if s.Lease != nil {
@@ -479,7 +515,10 @@ func (d *Daemon) ResetSlot(ref string) (map[string]Pool, error) {
 		d.mu.Unlock()
 		return nil, fmt.Errorf("%w: slot %s is %s (job %s)", ErrBadRequest, sref, sl.State, sl.Job)
 	}
-	sl.State, sl.Job, sl.Failures, sl.Note = plugin.SlotDirty, "", 0, "reset"
+	sl.State, sl.Job, sl.Failures, sl.Note, sl.HealMode = plugin.SlotDirty, "", 0, "reset", ""
+	if p.grouped() {
+		sl.Up = true // a repair brings the device up
+	}
 	d.enqueueHealLocked(sref)
 	d.savePoolsLocked()
 	d.scheduleLocked()

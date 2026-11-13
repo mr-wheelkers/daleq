@@ -52,7 +52,7 @@ the current state, so call it again while the state is queued/running. Pass cwd 
 Results survive your cooldowns: after a break, daleq_status/daleq_wait with the same id (or resubmit the same
 command: it attaches) instead of rerunning.
 Use kind=io for downloads, servers and polling; ready_on for servers ("listening on"); fail_on for fatal errors.
-For hands-on device work (screenshots, driving a simulator's UI), daleq_lease takes a slot of a pool (e.g. sim)
+For hands-on device work (screenshots, driving a simulator's UI), daleq_lease takes a slot of a pool (e.g. sim, ipad, watch)
 for you and gives its device id; every daleq call renews it, a quiet lease is handed to queued jobs and then ends,
 and daleq_release gives it back to be reset.`
 
@@ -352,7 +352,7 @@ func tools() []any {
 		},
 		map[string]any{
 			"name": "daleq_lease",
-			"description": "Take a slot of a resource pool (e.g. sim) for yourself, for hands-on device work such as screenshots " +
+			"description": "Take a slot of a resource pool (e.g. sim, ipad or watch simulators) for yourself, for hands-on device work such as screenshots " +
 				"or driving a UI. Returns the lease id and the device id (slot_id; jobs see it as env_var). Every daleq call " +
 				"you make renews the lease; pass renew to renew it without doing anything else. Quiet past ttl_sec, queued " +
 				"jobs may reclaim it; quiet past lapse_sec or held past max_sec, it ends. daleq_release when done.",
