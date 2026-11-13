@@ -42,6 +42,12 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq run TASK [flags] [-- ARGS]  run a task of the project's .daleq.toml and wait for it (submit --wait --task;
                                      ARGS are appended to its command)
   daleq tasks [--json]              list the project's tasks
+  daleq init [DIR] [--dry-run] [--json] [--no-plugin] [--no-claude-md] [--no-toml]
+                                    prepare a project: a starter .daleq.toml (its build and test commands as tasks),
+                                    a daleq section in CLAUDE.md, .daleq.local.toml in .gitignore, and the daleq
+                                    plugin (hook, skill, MCP server) enabled in .claude/settings.json; --no-plugin
+                                    writes the hook, the skill and .mcp.json into the project instead. Never
+                                    rewrites an existing .daleq.toml; running it again changes nothing
       --kind cpu|io       pool: cpu (builds, tests; weighted) or io (downloads, servers, polling)
       --weight N          CPU budget units (default 1)          --priority N   higher first
       --key K             idempotency key ("-" = none; default: cmd+cwd+env, plus the source fingerprint)
@@ -172,6 +178,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		code, err = submit(cl, append([]string{"--wait", "--task", args[1]}, args[2:]...), stdout, stderr)
 	case "tasks":
 		code, err = tasksCmd(args[1:], stdout)
+	case "init":
+		code, err = initCmd(args[1:], stdout)
 	case "status":
 		code, err = status(cl, args[1:], stdout)
 	case "list", "ls":
