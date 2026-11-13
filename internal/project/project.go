@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/mr-wheelkers/daleq/internal/capability"
@@ -52,6 +53,7 @@ type Task struct {
 	ReadyOn     string   `json:"ready_on,omitempty"`
 	Needs       []string `json:"needs,omitempty"`
 	Locks       []string `json:"locks,omitempty"`
+	Resources   []string `json:"resources,omitempty"` // pool slots the task needs: "watch", "sim:2"
 	Outputs     []string `json:"outputs,omitempty"`
 
 	env   map[string]variable
@@ -178,6 +180,15 @@ func Apply(r *model.Request) (Applied, error) {
 		}
 		if len(r.Outputs) == 0 {
 			r.Outputs = t.Outputs
+		}
+		for _, rs := range t.Resources {
+			name, n, _ := ParseResource(rs) // checked when the file was read
+			if r.Resources == nil {
+				r.Resources = map[string]int{}
+			}
+			if _, set := r.Resources[name]; !set { // the request's own count of a pool wins
+				r.Resources[name] = n
+			}
 		}
 		for _, l := range t.Locks {
 			if !hasLock(r.Locks, l) {
@@ -320,6 +331,21 @@ var (
 	pyVer  = regexp.MustCompile(`^python3\.\d+$`)
 	quoted = regexp.MustCompile(`'[^']*'|"(?:[^"\\]|\\.)*"`)
 )
+
+// ParseResource reads a pool request: "watch" (one slot) or "sim:2".
+func ParseResource(s string) (pool string, n int, err error) {
+	pool, count, _ := strings.Cut(strings.TrimSpace(s), ":")
+	n = 1
+	if count != "" {
+		if n, err = strconv.Atoi(count); err != nil || n < 1 {
+			return "", 0, fmt.Errorf("a resource is POOL or POOL:N, not %q", s)
+		}
+	}
+	if pool == "" {
+		return "", 0, fmt.Errorf("a resource is POOL or POOL:N, not %q", s)
+	}
+	return pool, n, nil
+}
 
 func hasLock(locks []model.Lock, name string) bool {
 	for _, l := range locks {
@@ -665,11 +691,21 @@ func (c *config) setTask(rest string, v tomlite.Value, root, main string, local 
 		}
 	case "locks":
 		t.Locks, err = list()
+	case "resources":
+		var l []string
+		if l, err = list(); err == nil {
+			for _, rs := range l {
+				if _, _, perr := ParseResource(rs); perr != nil {
+					return fmt.Errorf("%s: %v", key, perr)
+				}
+			}
+			t.Resources = l
+		}
 	case "outputs":
 		t.Outputs, err = list()
 	default:
 		return fmt.Errorf("%w %s (a task has cmd, dir, description, kind, weight, timeout, idle_timeout, "+
-			"fail_on, ready_on, needs, locks, outputs and [tasks.%s.env])", errUnknown, key, name)
+			"fail_on, ready_on, needs, locks, resources, outputs and [tasks.%s.env])", errUnknown, key, name)
 	}
 	return err
 }
