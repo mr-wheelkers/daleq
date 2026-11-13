@@ -378,7 +378,7 @@ its command; it is `submit --wait --task test`, so every submit flag works and w
 without waiting, use `daleq submit --task test [-- ARGS]`, which prints the job id at once. Over MCP:
 `daleq_tasks`, and `daleq_submit` with `task` and `task_args`. A task runs in its `dir` from wherever you are in the
 checkout. Its keys are `cmd` (required), `dir`, `description`, `kind`, `weight`, `timeout`, `idle_timeout`,
-`fail_on`, `ready_on`, `needs`, `locks`, `outputs` and `[tasks.NAME.env]`. `.daleq.local.toml` can change a task for
+`fail_on`, `ready_on`, `needs`, `locks`, `resources` (pool slots, e.g. `["watch"]` or `["sim:2"]`), `outputs` and `[tasks.NAME.env]`. `.daleq.local.toml` can change a task for
 one machine, which then keeps it on that machine. Nothing runs a task unless it is asked for by name, and the
 submit prints the command it expanded to.
 

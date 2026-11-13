@@ -528,3 +528,23 @@ func TestDefaultTimeoutSkipsServers(t *testing.T) {
 		t.Fatalf("%v %d", err, r.TimeoutSec)
 	}
 }
+
+func TestTaskResources(t *testing.T) {
+	dir := repo(t)
+	write(t, filepath.Join(dir, File), "[tasks.watch-test]\ncmd = \"./sim.sh test\"\nresources = [\"watch\", \"sim:2\"]\n")
+	r := model.Request{Cwd: dir, Task: "watch-test"}
+	if _, err := Apply(&r); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(r.Resources, map[string]int{"watch": 1, "sim": 2}) {
+		t.Fatalf("resources %v", r.Resources)
+	}
+	r = model.Request{Cwd: dir, Task: "watch-test", Resources: map[string]int{"sim": 1}} // the request's count wins
+	if _, err := Apply(&r); err != nil || !reflect.DeepEqual(r.Resources, map[string]int{"watch": 1, "sim": 1}) {
+		t.Fatalf("%v %v", err, r.Resources)
+	}
+	write(t, filepath.Join(dir, File), "[tasks.bad]\ncmd = \"x\"\nresources = [\"sim:0\"]\n")
+	if _, err := Apply(&model.Request{Cwd: dir, Task: "bad"}); err == nil || !strings.Contains(err.Error(), "POOL or POOL:N") {
+		t.Fatalf("bad resource: %v", err)
+	}
+}

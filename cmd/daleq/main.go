@@ -606,12 +606,9 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		r.Inputs = append(r.Inputs, inp)
 	}
 	for _, rs := range resources {
-		name, count, _ := strings.Cut(rs, ":")
-		n := 1
-		if count != "" {
-			if n, err = strconv.Atoi(count); err != nil || n < 1 {
-				return 64, usageError{"--resource wants POOL or POOL:N, got " + rs}
-			}
+		name, n, perr := project.ParseResource(rs)
+		if perr != nil {
+			return 64, usageError{"--resource wants POOL or POOL:N, got " + rs}
 		}
 		if r.Resources == nil {
 			r.Resources = map[string]int{}
