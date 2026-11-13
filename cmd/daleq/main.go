@@ -83,6 +83,8 @@ const usage = `daleq — run long commands for agents without blocking them
       --summary RE        with -q/-qq: the last run of output lines matching RE (RE2) instead of the built-in ones
   daleq status [REF] [--json]       one job (REF = id, key, or a unique part of an id); without REF: list
   daleq list [--all] [--limit N] [--label TEXT] [--json]   labels show in full; --label: only those containing TEXT
+                                     shows every active job and the --limit (default 10) newest finished ones, also
+                                     with --json; --all: every job the daemon keeps (retain_days)
   daleq wait REF [--max-wait SEC] [--until-ready] [--json | -q | -qq] [--summary RE]
   daleq logs REF [--tail N | --offset N | --grep RE [--offset N]] [--follow [--max-wait SEC]]
   daleq cancel REF
@@ -137,6 +139,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 64
 		}
 		return 0
+	}
+	if args[0] != "supervise" && wantsHelp(args[1:]) {
+		if text, ok := commandHelp(args[0]); ok {
+			fmt.Fprint(stdout, text)
+			return 0
+		}
 	}
 	if args[0] != "supervise" && args[0] != "serve" {
 		// Windows: an older daleq's home in %LOCALAPPDATA% moves out of AppData (see store/home.go). The daemon and
