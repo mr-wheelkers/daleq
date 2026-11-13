@@ -40,6 +40,27 @@ agent when and how to use it, and `/daleq-status`.
 
 Without the plugin, install the binary yourself and add the MCP server: `claude mcp add daleq -- daleq mcp`.
 
+**Setting up a project.** `daleq init`, in a project's folder, prepares it so that everyone who opens it in Claude
+Code uses daleq:
+
+- `.daleq.toml`, when there is none: its build and test commands as tasks (Makefile targets first, then `go.mod`,
+  `package.json` scripts with the package manager its lockfile names, `Cargo.toml`, pytest), and `[requires] go`
+  from `go.mod`. An existing one is never rewritten.
+- `CLAUDE.md` (or `.claude/CLAUDE.md`): a short daleq section between `<!-- daleq:begin -->` and
+  `<!-- daleq:end -->`. A rerun replaces only that section; the rest of the file stays as it is.
+- `.gitignore`: `.daleq.local.toml`, this machine's own settings.
+- `.claude/settings.json`: the daleq plugin enabled for the project, with its marketplace, as
+  `claude plugin install daleq@daleq --scope project` records it. Claude Code then asks each person who trusts the
+  folder to install it; the plugin brings the hook, the skill and the MCP server. With `--no-plugin`, init writes
+  those into the project instead: the hook in `.claude/settings.json`, the skill in `.claude/skills/daleq/`, and
+  `.mcp.json`. It adds no hook when your user or project settings already run `daleq hook`, and says when the
+  plugin and a hand-written hook would both run.
+
+Other keys in those JSON files keep their values and order. Running init again changes nothing. `--dry-run` shows
+what it would change, `--json` prints the same as `{root, dry_run, changes: [{path, action, what, reason}], tasks,
+notes}` with `action` one of `created`, `updated`, `unchanged`, `skipped`; `--no-claude-md` and `--no-toml` leave
+those out.
+
 - Prebuilt: `scripts/install-release.sh [TAG]` (macOS and Linux; `PREFIX=…` to change where it goes). On Windows,
   download `daleq_windows_amd64.exe` or `daleq_windows_arm64.exe` from the
   [releases](https://github.com/mr-wheelkers/daleq/releases), rename it to `daleq.exe` and put it on PATH.

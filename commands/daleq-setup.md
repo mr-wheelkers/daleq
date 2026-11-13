@@ -22,5 +22,8 @@ the newest one.
 5. If `~/.local/bin` is not on PATH, tell the user to add it, since the MCP server and the hook call `daleq` by name.
    They need to restart Claude Code afterwards so the MCP server starts.
 
+Tell the user in one line that `daleq init` in a project's folder sets that project up for daleq (a
+`.daleq.toml` with its tasks, a CLAUDE.md section, and the plugin enabled for everyone who opens it).
+
 Tell the user in one line how to turn the hook off if it gets in their way: set `DALEQ_HOOK=off`, or add
 `# daleq:allow` to a single command.
