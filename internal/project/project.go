@@ -227,7 +227,8 @@ func Apply(r *model.Request) (Applied, error) {
 	if r.Weight == 0 {
 		r.Weight = cfg.weight
 	}
-	if r.TimeoutSec == 0 {
+	if r.TimeoutSec == 0 && (r.ReadyOn == "" || r.CheckInSec != nil) {
+		// Not for a server: without a timeout of its own it runs while it is needed (daleq asks; see check-ins).
 		r.TimeoutSec = cfg.timeout
 	}
 	if r.IdleTimeoutSec == nil {

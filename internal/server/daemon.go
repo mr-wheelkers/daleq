@@ -325,6 +325,16 @@ func (d *Daemon) normalize(r model.Request) (model.Request, error) {
 	if r.Weight <= 0 {
 		r.Weight = 1
 	}
+	if r.CheckInSec != nil && *r.CheckInSec < 0 {
+		v := 0
+		r.CheckInSec = &v
+	}
+	if r.ReadyOn != "" && r.TimeoutSec <= 0 && r.CheckInSec == nil {
+		// A server: it is needed as long as someone uses it, which a wall clock cannot know. It runs until it is
+		// no longer wanted (asked every hour), up to the daemon's longest timeout.
+		v := model.DefaultCheckInSec
+		r.CheckInSec, r.TimeoutSec = &v, d.Config.MaxTimeoutSec
+	}
 	if r.TimeoutSec <= 0 {
 		r.TimeoutSec = model.DefaultTimeoutSec
 	}
@@ -655,6 +665,9 @@ func (d *Daemon) finishLocked(j *model.Job, now time.Time, s model.State, code *
 	delete(d.cancelSent, j.ID)
 	d.closeMirrorLocked(j.ID)
 	t := now.UTC()
+	if s == model.Cancelled && j.CheckIn != nil && j.CheckIn.Stopped != "" {
+		reason = j.CheckIn.Stopped
+	}
 	j.State, j.FinishedAt, j.ExitCode, j.KillReason = s, &t, code, reason
 	what := "finished: " + string(s)
 	if code != nil {
@@ -684,6 +697,7 @@ func (d *Daemon) poll() {
 	d.lapseAgentLeasesLocked(now)
 	d.scheduleLocked()
 	d.notifyDueLocked(now)
+	d.checkInsLocked(now)
 	go d.refreshState()
 }
 

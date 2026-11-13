@@ -180,7 +180,7 @@ func TestMCPFlow(t *testing.T) {
 		t.Fatalf("%v", init)
 	}
 	tools := s.call("tools/list", nil)["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 10 { // submit, tasks, wait, status, fetch, cancel, logs, lease, release, list
+	if len(tools) != 11 { // submit, tasks, wait, status, fetch, cancel, keep, logs, lease, release, list
 		t.Fatalf("%d tools", len(tools))
 	}
 	dir := t.TempDir() // a git work tree, so a finished success can be reused
