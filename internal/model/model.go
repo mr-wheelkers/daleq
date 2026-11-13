@@ -162,6 +162,7 @@ type Request struct {
 	Args      json.RawMessage `json:"args,omitempty"`
 	Resources map[string]int  `json:"resources,omitempty"`
 	HealSlot  *SlotRef        `json:"heal_slot,omitempty"`  // internal: this job heals a dirty slot
+	HealMode  string          `json:"heal_mode,omitempty"`  // internal: "" repair, "warm" bring up, "park" shut down
 	NotBefore *time.Time      `json:"not_before,omitempty"` // internal: not started before this (heal retry backoff)
 }
 

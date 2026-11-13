@@ -67,6 +67,9 @@ type NodePool struct {
 	Plugin string   `json:"plugin"`
 	Size   int      `json:"size"`
 	IDs    []string `json:"ids,omitempty"`
+	// Group and GroupMax: see plugin.PoolSpec.
+	Group    string `json:"group,omitempty"`
+	GroupMax int    `json:"group_max,omitempty"`
 }
 
 // Launch is a node's answer to a start order.
@@ -743,7 +746,7 @@ func localPools(cfg map[string]json.RawMessage, logf func(string, ...any)) []Nod
 			continue
 		}
 		for _, sp := range specs {
-			np := NodePool{Name: sp.Name, Plugin: name, Size: sp.Size}
+			np := NodePool{Name: sp.Name, Plugin: name, Size: sp.Size, Group: sp.Group, GroupMax: sp.GroupMax}
 			if len(sp.IDs) == sp.Size {
 				np.IDs = sp.IDs
 			}

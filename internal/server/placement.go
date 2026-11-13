@@ -291,6 +291,7 @@ func (d *Daemon) usageByNode(nodes []*nodeLoad) (map[string]*nodeLoad, map[strin
 
 // scheduleLocked starts every queued job that fits somewhere, highest effective priority first.
 func (d *Daemon) scheduleLocked() {
+	d.warmPoolsLocked()
 	now := d.Now()
 	nodes := d.nodesLocked()
 	_, held := d.usageByNode(nodes)

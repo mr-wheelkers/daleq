@@ -4,6 +4,7 @@ package ios_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -230,6 +231,43 @@ func TestBadArguments(t *testing.T) {
 	}
 	empty := t.TempDir()
 	if _, err := h.d.Submit(model.Request{Plugin: "ios", Cwd: empty}); err == nil || !strings.Contains(err.Error(), "no scheme") {
+		t.Fatal(err)
+	}
+}
+
+// The default pools are sim (iPhone), ipad and watch, each up to max_devices deep and all in one group of that size.
+func TestDefaultPoolsShareTheDeviceLimit(t *testing.T) {
+	p, _ := plugin.Get("ios")
+	specs, err := p.Pools(json.RawMessage(`{"fake_simulators":true,"workers":2}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range specs {
+		got = append(got, fmt.Sprintf("%s:%d:%s:%s/%d", s.Name, s.Size, s.IDs[0], s.Group, s.GroupMax))
+	}
+	if want := "ipad:3:simq-ipad-1:simulators/3 sim:2:simq-1:simulators/3 watch:3:simq-watch-1:simulators/3"; strings.Join(got, " ") != want {
+		t.Fatalf("pools %v, want %s", got, want)
+	}
+	specs, _ = p.Pools(json.RawMessage(`{"fake_simulators":true,"max_devices":4,"pools":{"wrist":{"kind":"watch","size":1}}}`))
+	if len(specs) != 1 || specs[0].Name != "wrist" || specs[0].Size != 1 || specs[0].GroupMax != 4 || specs[0].IDs[0] != "simq-wrist-1" {
+		t.Fatalf("%+v", specs)
+	}
+	if _, err := p.Pools(json.RawMessage(`{"fake_simulators":true,"pools":{"tv":{}}}`)); err == nil || !strings.Contains(err.Error(), "kind") {
+		t.Fatalf("a pool of no known kind: %v", err)
+	}
+}
+
+func TestWatchPoolRunsOnAWatchSimulator(t *testing.T) {
+	h := newHarness(t, 1)
+	v, r := h.run(`{"pool":"watch"}`)
+	if v.State != model.Succeeded || r.Status != plugin.Passed || v.Slots[0].String() != "watch/1" {
+		t.Fatalf("%s %+v %v", v.State, r, v.Slots)
+	}
+	if b := h.lines("builds"); len(b) != 1 || !strings.Contains(b[0], "platform=watchOS Simulator") {
+		t.Fatalf("builds %q", b)
+	}
+	if _, err := h.d.Submit(model.Request{Plugin: "ios", Args: json.RawMessage(`{"pool":"tv"}`), Cwd: h.project}); err == nil || !strings.Contains(err.Error(), `no simulator pool "tv"`) {
 		t.Fatal(err)
 	}
 }

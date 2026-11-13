@@ -36,6 +36,29 @@ func poolsCmd(cl client.Client, args []string, stdout io.Writer) (int, error) {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	groups := map[string][]int{} // group → slots up, limit
+	for _, name := range names {
+		if p := res.Pools[name]; p.GroupMax > 0 {
+			g := groups[p.Group]
+			if g == nil {
+				g = []int{0, p.GroupMax}
+			}
+			for _, sl := range p.Slots {
+				if sl.Up {
+					g[0]++
+				}
+			}
+			groups[p.Group] = g
+		}
+	}
+	gnames := make([]string, 0, len(groups))
+	for g := range groups {
+		gnames = append(gnames, g)
+	}
+	sort.Strings(gnames)
+	for _, g := range gnames {
+		fmt.Fprintf(stdout, "%s: %d of at most %d up\n", g, groups[g][0], groups[g][1])
+	}
 	for _, name := range names {
 		p := res.Pools[name]
 		for i, sl := range p.Slots {
@@ -44,6 +67,13 @@ func poolsCmd(cl client.Client, args []string, stdout io.Writer) (int, error) {
 				ref += " (" + p.IDs[i] + ")"
 			}
 			line := fmt.Sprintf("%-28s %-8s", ref, sl.State)
+			if p.GroupMax > 0 {
+				up := "down"
+				if sl.Up {
+					up = "up"
+				}
+				line = fmt.Sprintf("%-28s %-8s %-4s", ref, sl.State, up)
+			}
 			if sl.Job != "" {
 				line += "  job " + sl.Job
 			}

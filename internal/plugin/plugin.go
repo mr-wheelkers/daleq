@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -41,12 +42,36 @@ type PoolSpec struct {
 	Name string   `json:"name"`          // e.g. "sim"
 	Size int      `json:"size"`          // number of slots, named "<name>/1" … "<name>/<size>"
 	IDs  []string `json:"ids,omitempty"` // optional external ids of the slots (e.g. simulator UDIDs), Size of them
+	// Group and GroupMax bound the devices that are up at once across pools: on a node, at most GroupMax slots of
+	// the pools sharing a Group are up (booted). A slot is brought up (Heal with SlotWarm) before a job or lease
+	// gets it, and an idle up slot of another pool is shut down (Heal with SlotPark) when the group is full and
+	// one of its pools needs a device. GroupMax 0: no limit, and no warm or park heals.
+	Group    string `json:"group,omitempty"`
+	GroupMax int    `json:"group_max,omitempty"`
 }
 
 // Slot is one leased resource.
 type Slot struct {
-	Pool  string `json:"pool"`
-	Index int    `json:"index"`
+	Pool  string   `json:"pool"` // the pool's key: its name, or name@node for a pool on another node
+	Index int      `json:"index"`
+	Mode  HealMode `json:"mode,omitempty"` // for Heal: what to do with the slot
+}
+
+// HealMode says what a Heal is for.
+type HealMode string
+
+const (
+	SlotRepair HealMode = ""     // the slot is dirty (a job or lease ended badly): bring it back to a clean, usable state
+	SlotWarm   HealMode = "warm" // a job or lease is about to get this unused slot: bring its device up
+	SlotPark   HealMode = "park" // the slot is idle and its group needs room: shut its device down
+)
+
+// PoolName is the pool's name without the "@node" of a pool on another node.
+func (s Slot) PoolName() string {
+	if i := strings.IndexByte(s.Pool, '@'); i >= 0 {
+		return s.Pool[:i]
+	}
+	return s.Pool
 }
 
 // ID is the slot's display name, "sim/2".
