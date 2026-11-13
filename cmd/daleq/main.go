@@ -59,7 +59,11 @@ const usage = `daleq — run long commands for agents without blocking them
                           the prefix). Jobs inherit the daemon's environment, not this shell's; submit notes
                           exported variables the job won't get
       --no-pipefail       a pipeline's status is its last command's (default: any failing command fails it)
-      --ready-on RE       output regex that marks the job ready (keeps running)
+      --ready-on RE       output regex that marks the job ready (keeps running). Without --timeout a server
+                          runs until it is not needed: after an hour daleq asks the submitting session (KEEP or
+                          STOP; daleq keep), and stops it 15 minutes after an unanswered question
+      --check-in SEC      ask whether the job is still needed every SEC of running (0 = never; default 3600 for
+                          a --ready-on job without --timeout, else 0)
       --lock NAME[:shared][:cluster]  named lock, repeatable (cluster: one holder across all machines)
       --env K=V           repeatable
       --needs CAP[>=VER]  capability on the machine, repeatable (e.g. go>=1.23, docker, xcode)
@@ -88,6 +92,7 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq wait REF [--max-wait SEC] [--until-ready] [--json | -q | -qq] [--summary RE]
   daleq logs REF [--tail N | --offset N | --grep RE [--offset N]] [--follow [--max-wait SEC]]
   daleq cancel REF
+  daleq keep REF                     a job daleq asks about (--check-in) is still needed: it runs on, asked again later
   daleq pools [--json]               resource pools of plugins and the state of each slot
   daleq pools reset POOL/SLOT        heal a slot again (e.g. a broken one after you fixed it)
   daleq lease POOL [--wait SEC] [--holder ID] [--note TEXT] [--ttl SEC] [--lapse SEC] [--max SEC] [--json]
@@ -198,6 +203,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		code, err = logs(cl, args[1:], stdout, stderr)
 	case "cancel":
 		code, err = cancel(cl, args[1:], stdout)
+	case "keep":
+		code, err = keepCmd(cl, args[1:], stdout)
 	case "pools":
 		code, err = poolsCmd(cl, args[1:], stdout)
 	case "lease":
@@ -468,6 +475,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	fs.BoolVar(&r.Force, "force", false, "")
 	fs.IntVar(&r.TimeoutSec, "timeout", 0, "")
 	idle := fs.Int("idle-timeout", -1, "")
+	checkIn := fs.Int("check-in", -1, "")
 	fs.StringVar(&r.FailOn, "fail-on", "", "")
 	fs.StringVar(&r.ReadyOn, "ready-on", "", "")
 	fs.StringVar(&r.Cwd, "cwd", "", "")
@@ -546,6 +554,10 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		}
 	}
 	r.Kind = model.Kind(*kind)
+	if *checkIn >= 0 {
+		v := *checkIn
+		r.CheckInSec = &v
+	}
 	if *idle >= 0 {
 		r.IdleTimeoutSec = idle
 	}
@@ -1092,6 +1104,23 @@ func logs(cl client.Client, args []string, stdout, stderr io.Writer) (int, error
 	}
 }
 
+func keepCmd(cl client.Client, args []string, stdout io.Writer) (int, error) {
+	if len(args) != 1 {
+		return 64, usageError{"usage: daleq keep REF"}
+	}
+	res, err := cl.Call(server.Request{Op: server.OpKeep, Ref: args[0]})
+	if err != nil {
+		return 4, err
+	}
+	v := *res.Job
+	next := "it is never asked about"
+	if v.Request.CheckInSec != nil && *v.Request.CheckInSec > 0 && v.CheckIn != nil && v.CheckIn.KeptAt != nil {
+		next = "asked again at " + v.CheckIn.KeptAt.Add(time.Duration(*v.Request.CheckInSec)*time.Second).Local().Format("15:04")
+	}
+	fmt.Fprintf(stdout, "%s kept (%s); %s\n", v.ID, describeState(v), next)
+	return 0, nil
+}
+
 // cancelWait bounds how long cancel waits for a job's processes to exit: the supervisor's SIGTERM grace (5 s) and
 // then some.
 const cancelWait = 15 * time.Second
@@ -1171,6 +1200,8 @@ func describeState(v model.View) string {
 		}
 		if v.CancelRequested {
 			s += ", cancelling"
+		} else if v.CheckIn != nil && v.CheckIn.AskedAt != nil {
+			s += ", " + model.CheckInNote(v.Job)
 		}
 		return s
 	}

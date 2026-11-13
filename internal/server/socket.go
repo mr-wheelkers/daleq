@@ -28,6 +28,7 @@ const (
 	OpWait   Op = "wait"
 	OpLogs   Op = "logs"
 	OpCancel Op = "cancel"
+	OpKeep   Op = "keep" // a job with check-ins is still needed: answer the open question, reset the clock
 	OpPrune  Op = "prune"
 	OpPools  Op = "pools"
 	OpReset  Op = "pool_reset" // Ref = POOL/N or POOL/ID: heal the slot again (after fixing a broken one)
@@ -142,6 +143,8 @@ func (d *Daemon) Handle(req Request) Response {
 		return view(d.Wait(req.Ref, time.Duration(req.MaxWaitSec*float64(time.Second)), req.UntilReady))
 	case OpCancel:
 		return view(d.Cancel(req.Ref))
+	case OpKeep:
+		return view(d.Keep(req.Ref))
 	case OpList:
 		limit := req.Limit
 		if limit <= 0 {

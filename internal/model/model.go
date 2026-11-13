@@ -147,8 +147,12 @@ type Request struct {
 	IdleTimeoutSec *int   `json:"idle_timeout_sec,omitempty"` // no output for this long = hung; default 600, 0 = off
 	FailOn         string `json:"fail_on,omitempty"`          // regex on output: end the job early as failed
 	ReadyOn        string `json:"ready_on,omitempty"`         // regex on output: mark ready, keep running
-	OkExit         []int  `json:"ok_exit,omitempty"`          // exit codes besides 0 that mean success (e.g. 77 = skipped)
-	Locks          []Lock `json:"locks,omitempty"`
+	// CheckInSec: after running this long, daleq asks the submitting session whether the job is still needed, and
+	// stops it if nobody keeps it (daleq keep) within CheckInGraceSec. 0 = never ask. Unset: a server (ReadyOn)
+	// submitted without a timeout asks every DefaultCheckInSec and runs up to the daemon's max timeout.
+	CheckInSec *int   `json:"check_in_sec,omitempty"`
+	OkExit     []int  `json:"ok_exit,omitempty"` // exit codes besides 0 that mean success (e.g. 77 = skipped)
+	Locks      []Lock `json:"locks,omitempty"`
 
 	// Notify is a shell command the daemon runs when the job ends, with DALEQ_ID, DALEQ_STATE, DALEQ_EXIT,
 	// DALEQ_KILL_REASON, DALEQ_LABEL, DALEQ_CMD, DALEQ_LOG and DALEQ_SESSION set (DALEQ_LOG is output.log, which
@@ -176,6 +180,8 @@ func (s SlotRef) String() string { return fmt.Sprintf("%s/%d", s.Pool, s.Index) 
 
 // Defaults the daemon applies to a request before queueing it.
 const (
+	DefaultCheckInSec     = 3600 // a server without a timeout is asked about every hour
+	CheckInGraceSec       = 900  // and stopped 15 minutes after an unanswered question
 	DefaultTimeoutSec     = 1800
 	DefaultIdleTimeoutSec = 600
 	MaxTimeoutSec         = 6 * 3600
@@ -211,6 +217,7 @@ type Job struct {
 	CancelRequested bool              `json:"cancel_requested,omitempty"`
 	Node            string            `json:"node,omitempty"` // the node it was started on
 	Notify          *NotifyState      `json:"notify,omitempty"`
+	CheckIn         *CheckInState     `json:"check_in,omitempty"`
 	Slots           []SlotRef         `json:"slots,omitempty"`   // leased while running
 	Result          json.RawMessage   `json:"result,omitempty"`  // a plugin job's result
 	Outputs         map[string]Output `json:"outputs,omitempty"` // declared outputs, kept as blobs
@@ -273,6 +280,38 @@ type View struct {
 }
 
 // NotifyState tracks the completion callback of a finished job.
+// CheckInState is where a job's check-ins stand (Request.CheckInSec).
+type CheckInState struct {
+	KeptAt  *time.Time `json:"kept_at,omitempty"`  // last confirmed still needed; the next ask is CheckInSec after it
+	AskedAt *time.Time `json:"asked_at,omitempty"` // asked and not answered yet; stopped CheckInGraceSec after it
+	StopAt  *time.Time `json:"stop_at,omitempty"`  // when it is stopped without an answer
+	Asked   int        `json:"asked,omitempty"`    // questions so far
+	Answer  string     `json:"answer,omitempty"`   // the session's last answer, or why it could not be asked
+	Stopped string     `json:"stopped,omitempty"`  // why it was stopped, set when the check-in stops it
+}
+
+// CheckInNote says where a running job's check-ins stand: the open question and when the job stops without an
+// answer, or when the next question comes. "" for a job that is never asked about.
+func CheckInNote(j Job) string {
+	if j.Request.CheckInSec == nil || *j.Request.CheckInSec <= 0 || j.StartedAt == nil {
+		return ""
+	}
+	c := j.CheckIn
+	if c != nil && c.AskedAt != nil && c.StopAt != nil {
+		s := fmt.Sprintf("asked if still needed at %s: stopped at %s unless kept (daleq keep %s)",
+			c.AskedAt.Local().Format("15:04"), c.StopAt.Local().Format("15:04"), j.ID)
+		if c.Answer != "" && c.Answer != "KEEP" {
+			s += "; " + c.Answer
+		}
+		return s
+	}
+	since := *j.StartedAt
+	if c != nil && c.KeptAt != nil {
+		since = *c.KeptAt
+	}
+	return "asked if still needed at " + since.Add(time.Duration(*j.Request.CheckInSec)*time.Second).Local().Format("15:04")
+}
+
 type NotifyState struct {
 	Attempts int        `json:"attempts"`
 	NextAt   *time.Time `json:"next_at,omitempty"`

@@ -284,7 +284,8 @@ func tools() []any {
 				"timeout_sec":      num("Wall-clock limit, also for a ready server (default 1800, max 21600; a larger value is lowered to the max)"),
 				"idle_timeout_sec": num("Kill after this long without output (default 600, 0 = off; not applied once ready)"),
 				"fail_on":          str("Regex on output that ends the job as failed (e.g. a fatal error line)"),
-				"ready_on":         str("Regex on output that marks the job ready but keeps it running (e.g. \"listening on\")"),
+				"ready_on":         str("Regex on output that marks the job ready but keeps it running (e.g. \"listening on\"). Without timeout_sec a server runs until it is no longer needed: after an hour daleq resumes your session to ask (answer KEEP or STOP, or call daleq_keep), and stops it 15 minutes after an unanswered question"),
+				"check_in_sec":     num("Ask whether the job is still needed every this many seconds of running; 0 = never (default 3600 for ready_on without timeout_sec, else never)"),
 				"locks": map[string]any{"type": "array", "description": "Named locks held while running",
 					"items": obj(map[string]any{"name": str("Lock name, e.g. repo/node_modules"),
 						"mode":  map[string]any{"type": "string", "enum": []string{"exclusive", "shared"}},
@@ -346,6 +347,11 @@ func tools() []any {
 				"dest": str("Absolute directory to unpack into (default: the project directory)")}, "ref"),
 		},
 		map[string]any{
+			"name":        "daleq_keep",
+			"description": "Say a running job is still needed (a server daleq asked about): it keeps running and is asked about again after its check-in interval.",
+			"inputSchema": obj(map[string]any{"ref": refProp}, "ref"),
+		},
+		map[string]any{
 			"name":        "daleq_cancel",
 			"description": "Cancel a job by id or key: a queued job is dropped, a running one has its whole process tree stopped.",
 			"inputSchema": obj(map[string]any{"ref": refProp}, "ref"),
@@ -400,7 +406,8 @@ type summary struct {
 	LogDropped     int64                   `json:"log_dropped_bytes,omitempty"`
 	Cmd            string                  `json:"cmd"`
 	Cwd            string                  `json:"cwd,omitempty"`
-	StopsAt        *time.Time              `json:"stops_at,omitempty"` // ready: when timeout_sec stops it
+	StopsAt        *time.Time              `json:"stops_at,omitempty"`     // ready: when timeout_sec stops it
+	StillNeeded    string                  `json:"still_needed,omitempty"` // check-ins: the open question, or when the next one comes
 	Tail           string                  `json:"tail,omitempty"`
 	Phase          string                  `json:"phase,omitempty"`
 	Progress       *model.Progress         `json:"progress,omitempty"` // real counts (tests done/total); total 0 = unknown
@@ -445,6 +452,9 @@ func summarize(v model.View) summary {
 		Outputs: v.Outputs, After: v.Request.After}
 	if v.StartedAt == nil {
 		s.SubmittedAt = sec(&v.SubmittedAt)
+	}
+	if v.State.Active() && v.State != model.Queued {
+		s.StillNeeded = model.CheckInNote(v.Job)
 	}
 	if v.DurationSec != nil {
 		d := float64(int(*v.DurationSec*10)) / 10
@@ -769,6 +779,12 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		}
 		out, _ := json.MarshalIndent(got, "", " ")
 		return string(out), nil
+	case "daleq_keep":
+		res, err := cl.Call(server.Request{Op: server.OpKeep, Ref: a.Ref})
+		if err != nil {
+			return "", err
+		}
+		return jobText(cl, *res.Job)
 	case "daleq_cancel":
 		res, err := cl.Call(server.Request{Op: server.OpCancel, Ref: a.Ref})
 		if err != nil {

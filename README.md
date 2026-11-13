@@ -207,6 +207,13 @@ privately, as described in [SECURITY.md](SECURITY.md).
   - Wall clock: default 30 min (`timeout_sec`, `--timeout`), capped at 6 h (`max_timeout_sec`). The cap lowers a
     larger value; the MCP result says so under `adjusted`. A ready server is stopped at its wall clock too: the
     MCP result of a ready job gives the time as `stops_at`.
+  - Check-ins, for servers: a `ready_on` job submitted without a timeout (a task's own `timeout` counts, the
+    project's `defaults.timeout` does not) is not stopped by a 30-minute clock. After an hour of running, daleq
+    resumes the submitting Claude Code session headlessly (`claude --resume SESSION -p`) and asks whether it is
+    still needed. `KEEP` in the answer (or `daleq keep ID`, MCP `daleq_keep`) keeps it for another hour; `STOP`
+    stops it; with no answer within 15 minutes it is stopped. A job without a session is asked about too: only
+    `daleq keep` can answer, and `daleq status` shows when it will be stopped. `check_in_sec` (`--check-in SEC`)
+    sets the interval for any job, 0 turns it off; it still runs at most `max_timeout_sec`.
   - Idle output: no output for 10 min means hung.
   - `fail_on`: an output regex that ends the job as failed.
   - `ready_on`: an output regex that marks a server *ready* and keeps it running.

@@ -510,3 +510,21 @@ func TestUnknownKeysAreSkippedWithAWarning(t *testing.T) {
 		t.Fatalf("a task with a newer field still runs: %v %q", err, r.Cmd)
 	}
 }
+
+// A server is asked about while it runs (check-ins) instead of being stopped at the project's default timeout.
+func TestDefaultTimeoutSkipsServers(t *testing.T) {
+	dir := repo(t)
+	write(t, filepath.Join(dir, File), "[defaults]\ntimeout = 900\n")
+	r := model.Request{Cwd: dir, ReadyOn: "listening"}
+	if _, err := Apply(&r); err != nil {
+		t.Fatal(err)
+	}
+	if r.TimeoutSec != 0 {
+		t.Fatalf("server got the default timeout %d", r.TimeoutSec)
+	}
+	zero := 0
+	r = model.Request{Cwd: dir, ReadyOn: "listening", CheckInSec: &zero} // never asked: the default applies
+	if _, err := Apply(&r); err != nil || r.TimeoutSec != 900 {
+		t.Fatalf("%v %d", err, r.TimeoutSec)
+	}
+}
