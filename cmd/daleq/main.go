@@ -45,8 +45,9 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq init [DIR] [--dry-run] [--json] [--no-plugin] [--no-claude-md] [--no-toml]
                                     prepare a project: a starter .daleq.toml (its build and test commands as tasks),
                                     a daleq section in CLAUDE.md, .daleq.local.toml in .gitignore, and the daleq
-                                    plugin (hook, skill, MCP server) enabled in .claude/settings.json; --no-plugin
-                                    writes the hook, the skill and .mcp.json into the project instead. Never
+                                    plugin (hooks, skill, MCP server, job events monitor) enabled in
+                                    .claude/settings.json; --no-plugin writes the hooks (PreToolUse and Stop), the
+                                    skill and .mcp.json into the project instead, without the monitor. Never
                                     rewrites an existing .daleq.toml; running it again changes nothing
       --task NAME         run a task of the project's .daleq.toml (daleq tasks lists them); CMD is appended to it
       --kind cpu|io       pool: cpu (builds, tests; weighted) or io (downloads, servers, polling)

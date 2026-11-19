@@ -98,10 +98,12 @@ Code uses daleq:
 - `.gitignore`: `.daleq.local.toml`, this machine's own settings.
 - `.claude/settings.json`: the daleq plugin enabled for the project, with its marketplace, as
   `claude plugin install daleq@daleq --scope project` records it. Claude Code then asks each person who trusts the
-  folder to install it; the plugin brings the hook, the skill and the MCP server. With `--no-plugin`, init writes
-  those into the project instead: the hooks in `.claude/settings.json`, the skill in `.claude/skills/daleq/`, and
-  `.mcp.json`. It adds no hook when your user or project settings already run `daleq hook`, and says when the
-  plugin and a hand-written hook would both run.
+  folder to install it; the plugin brings the hooks, the skill, the MCP server and the job events monitor. With
+  `--no-plugin`, init writes those into the project instead: the hooks in `.claude/settings.json` (PreToolUse for
+  Bash, PowerShell and the file tools; Stop for the verify gate), the skill in `.claude/skills/daleq/`, and
+  `.mcp.json`. The monitor comes only with the plugin. It adds no hook when your user or project settings already
+  run `daleq hook` (a hook an older `daleq init --no-plugin` wrote is brought up to date), and says when the plugin
+  and a hand-written hook would both run.
 
 Other keys in those JSON files keep their values and order. Running init again changes nothing. `--dry-run` shows
 what it would change, `--json` prints the same as `{root, dry_run, changes: [{path, action, what, reason}], tasks,

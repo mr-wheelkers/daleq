@@ -1,7 +1,8 @@
 // Package projinit prepares a project for daleq (`daleq init`): a starter .daleq.toml with the tasks it can find, a
 // marked daleq section in CLAUDE.md, .daleq.local.toml in .gitignore, and Claude Code's side, which is the daleq
-// plugin enabled for the project in .claude/settings.json (so everyone who opens it gets the hook, the skill and
-// the MCP server), or with NoPlugin the hook, the skill and the MCP server written into the project itself.
+// plugin enabled for the project in .claude/settings.json (so everyone who opens it gets the hooks, the skill, the
+// MCP server and the job events monitor), or with NoPlugin the hooks (PreToolUse and Stop, as hooks/hooks.json has
+// them), the skill and the MCP server written into the project itself. The monitor comes only with the plugin.
 //
 // It never overwrites what a person wrote: an existing .daleq.toml is kept, CLAUDE.md only changes between its
 // daleq markers, and JSON settings keep their other keys in their order. Running it again changes nothing.
@@ -347,7 +348,7 @@ func claudeChanges(root string, opt Options, res *Result) error {
 			edited = true
 		}
 		res.Changes = append(res.Changes, settingsChange(root, rel, old, settings, edited,
-			"the daleq plugin (hook, skill, MCP server) enabled for this project, from the "+Repo+" marketplace"))
+			"the daleq plugin (hooks, skill, MCP server, job events monitor) enabled for this project, from the "+Repo+" marketplace"))
 		if user.hook {
 			res.Notes = append(res.Notes, filepath.Join(opt.UserDir, "settings.json")+" runs `daleq hook` itself: "+
 				"with the plugin it runs twice. Remove it there; the plugin carries the hook")
@@ -426,7 +427,7 @@ func claudeChanges(root string, opt Options, res *Result) error {
 	}
 	if res.Changed() {
 		res.Notes = append(res.Notes, "commit the new files. Claude Code asks once before it starts the project's "+
-			"MCP servers; restart Claude Code here to load the hook, the skill and the MCP server. After a daleq "+
+			"MCP servers; restart Claude Code here to load the hooks, the skill and the MCP server. After a daleq "+
 			"update, daleq init --no-plugin refreshes the copied skill")
 	}
 	return nil
