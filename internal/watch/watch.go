@@ -1,5 +1,5 @@
 // Package watch reports job events as they happen, one short line each: a job ended (its state, exit code and the
-// watchdog's reason), or its ready_on matched. `daleq watch` prints them; as a Claude Code plugin monitor its
+// watchdog's reason), or became ready (its ready_on matched, or a ready probe passed). `daleq watch` prints them; as a Claude Code plugin monitor its
 // lines reach the live session as notifications, so an agent hears about a job without asking.
 //
 // The daemon answers one request per connection and keeps no event stream, so the watcher polls: the list of
@@ -213,6 +213,7 @@ func (w *Watcher) write(events []event) error {
 //	daleq job 20261119-101502-ab12 (unit tests) failed (exit 1, 42s). Check daleq_status 20261119-101502-ab12.
 //	daleq job 20261119-101502-ab12 (api) timed_out: timed out after 30m0s. Check daleq_status 20261119-101502-ab12.
 //	daleq job 20261119-101502-ab12 (dev server) ready: ready_on matched, still running. Check daleq_status …
+//	daleq job 20261119-101502-ab12 (db) ready: ready_tcp connected, still running. Check daleq_status …
 //
 // A job the watchdog killed is reported with the watchdog's reason and without its exit code, which is the
 // shell's or the signal's and says nothing about the command.
@@ -223,7 +224,8 @@ func Line(v model.View) string {
 		fmt.Fprintf(&b, " (%s)", n)
 	}
 	if v.State == model.Ready {
-		b.WriteString(" ready: ready_on matched, still running")
+		// Which check made it ready: ready_on, or a ready probe (model.ReadyNote).
+		b.WriteString(" ready: " + model.ReadyNote(v.ReadyBy) + ", still running")
 	} else {
 		b.WriteString(" " + string(v.State))
 		if r := clean(v.KillReason, 160); r != "" && r != string(v.State) {

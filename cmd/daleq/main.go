@@ -130,7 +130,8 @@ const usage = `daleq — run long commands for agents without blocking them
                                      (Ctrl-C quits; one frame when stdout is not a terminal)
   daleq watch [--scope auto|session|dir|all] [--session ID] [--cwd DIR] [--every SEC] [--waited] [-v]
                                      print one line per job event until stopped: a job ended (state, exit code,
-                                     the watchdog's reason) or its --ready-on matched. auto: the jobs of this
+                                     the watchdog's reason) or became ready (--ready-on matched or a ready probe
+                                     passed; the line says which). auto: the jobs of this
                                      Claude Code session (--session, else CLAUDE_CODE_SESSION_ID) and the jobs
                                      submitted in this checkout (--cwd, else the working directory); session or
                                      dir: only those; all: every job. Nothing from before it started, and no
