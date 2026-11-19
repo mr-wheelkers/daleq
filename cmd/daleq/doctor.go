@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/client"
+	"github.com/mr-wheelkers/daleq/internal/hook"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/plugin"
 	"github.com/mr-wheelkers/daleq/internal/server"
@@ -177,6 +178,9 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 		} else {
 			warn("no daleq MCP server registered with Claude Code in %s: install the daleq plugin, or `claude mcp add --scope user daleq -- daleq mcp`", dir)
 		}
+	}
+	if line := hook.GuardStatus("."); line != "" {
+		ok("%s", line)
 	}
 	if failed > 0 {
 		return 1, nil

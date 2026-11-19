@@ -44,16 +44,6 @@ func claude(t *testing.T, userSettings string) string {
 	return project
 }
 
-func writeFile(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // call runs the hook on a tool call. fields are added to tool_input; top to the input itself.
 func call(t *testing.T, tool, cmd string, fields, top map[string]any) (code int, stdout, stderr string) {
 	t.Helper()
@@ -655,6 +645,9 @@ func TestRewrittenLineMeansTheSameToAShell(t *testing.T) {
 	bin := t.TempDir()
 	for _, prog := range []string{"daleq", "npm", "uvicorn", "python3", "vite", "tsc"} {
 		writeFile(t, filepath.Join(bin, prog), "#!/bin/sh\nprintf '%s\\n' \"${0##*/}\" \"$@\"\n")
+		if err := os.Chmod(filepath.Join(bin, prog), 0o755); err != nil { // writeFile (guard_test.go) writes 0644
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	run := func(shell, line string) []string {

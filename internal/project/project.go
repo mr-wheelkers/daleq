@@ -481,6 +481,9 @@ func (c *config) set(key string, v tomlite.Value, root, main string, local bool)
 		c.requires[tool] = need
 		return nil
 	}
+	if strings.HasPrefix(key, "guard.") {
+		return checkGuardKey(key, v) // applied by the hook (guard.go), not by a submit
+	}
 	if name, ok := strings.CutPrefix(key, "env."); ok {
 		if !envName.MatchString(name) {
 			return fmt.Errorf("%q is not a variable name", name)
@@ -540,7 +543,7 @@ func (c *config) set(key string, v tomlite.Value, root, main string, local bool)
 		}
 		c.keepAwake = &b
 	default:
-		return fmt.Errorf("%w %s (expected [env], [requires], [tasks.NAME] or defaults.kind, weight, timeout, idle_timeout, keep_awake)", errUnknown, key)
+		return fmt.Errorf("%w %s (expected [env], [requires], [tasks.NAME], [guard] or defaults.kind, weight, timeout, idle_timeout, keep_awake)", errUnknown, key)
 	}
 	return nil
 }

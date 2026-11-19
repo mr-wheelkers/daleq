@@ -145,6 +145,8 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq mcp                          MCP server on stdio (for Claude Code); starts the daemon when needed
   daleq hook pretooluse              Claude Code PreToolUse hook: send long/waiting Bash commands to daleq
                                      (DALEQ_HOOK=off, strict: background runs too, deny: never start one itself)
+                                     and, where [guard] tests = true in .daleq.toml, keep existing tests as they
+                                     are (only DALEQ_GUARD_TESTS=off in your environment puts tests in scope)
   daleq serve [--standby]            run the daemon in the foreground (normally started on demand); --standby
                                      waits for a running daemon to exit instead of failing
   daleq stop                         stop the daemon (after an update; the next call starts one on the new
@@ -266,7 +268,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if len(args) < 2 || args[1] != "pretooluse" {
 			return 64
 		}
-		code = hook.PreToolUse(os.Stdin, stdout, stderr)
+		code = hook.Run(os.Stdin, stdout, stderr)
 	case "doctor":
 		code, err = doctor(cl, stdout)
 	case "ping":
