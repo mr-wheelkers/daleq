@@ -140,6 +140,16 @@ daleq does not paper over cmd.exe and PowerShell; write commands for the shell t
 - **Calling `daleq.exe` from Windows PowerShell 5.1**: it does not escape `"` inside arguments, so
   `daleq submit -- 'Write-Output ("a")'` arrives broken. Use the MCP tools, or call daleq from Git Bash.
 
+## Kept outputs, and servers without a timeout
+
+- `outputs: ["build/app"]` on a submit keeps those paths or globs (relative to `cwd`) when the job succeeds. A
+  later job takes them with `inputs: [{"job": id, "name": "build/app"}]` and waits for that job; `after: [id]` only
+  orders. `daleq_fetch {"ref": id, "dest": "<absolute directory>"}` unpacks a finished job's outputs, wherever it
+  ran.
+- A `ready_on` job submitted without `timeout_sec` runs until it is not needed: after an hour daleq asks you
+  whether it is. Answer KEEP or STOP, or call `daleq_keep {"ref": id}`; 15 minutes after an unanswered question it
+  is stopped.
+
 ## From the shell (no MCP)
 
 Jobs run in the daemon's environment, not your shell's: `export X=1 && daleq submit -- script.sh` runs the

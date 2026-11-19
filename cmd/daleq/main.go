@@ -48,6 +48,7 @@ const usage = `daleq — run long commands for agents without blocking them
                                     plugin (hook, skill, MCP server) enabled in .claude/settings.json; --no-plugin
                                     writes the hook, the skill and .mcp.json into the project instead. Never
                                     rewrites an existing .daleq.toml; running it again changes nothing
+      --task NAME         run a task of the project's .daleq.toml (daleq tasks lists them); CMD is appended to it
       --kind cpu|io       pool: cpu (builds, tests; weighted) or io (downloads, servers, polling)
       --weight N          CPU budget units (default 1)          --priority N   higher first
       --key K             idempotency key ("-" = none; default: cmd+cwd+env, plus the source fingerprint)

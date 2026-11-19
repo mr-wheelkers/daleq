@@ -50,7 +50,8 @@ section where the instruction file has room. What it says about Claude Code's Ba
   rules or sandbox: to the agent it is an argument of `daleq_submit`. Keep that tool on "ask" if you want to see
   each command.
 - **Check-ins and `notify: "claude"`** resume a Claude Code session (`claude --resume`). Under another agent, a
-  `ready_on` server submitted without a timeout is still asked about after an hour, and only `daleq keep` (or the `daleq_keep` tool) answers.
+  `ready_on` server submitted without a timeout is still asked about after an hour, and only `daleq keep` (or the
+  `daleq_keep` tool) answers.
 - **`daleq init`** writes `CLAUDE.md` and `.claude/settings.json`. Its `.daleq.toml` (tasks, environment) is the
   part every agent uses.
 - **`daleq doctor`** warns that no Claude Code hook and MCP server are registered. Without Claude Code that
@@ -94,8 +95,8 @@ is:
 
 Codex runs a hook only after you have reviewed and trusted it (`/hooks`).
 
-Sources: [MCP](https://developers.openai.com/codex/mcp), [AGENTS.md](https://developers.openai.com/codex/guides/agents-md),
-[hooks](https://developers.openai.com/codex/hooks).
+Sources: [MCP](https://developers.openai.com/codex/mcp),
+[AGENTS.md](https://developers.openai.com/codex/guides/agents-md), [hooks](https://developers.openai.com/codex/hooks).
 
 ## Cursor
 
