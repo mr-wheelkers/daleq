@@ -157,5 +157,8 @@ func shellFamily(r model.Request) string {
 	if r.Shell != "" || r.OS != "" || r.Node != "" || r.Plugin != "" {
 		return ""
 	}
-	return proc.SyntaxFamily(r.Cmd)
+	if fam := proc.SyntaxFamily(r.Cmd); fam != "" {
+		return fam
+	}
+	return proc.SyntaxFamily(r.ReadyCmd) // the ready probe's command runs under the same shell
 }
