@@ -16,7 +16,7 @@ type State string
 const (
 	Queued     State = "queued"
 	Running    State = "running"
-	Ready      State = "ready" // ready_on matched: still running, but usable (e.g. a server listening)
+	Ready      State = "ready" // ready_on matched or a ready probe passed: still running, but usable (e.g. a server listening)
 	Succeeded  State = "succeeded"
 	Failed     State = "failed"
 	TimedOut   State = "timed_out"
@@ -147,8 +147,12 @@ type Request struct {
 	IdleTimeoutSec *int   `json:"idle_timeout_sec,omitempty"` // no output for this long = hung; default 600, 0 = off
 	FailOn         string `json:"fail_on,omitempty"`          // regex on output: end the job early as failed
 	ReadyOn        string `json:"ready_on,omitempty"`         // regex on output: mark ready, keep running
+	// Ready probes, polled while the job runs; the first of these or ReadyOn to pass marks it ready (see ready.go).
+	ReadyHTTP string `json:"ready_http,omitempty"` // GET this URL: ready on a 2xx or 3xx answer
+	ReadyTCP  string `json:"ready_tcp,omitempty"`  // connect to HOST:PORT
+	ReadyCmd  string `json:"ready_cmd,omitempty"`  // run by the job's shell in its cwd: ready on exit 0
 	// CheckInSec: after running this long, daleq asks the submitting session whether the job is still needed, and
-	// stops it if nobody keeps it (daleq keep) within CheckInGraceSec. 0 = never ask. Unset: a server (ReadyOn)
+	// stops it if nobody keeps it (daleq keep) within CheckInGraceSec. 0 = never ask. Unset: a server (HasReadyCheck)
 	// submitted without a timeout asks every DefaultCheckInSec and runs up to the daemon's max timeout.
 	CheckInSec *int   `json:"check_in_sec,omitempty"`
 	OkExit     []int  `json:"ok_exit,omitempty"` // exit codes besides 0 that mean success (e.g. 77 = skipped)
@@ -210,6 +214,7 @@ type Job struct {
 	SubmittedAt     time.Time         `json:"submitted_at"`
 	StartedAt       *time.Time        `json:"started_at,omitempty"`
 	ReadyAt         *time.Time        `json:"ready_at,omitempty"`
+	ReadyBy         string            `json:"ready_by,omitempty"` // the check that made it ready: ready_on, ready_http, ready_tcp, ready_cmd
 	FinishedAt      *time.Time        `json:"finished_at,omitempty"`
 	ExitCode        *int              `json:"exit_code,omitempty"`
 	KillReason      string            `json:"kill_reason,omitempty"`
@@ -236,6 +241,7 @@ type Status struct {
 	ChildStartedAt *time.Time `json:"child_started_at,omitempty"`
 	StartedAt      time.Time  `json:"started_at"`
 	ReadyAt        *time.Time `json:"ready_at,omitempty"`
+	ReadyBy        string     `json:"ready_by,omitempty"` // the check that made it ready (see Job.ReadyBy)
 	LastOutputAt   *time.Time `json:"last_output_at,omitempty"`
 	FinishedAt     *time.Time `json:"finished_at,omitempty"`
 	ExitCode       *int       `json:"exit_code,omitempty"`
