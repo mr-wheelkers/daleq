@@ -106,10 +106,6 @@ func watchCmd(cl client.Client, args []string, stdout, stderr io.Writer) (int, e
 		w.Logf = func(format string, a ...any) { fmt.Fprintf(stderr, "daleq watch: "+format+"\n", a...) }
 		w.Logf("reporting %s, asking every %s", scope.Describe(), interval)
 	}
-	// A watcher whose starter died is adopted by another process: nobody reads it any more.
-	if parent := os.Getppid(); parent > 1 {
-		w.Alive = func() bool { return os.Getppid() == parent }
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := w.Run(ctx, interval); err != nil {

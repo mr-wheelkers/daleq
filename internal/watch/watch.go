@@ -43,8 +43,6 @@ type Watcher struct {
 	Waited bool
 	// Logf, if set, gets a line when the daemon is lost and when it is back.
 	Logf func(format string, args ...any)
-	// Alive, if set, is asked before every poll; Run ends when it says no (the session that started it is gone).
-	Alive func() bool
 
 	based  bool             // the first list has been read
 	cursor int64            // the highest Seq seen: finished jobs above it are new
@@ -69,9 +67,6 @@ type event struct {
 // not answer is asked again: it may be restarting, or not have been started yet.
 func (w *Watcher) Run(ctx context.Context, every time.Duration) error {
 	for {
-		if w.Alive != nil && !w.Alive() {
-			return nil
-		}
 		werr, err := w.Poll()
 		if werr != nil {
 			return werr
