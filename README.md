@@ -582,6 +582,9 @@ Subagents are not held, only the main agent, and not in plan mode, where it chan
   wait, for a hook you registered with another timeout.
 - **A failure is not run again on an unchanged tree.** The failed job stands until something changes.
   `daleq run test` runs it again when you think it would pass now (a flaky test, a fix outside the tree).
+- **A task's `reuse_on` holds here too.** The hook submits the task as `daleq run` does, so with `reuse_on` in the
+  task, "unchanged" means the files matching its globs: an edit elsewhere runs nothing and verifies nothing. A glob
+  that misses a file the task depends on lets a stale pass through, as it does for any reused result.
 - **The agent has a way out, and you see it.** When a task cannot pass for a reason outside its work (a missing
   tool, a failure that was there before), the agent ends its reply with `daleq-verify: impossible TASK: REASON`.
   The hook then leaves that task out for the rest of the session and tells you so on every stop. The line counts
@@ -592,7 +595,7 @@ Subagents are not held, only the main agent, and not in plan mode, where it chan
   repository whose `.daleq.toml` has `[verify]` runs nothing by itself, and a changed command needs a run on
   purpose again. Your deny rules, and the variables a committed file may not set, hold as for any task.
 - **Its own trouble never holds you.** A broken `.daleq.toml`, a `[verify]` that names an unknown task or a dev
-  server (`ready_on`), an unreachable daemon or a refused submit let the stop through with a note.
+  server (`ready_on` or a ready probe), an unreachable daemon or a refused submit let the stop through with a note.
 
 `tasks = []` under `[verify]` in `.daleq.local.toml` turns the gate off on one machine, and `DALEQ_HOOK=off` turns
 both hooks off. What the hook remembers of a session (its count, the tasks declared impossible) is in `verify/` in

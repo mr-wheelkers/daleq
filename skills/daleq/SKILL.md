@@ -155,7 +155,8 @@ keep their versions: after an upgrade, `previous` says `tools changed since: go 
 
 **Verify gate.** A project with `[verify] tasks = [...]` in `.daleq.toml` checks those tasks when you stop. If one
 does not pass you are sent back with its job id and first failure lines (`daleq_logs` has the rest): fix the cause,
-never the test, and finish again. A failed job stands while the tree is unchanged; `daleq run NAME` runs it again.
+never the test, and finish again. A failed job stands while the tree is unchanged (with `reuse_on` in the task:
+while the files matching its globs are); `daleq run NAME` runs it again.
 `never run here` means run the task once yourself (`daleq run NAME`, or `daleq_submit {"task": NAME}`): the hook
 only reruns what was run on purpose. If a task cannot pass for a reason outside your work (a missing tool or
 secret, a failure that was there before), tell the user why and end your reply with the line
