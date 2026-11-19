@@ -4,7 +4,8 @@ package hook
 //
 // A project opts in with `[verify] tasks = ["test", "lint"]` in .daleq.toml, naming tasks it defines. On Stop the
 // hook submits them through daleq like `daleq run NAME` does, so an unchanged tree reuses the earlier result and a
-// repeated Stop costs nothing. A task that did not pass blocks the stop with a short reason for the agent.
+// repeated Stop costs nothing. A task's reuse_on holds here as in `daleq run`: an edit to a file outside its globs
+// changes nothing for the hook either. A task that did not pass blocks the stop with a short reason for the agent.
 //
 // What it never does:
 //   - loop: it does not block twice on the same failed jobs (stop_hook_active), and after StopBlocks blocks in a
@@ -181,9 +182,10 @@ func stop(in io.Reader, stdout io.Writer, cl client.Client, wait time.Duration, 
 			continue
 		}
 		// A failure is not run again while the tree is as it was: the result would be the same, and daleq run
-		// reruns it for whoever thinks otherwise (a flaky test, a fix outside the tree).
+		// reruns it for whoever thinks otherwise (a flaky test, a fix outside the tree). The tree is what a submit
+		// of r would be keyed on: with reuse_on in the task, the files matching its globs.
 		if (prev.State == model.Failed || prev.State == model.TimedOut || prev.State == model.IdleKilled) &&
-			prev.Fingerprint != "" && prev.Fingerprint == fingerprint.OfCommand(r.Cwd, r.Cmd, r.Outputs) {
+			prev.Fingerprint != "" && prev.Fingerprint == sourceOf(r) {
 			if res, err := cl.Call(daemon.Request{Op: daemon.OpStatus, Ref: prev.ID}); err == nil && res.Job != nil {
 				v.out, v.job, v.reused = failed, *res.Job, true
 				continue
@@ -278,6 +280,12 @@ func stop(in io.Reader, stdout io.Writer, cl client.Client, wait time.Duration, 
 	return 0
 }
 
+// sourceOf is the source fingerprint a submit of r gets (client.prepareHere, Daemon.Submit).
+func sourceOf(r model.Request) string {
+	fp, _ := fingerprint.Scoped(r.Cwd, r.Cmd, r.Outputs, r.ReuseOn)
+	return fp
+}
+
 // lastRun is the newest job that ran r's command in r's directory with r's environment, or nil. That one exists
 // means someone chose to run exactly this before, under Claude Code's permission rules or by hand.
 func lastRun(jobs []model.View, r model.Request) *model.View {
@@ -328,7 +336,11 @@ func headline(v verdict) string {
 	}
 	s += ", job " + v.job.ID
 	if v.reused {
-		s += " (not run again: the tree has not changed since)"
+		if g := v.job.Request.ReuseOn; len(g) > 0 && v.job.Request.ReuseFallback == "" {
+			s += " (not run again: no file matching its reuse_on, " + strings.Join(g, ", ") + ", has changed since)"
+		} else {
+			s += " (not run again: the tree has not changed since)"
+		}
 	}
 	return s
 }

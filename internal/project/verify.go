@@ -38,6 +38,9 @@ func Verify(dir string) (root string, tasks []string, err error) {
 			return root, nil, fmt.Errorf("%s: [verify] names the task %q, which is not defined (%s)", File, n, taskNames(cfg))
 		case t.ReadyOn != "":
 			return root, nil, fmt.Errorf("%s: [verify] names the task %q, which is a server (ready_on) and never finishes", File, n)
+		case t.ReadyHTTP != "" || t.ReadyTCP != "" || t.ReadyCmd != "":
+			// A ready probe makes a task a server as ready_on does (model.Request.HasReadyCheck).
+			return root, nil, fmt.Errorf("%s: [verify] names the task %q, which is a server (a ready probe) and never finishes", File, n)
 		}
 		if !seen[n] {
 			seen[n] = true
