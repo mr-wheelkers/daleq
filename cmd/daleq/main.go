@@ -66,8 +66,14 @@ const usage = `daleq — run long commands for agents without blocking them
       --ready-on RE       output regex that marks the job ready (keeps running). Without --timeout a server
                           runs until it is not needed: after an hour daleq asks the submitting session (KEEP or
                           STOP; daleq keep), and stops it 15 minutes after an unanswered question
+      --ready-http URL    ready when a GET of URL answers 2xx or 3xx (http://localhost:3000/health)
+      --ready-tcp HOST:PORT  ready when the port accepts a connection (localhost:5432)
+      --ready-cmd CMD     ready when CMD exits 0 (pg_isready); run by the job's shell in its directory, 10 s each try
+                          Ready probes are polled (every 0.25 s at first, slowing to 3 s) while the job runs, and
+                          make it a server like --ready-on; with several checks the first to pass counts.
+                          URL and HOST must be this machine unless config.json names the host (ready_hosts)
       --check-in SEC      ask whether the job is still needed every SEC of running (0 = never; default 3600 for
-                          a --ready-on job without --timeout, else 0)
+                          a --ready-on or ready probe job without --timeout, else 0)
       --lock NAME[:shared][:cluster]  named lock, repeatable (cluster: one holder across all machines)
       --env K=V           repeatable
       --needs CAP[>=VER]  capability on the machine, repeatable (e.g. go>=1.23, docker, xcode)
@@ -482,6 +488,9 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	checkIn := fs.Int("check-in", -1, "")
 	fs.StringVar(&r.FailOn, "fail-on", "", "")
 	fs.StringVar(&r.ReadyOn, "ready-on", "", "")
+	fs.StringVar(&r.ReadyHTTP, "ready-http", "", "")
+	fs.StringVar(&r.ReadyTCP, "ready-tcp", "", "")
+	fs.StringVar(&r.ReadyCmd, "ready-cmd", "", "")
 	fs.StringVar(&r.Cwd, "cwd", "", "")
 	fs.StringVar(&r.Label, "label", "", "")
 	fs.StringVar(&r.Task, "task", "", "")
@@ -645,6 +654,9 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	r.ShellFamily = shellFamily(r)
 	if applied.Task != "" && !*quieter {
 		fmt.Fprintf(stderr, "daleq: task %s: %s\n", applied.Task, r.Cmd)
+		if r.ReadyCmd != "" { // a command of the project's too: show it like the task's own
+			fmt.Fprintf(stderr, "daleq: task %s: ready_cmd: %s\n", applied.Task, r.ReadyCmd)
+		}
 	}
 	if len(applied.Env) > 0 && !*quieter {
 		note := "daleq: project env: " + strings.Join(applied.Env, ", ")
@@ -1243,6 +1255,9 @@ func printView(w io.Writer, v model.View, withTail bool) {
 	ts("submitted", &v.SubmittedAt)
 	ts("started", v.StartedAt)
 	ts("ready", v.ReadyAt)
+	if v.ReadyAt != nil && v.ReadyBy != "" {
+		fmt.Fprintf(w, "  ready by: %s\n", model.ReadyNote(v.ReadyBy))
+	}
 	ts("finished", v.FinishedAt)
 	if v.KillReason != "" {
 		fmt.Fprintf(w, "  reason: %s\n", v.KillReason)

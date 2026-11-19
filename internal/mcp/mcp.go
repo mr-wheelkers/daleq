@@ -51,7 +51,8 @@ than guessing commands. daleq_submit returns a job id at once; daleq_wait blocks
 the current state, so call it again while the state is queued/running. Pass cwd (your checkout) on every submit.
 Results survive your cooldowns: after a break, daleq_status/daleq_wait with the same id (or resubmit the same
 command: it attaches) instead of rerunning.
-Use kind=io for downloads, servers and polling; ready_on for servers ("listening on"); fail_on for fatal errors.
+Use kind=io for downloads, servers and polling; ready_on for servers ("listening on"), or a ready probe when the
+output says nothing reliable (ready_http, ready_tcp, ready_cmd); fail_on for fatal errors.
 For hands-on device work (screenshots, driving a simulator's UI), daleq_lease takes a slot of a pool (e.g. sim, ipad, watch)
 for you and gives its device id; every daleq call renews it, a quiet lease is handed to queued jobs and then ends,
 and daleq_release gives it back to be reset.`
@@ -286,7 +287,10 @@ func tools() []any {
 				"idle_timeout_sec": num("Kill after this long without output (default 600, 0 = off; not applied once ready)"),
 				"fail_on":          str("Regex on output that ends the job as failed (e.g. a fatal error line)"),
 				"ready_on":         str("Regex on output that marks the job ready but keeps it running (e.g. \"listening on\"). Without timeout_sec a server runs until it is no longer needed: after an hour daleq resumes your session to ask (answer KEEP or STOP, or call daleq_keep), and stops it 15 minutes after an unanswered question"),
-				"check_in_sec":     num("Ask whether the job is still needed every this many seconds of running; 0 = never (default 3600 for ready_on without timeout_sec, else never)"),
+				"ready_http":       str("Ready probe: daleq GETs this URL while the job runs and marks it ready on a 2xx or 3xx answer, e.g. \"http://localhost:3000/health\". Only this machine (localhost, 127.0.0.1, ::1) unless the user's config.json allows the host (ready_hosts). Ready probes make the job a server like ready_on; with several ready_* the first to pass counts, and the result's ready_by names it"),
+				"ready_tcp":        str("Ready probe: ready when HOST:PORT accepts a connection, e.g. \"localhost:5432\" (same host rule as ready_http)"),
+				"ready_cmd":        str("Ready probe: a shell command run again and again (same shell, cwd and env as cmd; 10 s per try, output dropped) until it exits 0, e.g. \"pg_isready -q\". Bash deny rules apply to it"),
+				"check_in_sec":     num("Ask whether the job is still needed every this many seconds of running; 0 = never (default 3600 for ready_on or a ready probe without timeout_sec, else never)"),
 				"locks": map[string]any{"type": "array", "description": "Named locks held while running",
 					"items": obj(map[string]any{"name": str("Lock name, e.g. repo/node_modules"),
 						"mode":  map[string]any{"type": "string", "enum": []string{"exclusive", "shared"}},
@@ -326,7 +330,7 @@ func tools() []any {
 			"name":        "daleq_wait",
 			"description": "Wait for a job to finish (or become ready), at most max_seconds (≤120, default 60). Returns its state; call again while it is queued or running.",
 			"inputSchema": obj(map[string]any{"ref": refProp, "max_seconds": num("At most 120 (default 60)"),
-				"until_ready": boolean("Also return when a ready_on job becomes ready")}, "ref"),
+				"until_ready": boolean("Also return when a job with ready_on or a ready probe becomes ready (ready_by says which check)")}, "ref"),
 		},
 		map[string]any{
 			"name":        "daleq_status",
@@ -400,6 +404,7 @@ type summary struct {
 	SubmittedAt    *time.Time              `json:"submitted_at,omitempty"` // only until it starts
 	StartedAt      *time.Time              `json:"started_at,omitempty"`
 	ReadyAt        *time.Time              `json:"ready_at,omitempty"`
+	ReadyBy        string                  `json:"ready_by,omitempty"` // the check that made it ready: ready_on, ready_http, ready_tcp, ready_cmd
 	FinishedAt     *time.Time              `json:"finished_at,omitempty"`
 	DurationSec    *float64                `json:"duration_sec,omitempty"`
 	LastOutputAt   *time.Time              `json:"last_output_at,omitempty"`
@@ -417,6 +422,7 @@ type summary struct {
 	After          []string                `json:"after,omitempty"`
 	Result         json.RawMessage         `json:"result,omitempty"`
 	Task           string                  `json:"task,omitempty"`            // submit: the .daleq.toml task it ran
+	ReadyCmd       string                  `json:"ready_cmd,omitempty"`       // submit of a task: the ready probe command it runs
 	ProjectEnv     []string                `json:"project_env,omitempty"`     // submit: variables set from .daleq.toml (names only)
 	ProjectNeeds   []string                `json:"project_needs,omitempty"`   // submit: tool requirements added from .daleq.toml
 	ProjectIgnored []string                `json:"project_ignored,omitempty"` // submit: .daleq.toml keys this daleq does not know, skipped
@@ -451,7 +457,7 @@ func sec(t *time.Time) *time.Time {
 
 func summarize(v model.View) summary {
 	s := summary{ID: v.ID, Key: v.Key, State: v.State, Attached: v.Attached, Position: v.Position, ExitCode: v.ExitCode,
-		KillReason: v.KillReason, StartedAt: sec(v.StartedAt), ReadyAt: sec(v.ReadyAt),
+		KillReason: v.KillReason, StartedAt: sec(v.StartedAt), ReadyAt: sec(v.ReadyAt), ReadyBy: v.ReadyBy,
 		FinishedAt: sec(v.FinishedAt), LastOutputAt: sec(v.LastOutputAt), LogSize: v.LogSize, LogDropped: v.LogDropped, Cmd: v.Request.Cmd, Cwd: v.Request.Cwd, Tail: v.Tail,
 		Phase: v.Phase, Progress: v.Progress, Slots: v.Slots, Result: v.Result, Waiting: v.Waiting, Node: v.Node,
 		Outputs: v.Outputs, After: v.Request.After}
@@ -576,7 +582,7 @@ func previousRun(cl client.Client, v model.View, force bool) string {
 	case force:
 		why = "force"
 	case !server.FinishedRunReusable(v.Request):
-		why = "a finished server (ready_on) or io job without outputs is never reused: it ran again"
+		why = "a finished server (ready_on or a ready probe) or io job without outputs is never reused: it ran again"
 	case v.Fingerprint == "":
 		why = "cwd is not a git tree, so its source can't be compared"
 	case prev.Fingerprint != v.Fingerprint:
@@ -720,6 +726,9 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		}
 		if r.Shell == "" && r.OS == "" && r.Node == "" && r.Plugin == "" {
 			r.ShellFamily = proc.SyntaxFamily(r.Cmd) // see model.Request.ShellFamily
+			if r.ShellFamily == "" {
+				r.ShellFamily = proc.SyntaxFamily(r.ReadyCmd) // the ready probe's command runs under the same shell
+			}
 		}
 		if r.Session == "" {
 			r.Session = client.SessionID()
@@ -730,7 +739,7 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		}
 		v := *res.Job
 		if a.WaitSec > 0 && !v.State.Terminal() {
-			w, err := cl.Call(server.Request{Op: server.OpWait, Ref: v.ID, MaxWaitSec: bounded(a.WaitSec, 0), UntilReady: r.ReadyOn != ""})
+			w, err := cl.Call(server.Request{Op: server.OpWait, Ref: v.ID, MaxWaitSec: bounded(a.WaitSec, 0), UntilReady: r.HasReadyCheck()})
 			if err != nil {
 				return "", err
 			}
@@ -743,6 +752,9 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 			s.ProjectNeeds = applied.Needs
 			s.ProjectIgnored = applied.Ignored
 			s.Task = applied.Task
+			if applied.Task != "" {
+				s.ReadyCmd = r.ReadyCmd
+			}
 			if !v.Attached && a.TimeoutSec > 0 && v.Request.TimeoutSec != a.TimeoutSec {
 				s.Adjusted = append(s.Adjusted, fmt.Sprintf("timeout_sec %d is over the daemon's cap: the job runs with %d", a.TimeoutSec, v.Request.TimeoutSec))
 			}

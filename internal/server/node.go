@@ -304,7 +304,7 @@ func (d *Daemon) applyReportLocked(j *model.Job, r NodeReport, now time.Time) {
 				state = model.Cancelled
 			}
 			if st.ReadyAt != nil && j.ReadyAt == nil {
-				j.ReadyAt = st.ReadyAt
+				j.ReadyAt, j.ReadyBy = st.ReadyAt, st.ReadyBy
 			}
 			// A job that ended while the coordinator was away keeps the node's end time, not the time the
 			// coordinator heard of it; a node clock off past the job's start or into the future is not trusted.
@@ -317,8 +317,8 @@ func (d *Daemon) applyReportLocked(j *model.Job, r NodeReport, now time.Time) {
 			return
 		}
 		if st.State == model.Ready && j.State != model.Ready {
-			j.State, j.ReadyAt = model.Ready, st.ReadyAt
-			j.AddEvent(now, "ready (ready_on matched)")
+			j.State, j.ReadyAt, j.ReadyBy = model.Ready, st.ReadyAt, st.ReadyBy
+			j.AddEvent(now, "ready (%s)", model.ReadyNote(st.ReadyBy))
 			d.saveLocked(j)
 			d.notifyLocked()
 		}

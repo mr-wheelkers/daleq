@@ -21,6 +21,7 @@ import (
 
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/plugin"
+	"github.com/mr-wheelkers/daleq/internal/probe"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/voice"
@@ -37,6 +38,13 @@ type Spec struct {
 	FailOn         string            `json:"fail_on,omitempty"`
 	ReadyOn        string            `json:"ready_on,omitempty"`
 	OkExit         []int             `json:"ok_exit,omitempty"` // exit codes besides 0 that mean success
+
+	// Ready probes (see ready.go). ReadyHosts are the hosts besides this machine that the HTTP and TCP probes may
+	// reach, from the daemon's config.
+	ReadyHTTP  string   `json:"ready_http,omitempty"`
+	ReadyTCP   string   `json:"ready_tcp,omitempty"`
+	ReadyCmd   string   `json:"ready_cmd,omitempty"`
+	ReadyHosts []string `json:"ready_hosts,omitempty"`
 
 	// A plugin job runs Plugin's Run (or, with Heal set, its Heal on that slot) instead of Cmd.
 	Plugin string          `json:"plugin,omitempty"`
@@ -57,6 +65,7 @@ type Options struct {
 	KillGrace    time.Duration // SIGTERM → SIGKILL
 	StatusEvery  time.Duration // how often last_output_at is persisted
 	DrainTimeout time.Duration // how long to wait for output after the command exits (grandchildren may hold it)
+	Probe        probe.Options // how often ready probes are tried; zero = probe.DefaultOptions
 }
 
 // DefaultOptions for real runs.
@@ -231,6 +240,7 @@ type watch struct {
 	Quiet   bool              // output is not written to the job's log
 	OnLine  func(line string) // sees each output line as it arrives (plugins counting progress)
 	Cmd     string            // the shell command, for the hint when an idle kill follows silence
+	Probes  []probe.Check     // ready probes polled while the command runs; the first to pass marks it ready
 }
 
 // stepResult is how a step ended.
@@ -326,6 +336,7 @@ func (s *session) exec(cmd *exec.Cmd, w watch) stepResult {
 	}()
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
+	probes := startProbes(w.Probes, s.opt.Probe)
 
 	deadline := began.Add(w.Timeout)
 	ticker := time.NewTicker(s.opt.Tick)
@@ -341,15 +352,29 @@ func (s *session) exec(cmd *exec.Cmd, w watch) stepResult {
 			return
 		}
 		res.Outcome, res.Reason = state, why
+		probes.halt() // the job is ending: it cannot become ready any more
 		s.note(voice.Say("%s; stopping process group %d", "%s. PROCESS GROUP %d WILL BE TERMINATED."), why, pid)
 		proc.Terminate(pid)
 		killAt = time.Now().Add(s.opt.KillGrace)
+	}
+	markReady := func(now time.Time, by string) {
+		ready = true
+		probes.halt() // ready is ready: whichever check came first, the others stop
+		if s.st.ReadyAt == nil {
+			s.st.ReadyAt, s.st.ReadyBy, s.st.State = ptrTime(now.UTC()), by, model.Ready
+			s.writeStatus()
+		}
 	}
 loop:
 	for {
 		select {
 		case waitErr = <-exited:
 			break loop
+		case by := <-probes.ready:
+			if !ready && res.Outcome == "" {
+				s.note("ready: %s (%s)", model.ReadyNote(by), probes.target(by))
+				markReady(time.Now(), by)
+			}
 		case now := <-ticker.C:
 			s.mu.Lock()
 			lo, failHit, readyHit, anything := s.lastOutput, m.failHit, m.readyHit, wrote
@@ -364,11 +389,7 @@ loop:
 				stop(model.TimedOut, fmt.Sprintf("timed out after %s", w.Timeout))
 			}
 			if readyHit && !ready {
-				ready = true
-				if s.st.ReadyAt == nil {
-					s.st.ReadyAt, s.st.State = ptrTime(now.UTC()), model.Ready
-					s.writeStatus()
-				}
+				markReady(now, model.ByReadyOn)
 			}
 			if w.Idle > 0 && !ready && now.Sub(lo) >= w.Idle { // a ready server may go quiet
 				why := fmt.Sprintf("no output for %s", w.Idle)
@@ -387,6 +408,8 @@ loop:
 			}
 		}
 	}
+	// No probe outlives the command: this returns once the attempt under way, if any, has been stopped.
+	lastProbe := probes.wait()
 	// The command is gone; whatever it started may still hold the pipe.
 	select {
 	case <-readDone:
@@ -401,6 +424,11 @@ loop:
 	}
 	if proc.GroupAlive(pid) { // leftovers of a finished command are not allowed to linger
 		proc.Kill(pid)
+	}
+	for _, c := range w.Probes {
+		if why := lastProbe[c.Name]; why != "" && !ready {
+			s.note("%s (%s) was never ready: %s", c.Name, c.Target, why)
+		}
 	}
 	s.mu.Lock()
 	res.FailHit = m.failHit
@@ -464,6 +492,11 @@ func Run(paths store.Paths, id string, opt Options) error {
 	w.Timeout = time.Duration(spec.TimeoutSec) * time.Second
 	w.Idle = time.Duration(spec.IdleTimeoutSec) * time.Second
 	w.Cmd = spec.Cmd
+	if spec.Plugin == "" {
+		if w.Probes, err = readyProbes(spec); err != nil {
+			return fail(err)
+		}
+	}
 	if s.log, err = store.OpenLog(paths, id, spec.LogCapBytes); err != nil {
 		return fail(fmt.Errorf("open log: %w", err))
 	}

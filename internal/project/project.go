@@ -18,6 +18,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/capability"
 	"github.com/mr-wheelkers/daleq/internal/fingerprint"
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/probe"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/tomlite"
 )
@@ -58,6 +59,11 @@ type Task struct {
 	Resources   []string `json:"resources,omitempty"` // pool slots the task needs: "watch", "sim:2"
 	Outputs     []string `json:"outputs,omitempty"`
 	ReuseOn     []string `json:"reuse_on,omitempty"` // globs of the files its result depends on (default: the whole tree)
+
+	// Ready probes, beside ReadyOn: see model.Request.
+	ReadyHTTP string `json:"ready_http,omitempty"`
+	ReadyTCP  string `json:"ready_tcp,omitempty"`
+	ReadyCmd  string `json:"ready_cmd,omitempty"`
 
 	env   map[string]variable
 	local bool // something in it came from the machine's own file
@@ -181,6 +187,15 @@ func Apply(r *model.Request) (Applied, error) {
 		if r.ReadyOn == "" {
 			r.ReadyOn = t.ReadyOn
 		}
+		if r.ReadyHTTP == "" {
+			r.ReadyHTTP = t.ReadyHTTP
+		}
+		if r.ReadyTCP == "" {
+			r.ReadyTCP = t.ReadyTCP
+		}
+		if r.ReadyCmd == "" {
+			r.ReadyCmd = t.ReadyCmd
+		}
 		if len(r.Outputs) == 0 {
 			r.Outputs = t.Outputs
 		}
@@ -244,7 +259,7 @@ func Apply(r *model.Request) (Applied, error) {
 	if r.Weight == 0 {
 		r.Weight = cfg.weight
 	}
-	if r.TimeoutSec == 0 && (r.ReadyOn == "" || r.CheckInSec != nil) {
+	if r.TimeoutSec == 0 && (!r.HasReadyCheck() || r.CheckInSec != nil) {
 		// Not for a server: without a timeout of its own it runs while it is needed (daleq asks; see check-ins).
 		r.TimeoutSec = cfg.timeout
 	}
@@ -685,6 +700,19 @@ func (c *config) setTask(rest string, v tomlite.Value, root, main string, local 
 				t.ReadyOn = s
 			}
 		}
+	case "ready_http", "ready_tcp":
+		// Only the form is checked here; which hosts a probe may reach is the daemon's decision at submit.
+		var s string
+		if s, err = str(); err == nil && field == "ready_http" {
+			t.ReadyHTTP, err = s, probe.Validate(s, "", []string{probe.AnyHost})
+		} else if err == nil {
+			t.ReadyTCP, err = s, probe.Validate("", s, []string{probe.AnyHost})
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %v", key, err)
+		}
+	case "ready_cmd":
+		t.ReadyCmd, err = str()
 	case "needs":
 		var l []string
 		if l, err = list(); err == nil {
@@ -717,7 +745,7 @@ func (c *config) setTask(rest string, v tomlite.Value, root, main string, local 
 		}
 	default:
 		return fmt.Errorf("%w %s (a task has cmd, dir, description, kind, weight, timeout, idle_timeout, "+
-			"fail_on, ready_on, needs, locks, resources, outputs, reuse_on and [tasks.%s.env])", errUnknown, key, name)
+			"fail_on, ready_on, ready_http, ready_tcp, ready_cmd, needs, locks, resources, outputs, reuse_on and [tasks.%s.env])", errUnknown, key, name)
 	}
 	return err
 }
