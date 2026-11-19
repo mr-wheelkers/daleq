@@ -36,6 +36,20 @@ Bash `run_in_background` for them either. A hook turns most of these away (in Ba
    by offset or grep.
 4. `daleq_cancel {"ref": id}` stops the whole process tree.
 
+**Job events come to you.** With the daleq plugin, a monitor (`daleq watch`) runs beside the session and tells
+you when a job you are not waiting for ends, or its `ready_on` matches. A line like this arrives on its own while
+you work:
+
+    daleq job 20261119-101502-ab12 (unit tests) failed (exit 1, 42s). Check daleq_status 20261119-101502-ab12.
+
+So after `daleq_submit` you can go on with other work instead of calling `daleq_wait` again and again; when the
+line comes, read the result with `daleq_status` (and `daleq_logs`). Give each job a `label`: the line names it by
+that. No line comes for a result a wait call already gave you, nor for anything from before the session started.
+A line can be about a job another session, or the user, started in this checkout: leave those alone.
+`daleq_wait` is the fallback and always works. The monitor is not there in `-p` runs, without the plugin, or
+where Claude Code has no Monitor tool; lines can be late or dropped, and after `/clear` you may get none for jobs
+running outside this checkout. When you need a result to go on and no line has come, call `daleq_wait`.
+
 States: `queued`, `running`, `ready` (ready_on matched or a ready probe passed, still running; `ready_by` says which), `succeeded`, `failed`, `timed_out`,
 `idle_killed` (no output for idle_timeout), `cancelled`, `orphaned` (its supervisor died; rerun).
 

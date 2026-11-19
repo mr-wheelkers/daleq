@@ -128,6 +128,16 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq top [--once] [--every SEC] [--recent N]
                                      live panel: nodes, running and queued jobs, pools, recent outcomes
                                      (Ctrl-C quits; one frame when stdout is not a terminal)
+  daleq watch [--scope auto|session|dir|all] [--session ID] [--cwd DIR] [--every SEC] [--waited] [-v]
+                                     print one line per job event until stopped: a job ended (state, exit code,
+                                     the watchdog's reason) or its --ready-on matched. auto: the jobs of this
+                                     Claude Code session (--session, else CLAUDE_CODE_SESSION_ID) and the jobs
+                                     submitted in this checkout (--cwd, else the working directory); session or
+                                     dir: only those; all: every job. Nothing from before it started, and no
+                                     result a wait call already returned (--waited: those too). Asks the daemon
+                                     every 2 s (--every), never starts it, and keeps asking while it is away.
+                                     -v: say on stderr what is in scope. The plugin runs it as a monitor: each
+                                     line reaches the live Claude Code session (DALEQ_WATCH=off: it reports nothing)
   daleq node [--id ID]               run a node as its own process (for a daemon with no_local_node)
   daleq prune                        remove finished jobs older than retain_days
   daleq doctor                       check the install, the daemon and the Claude Code hook
@@ -239,6 +249,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		code, err = clusterCmd(paths, args[1:], stdout, stderr)
 	case "top":
 		code, err = topCmd(cl, args[1:], stdout)
+	case "watch":
+		code, err = watchCmd(cl, args[1:], stdout, stderr)
 	case "node":
 		code, err = nodeCmd(paths, args[1:], stderr)
 	case "prune":

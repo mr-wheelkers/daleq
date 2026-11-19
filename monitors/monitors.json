@@ -1,0 +1,8 @@
+[
+  {
+    "name": "daleq-jobs",
+    "command": "daleq watch",
+    "description": "daleq jobs that ended (state, exit code, watchdog reason) or became ready",
+    "when": "always"
+  }
+]
