@@ -24,6 +24,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/fingerprint"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/plugin"
+	"github.com/mr-wheelkers/daleq/internal/probe"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
@@ -60,6 +61,9 @@ type Config struct {
 	// "off" never. KeepAwakeMaxHours caps one unbroken hold (default 12).
 	KeepAwake         string `json:"keep_awake,omitempty"`
 	KeepAwakeMaxHours int    `json:"keep_awake_max_hours,omitempty"`
+	// ReadyHosts are the hosts besides this machine that jobs' ready_http and ready_tcp probes may reach ("*" = any).
+	// Default none: a job description must not make daleq probe the network.
+	ReadyHosts []string `json:"ready_hosts,omitempty"`
 }
 
 func (c Config) withDefaults() Config {
@@ -145,6 +149,9 @@ type Daemon struct {
 	// agent's full detection, which runs every 30 minutes.
 	fresh       map[string]freshTool
 	detectCache map[detectKey]freshTool
+
+	// handedTo is, per job, the state a wait call last returned to its caller (handed.go).
+	handedTo map[string]model.State
 }
 
 // freshTool is one tool as a submit-time detection found it.
@@ -330,7 +337,7 @@ func (d *Daemon) normalize(r model.Request) (model.Request, error) {
 		v := 0
 		r.CheckInSec = &v
 	}
-	if r.ReadyOn != "" && r.TimeoutSec <= 0 && r.CheckInSec == nil {
+	if r.HasReadyCheck() && r.TimeoutSec <= 0 && r.CheckInSec == nil {
 		// A server: it is needed as long as someone uses it, which a wall clock cannot know. It runs until it is
 		// no longer wanted (asked every hour), up to the daemon's longest timeout.
 		v := model.DefaultCheckInSec
@@ -358,6 +365,12 @@ func (d *Daemon) normalize(r model.Request) (model.Request, error) {
 				return r, fmt.Errorf("bad regex %q: %v", re, err)
 			}
 		}
+	}
+	if err := fingerprint.CheckGlobs(r.ReuseOn); err != nil {
+		return r, err
+	}
+	if err := probe.Validate(r.ReadyHTTP, r.ReadyTCP, d.Config.ReadyHosts); err != nil {
+		return r, err
 	}
 	for i := range r.Locks {
 		if r.Locks[i].Name == "" {
@@ -440,7 +453,7 @@ func newID(at time.Time) string {
 // leaves its result behind; a server (ready_on), a VM or a poll (io without declared outputs) is worth only its
 // running process or its answer now, so resubmitting one after it ended runs it again.
 func FinishedRunReusable(r model.Request) bool {
-	return r.ReadyOn == "" && (r.Kind != model.IO || len(r.Outputs) > 0)
+	return !r.HasReadyCheck() && (r.Kind != model.IO || len(r.Outputs) > 0)
 }
 
 func (d *Daemon) Submit(r model.Request) (model.View, error) {
@@ -455,7 +468,7 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	}
 	fp := r.SourceFingerprint
 	if !r.Prepared {
-		fp = fingerprint.OfCommand(r.Cwd, r.Cmd, r.Outputs) // outside the lock: it runs git
+		fp, r.ReuseFallback = fingerprint.Scoped(r.Cwd, r.Cmd, r.Outputs, r.ReuseOn) // outside the lock: it runs git
 	}
 	var detected map[string]string
 	var present map[string]bool
@@ -550,6 +563,10 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 			v.Attached = true
 			// Joined a run that started from another source tree: it does not test the caller's changes.
 			v.SourceChanged = match.State.Active() && fp != "" && match.Fingerprint != "" && match.Fingerprint != fp
+			if !match.State.Active() {
+				// The key that matched is this submit's: what it covered, and why its reuse_on fell back if it did.
+				v.Request.ReuseOn, v.Request.ReuseFallback = r.ReuseOn, r.ReuseFallback
+			}
 			return v, nil
 		}
 	}
@@ -557,6 +574,9 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	j := &model.Job{Schema: model.SchemaVersion, ID: newID(now), Seq: d.seq, Key: key, Fingerprint: fp, Request: r,
 		State: model.Queued, SubmittedAt: now.UTC()}
 	j.AddEvent(now, "submitted (%s, weight %d, priority %d)", r.Kind, r.Weight, r.Priority)
+	if r.ReuseFallback != "" {
+		j.AddEvent(now, "%s", r.ReuseFallback)
+	}
 	for name, v := range detected { // what it will run with here, looked up in its own PATH (a remote node replaces them)
 		if v != "" {
 			if j.Tools == nil {
@@ -612,6 +632,7 @@ func (d *Daemon) startLocked(j *model.Job, node string, now time.Time) {
 	r := j.Request
 	spec := supervisor.Spec{Cmd: r.Cmd, Cwd: r.Cwd, Env: r.Env, TimeoutSec: r.TimeoutSec, IdleTimeoutSec: *r.IdleTimeoutSec,
 		FailOn: r.FailOn, ReadyOn: r.ReadyOn, OkExit: r.OkExit, Path: r.Path, Plugin: r.Plugin, Args: r.Args, Shell: r.Shell}
+	spec.ReadyHTTP, spec.ReadyTCP, spec.ReadyCmd, spec.ReadyHosts = r.ReadyHTTP, r.ReadyTCP, r.ReadyCmd, d.Config.ReadyHosts
 	if d.Config.MaxLogMB > 0 {
 		spec.LogCapBytes = int64(d.Config.MaxLogMB) << 20
 	}
@@ -777,6 +798,7 @@ func (d *Daemon) viewLocked(j *model.Job) model.View {
 	if j.State.Terminal() {
 		v.Tail = d.Paths.TailLines(j.ID, 30)
 	}
+	v.Handed = d.handedTo[j.ID]
 	return v
 }
 
@@ -850,6 +872,7 @@ func (d *Daemon) Wait(ref string, maxWait time.Duration, untilReady bool) (model
 			return model.View{}, err
 		}
 		if j.State.Terminal() || (untilReady && j.State == model.Ready) {
+			d.handLocked(j)
 			v := d.viewLocked(j)
 			d.mu.Unlock()
 			return v, nil
@@ -860,7 +883,7 @@ func (d *Daemon) Wait(ref string, maxWait time.Duration, untilReady bool) (model
 		select {
 		case <-ch:
 		case <-timer.C:
-			return d.Status(ref)
+			return d.handed(ref)
 		}
 	}
 }
@@ -873,10 +896,20 @@ type LogChunk struct {
 	Size       int64       `json:"size"`
 	EOF        bool        `json:"eof"` // the job is finished and everything has been read
 	State      model.State `json:"state"`
+	// With a time window: how the daemon read it. EOF then also means the window has ended and is read through.
+	Window *LogWindow `json:"window,omitempty"`
 }
 
 // Logs reads output: from offset (up to maxBytes), or the last tailLines lines when tailLines > 0.
 func (d *Daemon) Logs(ref string, offset, maxBytes int64, tailLines int) (LogChunk, error) {
+	return d.LogsIn(ref, offset, maxBytes, tailLines, LogOptions{})
+}
+
+// LogsIn is Logs of the output written in a time window.
+func (d *Daemon) LogsIn(ref string, offset, maxBytes int64, tailLines int, o LogOptions) (LogChunk, error) {
+	if o.Before != 0 || o.After != 0 {
+		return LogChunk{}, fmt.Errorf("%w: context is the lines around a grep match: pass grep too", ErrBadRequest)
+	}
 	j, err := d.Resolve(ref)
 	if err != nil {
 		return LogChunk{}, err
@@ -885,13 +918,35 @@ func (d *Daemon) Logs(ref string, offset, maxBytes int64, tailLines int) (LogChu
 	state := j.State
 	d.mu.Unlock()
 	size := d.Paths.LogSize(j.ID)
+	win, err := d.logWindow(j, o, size)
+	if err != nil {
+		return LogChunk{}, err
+	}
+	if maxBytes <= 0 || maxBytes > 1<<20 {
+		maxBytes = 64 * 1024
+	}
+	if win != nil {
+		done := state.Terminal() || win.closed
+		if tailLines > 0 {
+			text := d.Paths.TailLinesIn(j.ID, tailLines, win.From, win.To)
+			return LogChunk{Text: text, Offset: win.To - int64(len(text)), NextOffset: win.To, Size: size,
+				EOF: done, State: state, Window: win}, nil
+		}
+		offset = min(max(offset, win.From), win.To)
+		c := LogChunk{Offset: offset, NextOffset: offset, Size: size, EOF: done, State: state, Window: win}
+		if offset < win.To {
+			data, next, err := d.Paths.ReadLog(j.ID, offset, min(maxBytes, win.To-offset))
+			if err != nil {
+				return LogChunk{}, err
+			}
+			c.Text, c.NextOffset, c.EOF = string(data), next, done && next >= win.To
+		}
+		return c, nil
+	}
 	if tailLines > 0 {
 		text := d.Paths.TailLines(j.ID, tailLines)
 		return LogChunk{Text: text, Offset: size - int64(len(text)), NextOffset: size, Size: size,
 			EOF: state.Terminal(), State: state}, nil
-	}
-	if maxBytes <= 0 || maxBytes > 1<<20 {
-		maxBytes = 64 * 1024
 	}
 	data, next, err := d.Paths.ReadLog(j.ID, offset, maxBytes)
 	if err != nil {
@@ -911,6 +966,7 @@ func (d *Daemon) Prune() []string {
 		if j.State.Terminal() && j.FinishedAt != nil && j.FinishedAt.Before(cutoff) {
 			if err := os.RemoveAll(d.Paths.JobDir(id)); err == nil {
 				delete(d.jobs, id)
+				delete(d.handedTo, id)
 				removed = append(removed, id)
 			}
 		}

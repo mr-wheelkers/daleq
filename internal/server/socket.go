@@ -55,6 +55,10 @@ type Request struct {
 	MaxBytes   int64          `json:"max_bytes,omitempty"`
 	TailLines  int            `json:"tail_lines,omitempty"`
 	Grep       string         `json:"grep,omitempty"` // logs: only the lines matching this regexp (RE2)
+	Since      string         `json:"since,omitempty"`
+	Until      string         `json:"until,omitempty"`
+	CtxBefore  int            `json:"context_before,omitempty"`
+	CtxAfter   int            `json:"context_after,omitempty"`
 	Limit      int            `json:"limit,omitempty"`
 	All        bool           `json:"all,omitempty"`
 	Sync       *SyncRequest   `json:"sync,omitempty"`
@@ -153,15 +157,16 @@ func (d *Daemon) Handle(req Request) Response {
 		res.Jobs = d.List(limit, req.All)
 		return res
 	case OpLogs:
+		opt := LogOptions{Since: req.Since, Until: req.Until, Before: req.CtxBefore, After: req.CtxAfter}
 		if req.Grep != "" {
-			g, err := d.GrepLogs(req.Ref, req.Grep, req.Offset, req.MaxBytes)
+			g, err := d.GrepLogsIn(req.Ref, req.Grep, req.Offset, req.MaxBytes, opt)
 			if err != nil {
 				return fail(err)
 			}
 			res.Grep = &g
 			return res
 		}
-		c, err := d.Logs(req.Ref, req.Offset, req.MaxBytes, req.TailLines)
+		c, err := d.LogsIn(req.Ref, req.Offset, req.MaxBytes, req.TailLines, opt)
 		if err != nil {
 			return fail(err)
 		}

@@ -12,6 +12,10 @@ clock, and keeps every job's output and outcome on disk, so a rate-limit pause o
 **Do not** run these directly in Bash: anything that may take more than a minute, never ends on its own (dev
 servers, watchers, `tail -f`), or waits for something (`sleep`, `while/until` loops, `gh run watch`). Do not use
 Bash `run_in_background` for them either. A hook turns most of these away (in Bash and PowerShell) and points here.
+A plain dev server or watcher command (`npm run dev`, `vite`, `tsc --watch`) it may instead start as a daleq job
+for you (the user may be asked first): the result then begins with the job's id and state, and a note next to it
+says so. Follow that job with `daleq logs ID` or `daleq wait ID --until-ready`, and `daleq cancel ID` when you are
+done with it.
 
 ## With the MCP tools (preferred)
 
@@ -28,10 +32,30 @@ Bash `run_in_background` for them either. A hook turns most of these away (in Ba
    notes are left out), each as `OFFSET: line`.
    `daleq_logs {"ref": id, "tail_lines": 200}` or `{"offset": N}` (continue from `next_offset`) for more.
    `{"grep": "FAIL|panic|error:"}` returns only the matching lines, each as `OFFSET: line`, to find a failure
-   far above the tail; then read around it with `{"offset": OFFSET}`.
+   far above the tail; then read around it with `{"offset": OFFSET}`, or add `"context": 5` to get the 5 lines
+   before and after each match in the same call (`OFFSET- line`; `--` between groups; `context_before` and
+   `context_after` for one side only).
+   `{"since": "2m"}` reads only what was written in the last 2 minutes; `since`/`until` also take `"+90s"`
+   (after the job started), `"12:03"` and RFC 3339 times, and combine with `tail_lines`, `offset` and `grep`.
+   The result's `window` shows the times it used. A job run by an older daleq has no times and says so: read it
+   by offset or grep.
 4. `daleq_cancel {"ref": id}` stops the whole process tree.
 
-States: `queued`, `running`, `ready` (ready_on matched, still running), `succeeded`, `failed`, `timed_out`,
+**Job events come to you.** With the daleq plugin, a monitor (`daleq watch`) runs beside the session and tells
+you when a job you are not waiting for ends or becomes ready (`ready_on` matched, or a ready probe passed). A line
+like this arrives on its own while you work:
+
+    daleq job 20261119-101502-ab12 (unit tests) failed (exit 1, 42s). Check daleq_status 20261119-101502-ab12.
+
+So after `daleq_submit` you can go on with other work instead of calling `daleq_wait` again and again; when the
+line comes, read the result with `daleq_status` (and `daleq_logs`). Give each job a `label`: the line names it by
+that. No line comes for a result a wait call already gave you, nor for anything from before the session started.
+A line can be about a job another session, or the user, started in this checkout: leave those alone.
+`daleq_wait` is the fallback and always works. The monitor is not there in `claude -p` runs, without the plugin, or
+where Claude Code has no Monitor tool; lines can be late or dropped, and after `/clear` you may get none for jobs
+running outside this checkout. When you need a result to go on and no line has come, call `daleq_wait`.
+
+States: `queued`, `running`, `ready` (ready_on matched or a ready probe passed, still running; `ready_by` says which), `succeeded`, `failed`, `timed_out`,
 `idle_killed` (no output for idle_timeout), `cancelled`, `orphaned` (its supervisor died; rerun).
 
 Pipelines run with pipefail: `cmd | tail -30` fails when `cmd` does. You rarely need the pipe: the result has
@@ -50,7 +74,8 @@ tool's ignore option.
 | --- | --- |
 | build / test suite | `kind: cpu`, `weight` 2–4 for heavy builds, 1 for lint/unit tests |
 | download, install, API polling | `kind: io` |
-| dev server, emulator, anything you use while it runs | `kind: io`, `ready_on: "listening on|ready in"`, then `daleq_wait` with `until_ready: true`; `daleq_cancel` when done. The wall clock (`timeout_sec`, default 1800) stops it even when ready (`stops_at` in the result): pass up to `timeout_sec: 21600` for a server you need longer |
+| dev server, emulator, anything you use while it runs | `kind: io`, `ready_on: "listening on|ready in"`, then `daleq_wait` with `until_ready: true`; `daleq_cancel` when done. Without `timeout_sec` it runs until it is not needed (daleq asks after an hour, below); with one (up to `timeout_sec: 21600`) the wall clock stops it even when ready. `stops_at` in the result says when |
+| server that logs nothing reliable, or logs "listening" before it answers | a ready probe instead of, or beside, `ready_on` (the first to pass counts; `ready_by` in the result names it): `ready_http: "http://localhost:3000/health"` (2xx/3xx), `ready_tcp: "localhost:5432"`, or `ready_cmd: "pg_isready -q"` (exit 0; same shell, cwd and env as `cmd`). HTTP and TCP probes reach only this machine; for another host use `ready_cmd` |
 | fail fast on a known fatal line | `fail_on: "FATAL|npm ERR!|error: linker"` |
 | long build or suite (over 30 min) | `timeout_sec` up to 21600; a larger value is lowered to that (`adjusted` in the result says so) |
 | legitimately silent for long (big link step, model download without progress) | `idle_timeout_sec: 1800` (0 = off) |
@@ -81,11 +106,18 @@ to that job (`"attached": true`) instead of running it again. A running job is a
 the source since it started; then `next` says the run does not test your changes: `daleq_cancel` it and submit
 again when you need them tested. A `key` you choose applies within `cwd`: another repository or worktree with the
 same key gets its own job. Or `daleq_list` and `daleq_status` by id. Pass
-`force: true` to rerun a success on purpose. Failed jobs always rerun, and so do finished servers (`ready_on`)
+`force: true` to rerun a success on purpose. Failed jobs always rerun, and so do finished servers (`ready_on` or a ready probe)
 and `io` jobs without outputs: only a running one is attached to. The fingerprint covers the git tree and the
 files the command names, even gitignored ones; an input it can't see (read by a script, or under a directory you
 named) needs `force`. From the shell, a reused result prints `REUSED: …`. When a submit runs the command again, the
 result's `previous` names the last run and why it was not reused (`the source changed since`, a failure, …).
+
+`reuse_on` (CLI `--reuse-on GLOB`, or `reuse_on` in a task) narrows the fingerprint to the files matching globs
+relative to `cwd`, e.g. `["**/*.go", "go.mod", "go.sum"]`: a README edit or an unrelated commit then reuses the
+result. Pass it only when you know every file the command reads; a fixture or config the globs miss gives a stale
+result. A result's `reuse_on` (or `REUSED: … files matching …`) names the globs its key covered, also when the task
+set them: if your change is outside them, the command did not test it, so submit with `force: true`. A glob that
+matches no file falls back to the whole tree and `reuse_fallback` says why.
 
 ## Project settings
 
@@ -99,6 +131,16 @@ the command (`$TOOL_BIN …`), or pass the variable with the job's `env`; don't 
 around it, that file is the user's. `project_env_overrides` lists project variables that replace one the job would
 have inherited.
 
+## Test guard
+
+A project can turn on a guard in the same hook (`[guard] tests = true` in `.daleq.toml`). There you may add new
+test files, and rework the ones your branch added, but not change, skip, move or delete the tests, snapshots and
+golden files that were already there, and not lower coverage thresholds, with Edit, Write or a shell command. When
+the guard blocks you: do not look for another way (a script, `sed -i`, a copy of the file, a special case in the
+code so the test passes). If the existing test is wrong or contradicts the task, stop and tell the user which test,
+what you would change and why. Only the user can put tests in scope, by starting the session with
+`DALEQ_GUARD_TESTS=off`; do not set that variable, edit `[guard]` or Claude Code's settings to get past it.
+
 ## Keeping the machine awake
 
 daleq keeps the machine from idle-sleeping while builds and tests are queued or running, on its own. Servers and
@@ -107,10 +149,20 @@ daleq keeps the machine from idle-sleeping while builds and tests are queued or 
 
 **Tasks.** When the project defines tasks (`daleq_tasks`, or `daleq tasks`), run them by name instead of guessing
 the command: `daleq_submit {"task": "test", "task_args": "-run TestFoo"}`, or `daleq run test -- -run TestFoo`. A
-task brings its own directory, timeout, weight, `fail_on`/`ready_on`, env and needs. `[requires]` (e.g.
+task brings its own directory, timeout, weight, `fail_on`/`ready_on`/ready probes, env and needs. `[requires]` (e.g.
 `go = ">=1.23"`) holds for every task and for commands that run that tool; a missing or too old tool fails the job at
 once with what to install (`project_needs` names what it added). A success is reused only while the tools it ran with
 keep their versions: after an upgrade, `previous` says `tools changed since: go 1.23.1 → 1.23.2`.
+
+**Verify gate.** A project with `[verify] tasks = ["test"]` in `.daleq.toml` checks those tasks when you stop. If one
+does not pass you are sent back with its job id and first failure lines (`daleq_logs` has the rest): fix the cause,
+never the test, and finish again. A failed job stands while the tree is unchanged (with `reuse_on` in the task:
+while the files matching its globs are); `daleq run NAME` runs it again.
+`never run here` means run the task once yourself (`daleq run NAME`, or `daleq_submit {"task": NAME}`): the hook
+only reruns what was run on purpose. If a task cannot pass for a reason outside your work (a missing tool or
+secret, a failure that was there before), tell the user why and end your reply with the line
+`daleq-verify: impossible TASK: REASON`. The user is shown it; it is not for a failure you caused. Do not turn
+the gate off yourself (`[verify]`, `.daleq.local.toml`, `DALEQ_HOOK`): that is the user's decision.
 
 ## On Windows
 
@@ -140,6 +192,16 @@ daleq does not paper over cmd.exe and PowerShell; write commands for the shell t
 - **Calling `daleq.exe` from Windows PowerShell 5.1**: it does not escape `"` inside arguments, so
   `daleq submit -- 'Write-Output ("a")'` arrives broken. Use the MCP tools, or call daleq from Git Bash.
 
+## Kept outputs, and servers without a timeout
+
+- `outputs: ["build/app"]` on a submit keeps those paths or globs (relative to `cwd`) when the job succeeds. A
+  later job takes them with `inputs: [{"job": id, "name": "build/app"}]` and waits for that job; `after: [id]` only
+  orders. `daleq_fetch {"ref": id, "dest": "<absolute directory>"}` unpacks a finished job's outputs, wherever it
+  ran.
+- A `ready_on` or ready probe job submitted without `timeout_sec` runs until it is not needed: after an hour daleq asks you
+  whether it is. Answer KEEP or STOP, or call `daleq_keep {"ref": id}`; 15 minutes after an unanswered question it
+  is stopped.
+
 ## From the shell (no MCP)
 
 Jobs run in the daemon's environment, not your shell's: `export X=1 && daleq submit -- script.sh` runs the
@@ -151,7 +213,7 @@ submit prints a note naming exported variables the job won't get. `--ok-exit 77`
 daleq submit --wait -q -- npm test       # foreground; hands back after 9 min max; -q = state + last lines
 daleq submit --wait -qq -- make build    # -qq: the state line (+ the test summary, e.g. "total: 12") on success, the last lines on failure; --summary RE for your own
 daleq wait ID                            # exit 6 = still running: run it again
-daleq logs ID --tail 100
+daleq logs ID --tail 100                 # --grep RE -C 3: matches with context; --since 2m: the last 2 minutes
 daleq cancel ID
 ```
 

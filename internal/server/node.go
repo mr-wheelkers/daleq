@@ -99,6 +99,9 @@ type LogPiece struct {
 	Offset int64  `json:"offset"`
 	Data   []byte `json:"data,omitempty"`
 	Gap    int64  `json:"gap,omitempty"`
+	// When the node wrote Data, from its time index (store.LogStamp); At 0 = the node has none for this job.
+	At    int64 `json:"at,omitempty"`
+	Width int64 `json:"width,omitempty"`
 }
 
 // SyncRequest is one node sync.
@@ -304,7 +307,7 @@ func (d *Daemon) applyReportLocked(j *model.Job, r NodeReport, now time.Time) {
 				state = model.Cancelled
 			}
 			if st.ReadyAt != nil && j.ReadyAt == nil {
-				j.ReadyAt = st.ReadyAt
+				j.ReadyAt, j.ReadyBy = st.ReadyAt, st.ReadyBy
 			}
 			// A job that ended while the coordinator was away keeps the node's end time, not the time the
 			// coordinator heard of it; a node clock off past the job's start or into the future is not trusted.
@@ -317,8 +320,8 @@ func (d *Daemon) applyReportLocked(j *model.Job, r NodeReport, now time.Time) {
 			return
 		}
 		if st.State == model.Ready && j.State != model.Ready {
-			j.State, j.ReadyAt = model.Ready, st.ReadyAt
-			j.AddEvent(now, "ready (ready_on matched)")
+			j.State, j.ReadyAt, j.ReadyBy = model.Ready, st.ReadyAt, st.ReadyBy
+			j.AddEvent(now, "ready (%s)", model.ReadyNote(st.ReadyBy))
 			d.saveLocked(j)
 			d.notifyLocked()
 		}
@@ -353,7 +356,7 @@ func (d *Daemon) mirrorLocked(id string, pieces []LogPiece) {
 			capBytes = int64(d.Config.MaxLogMB) << 20
 		}
 		var err error
-		if w, err = store.OpenLog(d.Paths, id, capBytes); err != nil {
+		if w, err = store.OpenMirror(d.Paths, id, capBytes); err != nil {
 			d.Logf("job %s: open log mirror: %v", id, err)
 			return
 		}
@@ -367,6 +370,7 @@ func (d *Daemon) mirrorLocked(id string, pieces []LogPiece) {
 			w.Skip(p.Gap)
 			continue
 		}
+		w.Stamp(p.At, p.Width)
 		if _, err := w.Write(p.Data); err != nil {
 			d.Logf("job %s: write log mirror: %v", id, err)
 			return
@@ -928,7 +932,7 @@ func (a *NodeAgent) collectPrepared() {
 
 // noteJob writes a line of daleq's own into a job's output, before its supervisor starts.
 func (a *NodeAgent) noteJob(id, format string, args ...any) {
-	f, err := os.OpenFile(a.Paths.Log(id), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := store.OpenLog(a.Paths, id, 0) // not the bare file: the line gets its time in the log's index
 	if err != nil {
 		return
 	}
@@ -1133,7 +1137,7 @@ func (a *NodeAgent) shipLog(h Held) (pieces []LogPiece, caughtUp bool) {
 		}
 		off = next
 	}
-	return pieces, off >= a.Paths.LogSize(h.ID)
+	return stampPieces(a.Paths, h.ID, pieces), off >= a.Paths.LogSize(h.ID)
 }
 
 func (a *NodeAgent) withResult(r *NodeReport) {

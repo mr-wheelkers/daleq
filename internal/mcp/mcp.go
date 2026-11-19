@@ -51,7 +51,8 @@ than guessing commands. daleq_submit returns a job id at once; daleq_wait blocks
 the current state, so call it again while the state is queued/running. Pass cwd (your checkout) on every submit.
 Results survive your cooldowns: after a break, daleq_status/daleq_wait with the same id (or resubmit the same
 command: it attaches) instead of rerunning.
-Use kind=io for downloads, servers and polling; ready_on for servers ("listening on"); fail_on for fatal errors.
+Use kind=io for downloads, servers and polling; ready_on for servers ("listening on"), or a ready probe when the
+output says nothing reliable (ready_http, ready_tcp, ready_cmd); fail_on for fatal errors.
 For hands-on device work (screenshots, driving a simulator's UI), daleq_lease takes a slot of a pool (e.g. sim, ipad, watch)
 for you and gives its device id; every daleq call renews it, a quiet lease is handed to queued jobs and then ends,
 and daleq_release gives it back to be reset.`
@@ -281,11 +282,15 @@ func tools() []any {
 				"priority":         num("Higher runs first (default 0); waiting jobs gain priority over time"),
 				"key":              str("Idempotency key; default derived from cmd+cwd+env and the source tree. A key you choose applies within cwd: the same key in another directory is another job. \"-\" disables."),
 				"force":            boolean("Run again even if the key matches a finished success"),
-				"timeout_sec":      num("Wall-clock limit, also for a ready server (default 1800, max 21600; a larger value is lowered to the max)"),
+				"reuse_on":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Globs (relative to cwd, ** crosses directories) of the files the result depends on, e.g. [\"**/*.go\", \"go.mod\", \"go.sum\"]: a finished success is reused while they are unchanged, whatever else in the tree changed (default: the whole tree). A glob that matches no file: the whole tree again, and reuse_fallback says why. The result's reuse_on names the globs the key covered, also when a task set them"},
+				"timeout_sec":      num("Wall-clock limit, also for a ready server (default 1800, max 21600; a larger value is lowered to the max). A server (ready_on or a ready probe) has no default: without timeout_sec it is asked about instead, see ready_on"),
 				"idle_timeout_sec": num("Kill after this long without output (default 600, 0 = off; not applied once ready)"),
 				"fail_on":          str("Regex on output that ends the job as failed (e.g. a fatal error line)"),
 				"ready_on":         str("Regex on output that marks the job ready but keeps it running (e.g. \"listening on\"). Without timeout_sec a server runs until it is no longer needed: after an hour daleq resumes your session to ask (answer KEEP or STOP, or call daleq_keep), and stops it 15 minutes after an unanswered question"),
-				"check_in_sec":     num("Ask whether the job is still needed every this many seconds of running; 0 = never (default 3600 for ready_on without timeout_sec, else never)"),
+				"ready_http":       str("Ready probe: daleq GETs this URL while the job runs and marks it ready on a 2xx or 3xx answer, e.g. \"http://localhost:3000/health\". Only this machine (localhost, 127.0.0.1, ::1) unless the user's config.json allows the host (ready_hosts). Ready probes make the job a server like ready_on; with several ready_* the first to pass counts, and the result's ready_by names it"),
+				"ready_tcp":        str("Ready probe: ready when HOST:PORT accepts a connection, e.g. \"localhost:5432\" (same host rule as ready_http)"),
+				"ready_cmd":        str("Ready probe: a shell command run again and again (same shell, cwd and env as cmd; 10 s per try, output dropped) until it exits 0, e.g. \"pg_isready -q\". Bash deny rules apply to it"),
+				"check_in_sec":     num("Ask whether the job is still needed every this many seconds of running; 0 = never (default 3600 for ready_on or a ready probe without timeout_sec, else never)"),
 				"locks": map[string]any{"type": "array", "description": "Named locks held while running",
 					"items": obj(map[string]any{"name": str("Lock name, e.g. repo/node_modules"),
 						"mode":  map[string]any{"type": "string", "enum": []string{"exclusive", "shared"}},
@@ -298,7 +303,7 @@ func tools() []any {
 				"shell":     map[string]any{"type": "string", "enum": []string{"sh", "bash", "cmd", "powershell", "pwsh"}, "description": "Shell for cmd (default sh, or cmd.exe on Windows); the job goes to a node that has it"},
 				"here":      boolean("In a cluster: run on this machine only, with no snapshot of the source sent to another machine"),
 				"keep_awake": boolean("Keep the machine from sleeping while this job is active. Default: on for builds and tests, " +
-					"off for servers (ready_on) and io jobs without outputs; the machine's keep_awake: off wins"),
+					"off for servers (ready_on or a ready probe) and io jobs without outputs; the machine's keep_awake: off wins"),
 				"outputs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Paths or globs (relative to cwd) to keep when the job succeeds, for later jobs (inputs) or daleq_fetch"},
 				"after":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Job ids/keys this one runs after; it is cancelled if one of them fails. Submit a whole chain at once."},
 				"inputs": map[string]any{"type": "array", "description": "Outputs of other jobs to unpack into the cwd before starting (implies after)",
@@ -325,7 +330,7 @@ func tools() []any {
 			"name":        "daleq_wait",
 			"description": "Wait for a job to finish (or become ready), at most max_seconds (≤120, default 60). Returns its state; call again while it is queued or running.",
 			"inputSchema": obj(map[string]any{"ref": refProp, "max_seconds": num("At most 120 (default 60)"),
-				"until_ready": boolean("Also return when a ready_on job becomes ready")}, "ref"),
+				"until_ready": boolean("Also return when a job with ready_on or a ready probe becomes ready (ready_by says which check)")}, "ref"),
 		},
 		map[string]any{
 			"name":        "daleq_status",
@@ -335,10 +340,18 @@ func tools() []any {
 		map[string]any{
 			"name": "daleq_logs",
 			"description": "Read a job's output: tail_lines for the end, offset (+max_bytes) to read incrementally (pass next_offset back to continue), " +
-				"or grep to get only the matching lines, each prefixed with its byte offset (read around one with offset).",
+				"or grep to get only the matching lines, each prefixed with its byte offset (read around one with offset, or pass context). " +
+				"since/until keep any of these to the output written in a time window; the result's window says how it was read.",
 			"inputSchema": obj(map[string]any{"ref": refProp, "offset": num("Byte offset to read (or grep) from"),
 				"max_bytes": num("Default 16384, max 1048576"), "tail_lines": num("Return only the last N lines (each cut at 500 bytes, 8 KiB in all; offset reads full lines)"),
-				"grep": str("Regexp (RE2; (?i) for any case), e.g. \"FAIL|panic|error:\": return only matching lines")}, "ref"),
+				"grep":           str("Regexp (RE2; (?i) for any case), e.g. \"FAIL|panic|error:\": return only matching lines"),
+				"context":        num("With grep: also N lines before and after each match (max 100), as \"OFFSET- line\"; groups that touch are merged, \"--\" separates the others. Counts towards max_bytes"),
+				"context_before": num("With grep: lines before each match only (default: context)"),
+				"context_after":  num("With grep: lines after each match only (default: context)"),
+				"since": str("Only output written at or after this time (to the second): \"2m\" = 2 minutes ago, \"+2m\" = 2 minutes after the job started, " +
+					"\"12:03\" or \"12:03:05\" = that time of day while the job ran (the daemon's zone), or RFC 3339 (\"2026-11-19T12:03:00Z\"). " +
+					"Jobs run by a daleq older than this option have no times: the call fails and says so"),
+				"until": str("Only output written up to this time; same forms as since")}, "ref"),
 		},
 		map[string]any{
 			"name":        "daleq_fetch",
@@ -399,6 +412,7 @@ type summary struct {
 	SubmittedAt    *time.Time              `json:"submitted_at,omitempty"` // only until it starts
 	StartedAt      *time.Time              `json:"started_at,omitempty"`
 	ReadyAt        *time.Time              `json:"ready_at,omitempty"`
+	ReadyBy        string                  `json:"ready_by,omitempty"` // the check that made it ready: ready_on, ready_http, ready_tcp, ready_cmd
 	FinishedAt     *time.Time              `json:"finished_at,omitempty"`
 	DurationSec    *float64                `json:"duration_sec,omitempty"`
 	LastOutputAt   *time.Time              `json:"last_output_at,omitempty"`
@@ -416,6 +430,7 @@ type summary struct {
 	After          []string                `json:"after,omitempty"`
 	Result         json.RawMessage         `json:"result,omitempty"`
 	Task           string                  `json:"task,omitempty"`            // submit: the .daleq.toml task it ran
+	ReadyCmd       string                  `json:"ready_cmd,omitempty"`       // submit of a task: the ready probe command it runs
 	ProjectEnv     []string                `json:"project_env,omitempty"`     // submit: variables set from .daleq.toml (names only)
 	ProjectNeeds   []string                `json:"project_needs,omitempty"`   // submit: tool requirements added from .daleq.toml
 	ProjectIgnored []string                `json:"project_ignored,omitempty"` // submit: .daleq.toml keys this daleq does not know, skipped
@@ -427,6 +442,10 @@ type summary struct {
 
 	// submit: those of project_env that replace a variable the submitter had, which the job would have inherited
 	ProjectEnvOverrides []string `json:"project_env_overrides,omitempty"`
+
+	// submit: the key covered only the files matching these globs, or why it covered the whole tree after all
+	ReuseOn       []string `json:"reuse_on,omitempty"`
+	ReuseFallback string   `json:"reuse_fallback,omitempty"`
 }
 
 // FailureLine matches the lines test runners and compilers print when something failed. A succeeded job whose tail
@@ -446,7 +465,7 @@ func sec(t *time.Time) *time.Time {
 
 func summarize(v model.View) summary {
 	s := summary{ID: v.ID, Key: v.Key, State: v.State, Attached: v.Attached, Position: v.Position, ExitCode: v.ExitCode,
-		KillReason: v.KillReason, StartedAt: sec(v.StartedAt), ReadyAt: sec(v.ReadyAt),
+		KillReason: v.KillReason, StartedAt: sec(v.StartedAt), ReadyAt: sec(v.ReadyAt), ReadyBy: v.ReadyBy,
 		FinishedAt: sec(v.FinishedAt), LastOutputAt: sec(v.LastOutputAt), LogSize: v.LogSize, LogDropped: v.LogDropped, Cmd: v.Request.Cmd, Cwd: v.Request.Cwd, Tail: v.Tail,
 		Phase: v.Phase, Progress: v.Progress, Slots: v.Slots, Result: v.Result, Waiting: v.Waiting, Node: v.Node,
 		Outputs: v.Outputs, After: v.Request.After}
@@ -488,8 +507,12 @@ func summarize(v model.View) summary {
 	if v.Attached {
 		// The command did not run now: say so, so a stale result is never mistaken for a fresh one.
 		if v.FinishedAt != nil {
-			s.Next = strings.TrimPrefix(s.Next+"; ", "; ") + fmt.Sprintf("this is an earlier run of the same command in the same tree, finished %s ago; force=true runs it again",
-				time.Since(*v.FinishedAt).Round(time.Second))
+			on := "in the same tree"
+			if g := v.Request.ReuseOn; len(g) > 0 && v.Request.ReuseFallback == "" {
+				on = "with the same files matching " + strings.Join(g, ", ") + " (reuse_on: no other file was compared)"
+			}
+			s.Next = strings.TrimPrefix(s.Next+"; ", "; ") + fmt.Sprintf("this is an earlier run of the same command %s, finished %s ago; force=true runs it again",
+				on, time.Since(*v.FinishedAt).Round(time.Second))
 		} else {
 			s.Next = "the same command was already " + string(v.State) + "; attached to it. " + s.Next
 		}
@@ -567,7 +590,7 @@ func previousRun(cl client.Client, v model.View, force bool) string {
 	case force:
 		why = "force"
 	case !server.FinishedRunReusable(v.Request):
-		why = "a finished server (ready_on) or io job without outputs is never reused: it ran again"
+		why = "a finished server (ready_on or a ready probe) or io job without outputs is never reused: it ran again"
 	case v.Fingerprint == "":
 		why = "cwd is not a git tree, so its source can't be compared"
 	case prev.Fingerprint != v.Fingerprint:
@@ -660,6 +683,11 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		MaxBytes   int64  `json:"max_bytes"`
 		TailLines  int    `json:"tail_lines"`
 		Grep       string `json:"grep"`
+		Since      string `json:"since"`
+		Until      string `json:"until"`
+		Context    int    `json:"context"`
+		CtxBefore  *int   `json:"context_before"`
+		CtxAfter   *int   `json:"context_after"`
 		Pipefail   *bool  `json:"pipefail"`
 		All        bool   `json:"all"`
 		Limit      int    `json:"limit"`
@@ -711,6 +739,9 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		}
 		if r.Shell == "" && r.OS == "" && r.Node == "" && r.Plugin == "" {
 			r.ShellFamily = proc.SyntaxFamily(r.Cmd) // see model.Request.ShellFamily
+			if r.ShellFamily == "" {
+				r.ShellFamily = proc.SyntaxFamily(r.ReadyCmd) // the ready probe's command runs under the same shell
+			}
 		}
 		if r.Session == "" {
 			r.Session = client.SessionID()
@@ -721,7 +752,7 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		}
 		v := *res.Job
 		if a.WaitSec > 0 && !v.State.Terminal() {
-			w, err := cl.Call(server.Request{Op: server.OpWait, Ref: v.ID, MaxWaitSec: bounded(a.WaitSec, 0), UntilReady: r.ReadyOn != ""})
+			w, err := cl.Call(server.Request{Op: server.OpWait, Ref: v.ID, MaxWaitSec: bounded(a.WaitSec, 0), UntilReady: r.HasReadyCheck()})
 			if err != nil {
 				return "", err
 			}
@@ -734,10 +765,16 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 			s.ProjectNeeds = applied.Needs
 			s.ProjectIgnored = applied.Ignored
 			s.Task = applied.Task
+			if applied.Task != "" {
+				s.ReadyCmd = r.ReadyCmd
+			}
 			if !v.Attached && a.TimeoutSec > 0 && v.Request.TimeoutSec != a.TimeoutSec {
 				s.Adjusted = append(s.Adjusted, fmt.Sprintf("timeout_sec %d is over the daemon's cap: the job runs with %d", a.TimeoutSec, v.Request.TimeoutSec))
 			}
 			s.ProjectEnvOverrides = applied.Overrides
+			if s.ReuseFallback = v.Request.ReuseFallback; s.ReuseFallback == "" {
+				s.ReuseOn = v.Request.ReuseOn
+			}
 			if !v.Attached {
 				s.Previous = previousRun(cl, v, r.Force)
 			}
@@ -801,15 +838,31 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		if a.MaxBytes <= 0 {
 			a.MaxBytes = 16 * 1024
 		}
-		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: a.Ref, Offset: a.Offset, MaxBytes: a.MaxBytes, TailLines: a.TailLines, Grep: a.Grep})
+		req := server.Request{Op: server.OpLogs, Ref: a.Ref, Offset: a.Offset, MaxBytes: a.MaxBytes, TailLines: a.TailLines, Grep: a.Grep,
+			Since: a.Since, Until: a.Until, CtxBefore: a.Context, CtxAfter: a.Context}
+		if a.CtxBefore != nil {
+			req.CtxBefore = *a.CtxBefore
+		}
+		if a.CtxAfter != nil {
+			req.CtxAfter = *a.CtxAfter
+		}
+		res, err := cl.Call(req)
 		if err != nil {
 			return "", err
 		}
+		windowed := a.Since != "" || a.Until != ""
+		older := fmt.Errorf("the daemon is older than since/until and context: restart it (daleq doctor says how)")
 		if a.Grep != "" {
 			if res.Grep == nil {
 				return "", fmt.Errorf("the daemon is older than grep: restart it (daleq doctor says how)")
 			}
+			if (windowed && res.Grep.Window == nil) || (req.CtxBefore+req.CtxAfter > 0 && res.Grep.Before+res.Grep.After == 0) {
+				return "", older
+			}
 			return asText(res.Grep)
+		}
+		if windowed && res.Logs.Window == nil {
+			return "", older
 		}
 		return asText(res.Logs)
 	case "daleq_lease":

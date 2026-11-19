@@ -45,13 +45,18 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq init [DIR] [--dry-run] [--json] [--no-plugin] [--no-claude-md] [--no-toml]
                                     prepare a project: a starter .daleq.toml (its build and test commands as tasks),
                                     a daleq section in CLAUDE.md, .daleq.local.toml in .gitignore, and the daleq
-                                    plugin (hook, skill, MCP server) enabled in .claude/settings.json; --no-plugin
-                                    writes the hook, the skill and .mcp.json into the project instead. Never
+                                    plugin (hooks, skill, MCP server, job events monitor) enabled in
+                                    .claude/settings.json; --no-plugin writes the hooks (PreToolUse and Stop), the
+                                    skill and .mcp.json into the project instead, without the monitor. Never
                                     rewrites an existing .daleq.toml; running it again changes nothing
+      --task NAME         run a task of the project's .daleq.toml (daleq tasks lists them); CMD is appended to it
       --kind cpu|io       pool: cpu (builds, tests; weighted) or io (downloads, servers, polling)
       --weight N          CPU budget units (default 1)          --priority N   higher first
       --key K             idempotency key ("-" = none; default: cmd+cwd+env, plus the source fingerprint)
       --force             rerun even if the key matches a finished success
+      --reuse-on GLOB     reuse a finished success while the files matching GLOB are unchanged, whatever else in
+                          the tree changed (repeatable; relative to the cwd; ** crosses directories). Default:
+                          the whole tree. A GLOB that matches no file: the whole tree again, with a note
       --timeout SEC       wall clock (default 1800)             --idle-timeout SEC  no output → killed (default 600, 0 = off)
       --fail-on RE        output regex that ends the job as failed
       --ok-exit N[,N]     exit codes besides 0 that mean success (e.g. 77 = skipped); repeatable
@@ -62,8 +67,14 @@ const usage = `daleq — run long commands for agents without blocking them
       --ready-on RE       output regex that marks the job ready (keeps running). Without --timeout a server
                           runs until it is not needed: after an hour daleq asks the submitting session (KEEP or
                           STOP; daleq keep), and stops it 15 minutes after an unanswered question
+      --ready-http URL    ready when a GET of URL answers 2xx or 3xx (http://localhost:3000/health)
+      --ready-tcp HOST:PORT  ready when the port accepts a connection (localhost:5432)
+      --ready-cmd CMD     ready when CMD exits 0 (pg_isready); run by the job's shell in its directory, 10 s each try
+                          Ready probes are polled (every 0.25 s at first, slowing to 3 s) while the job runs, and
+                          make it a server like --ready-on; with several checks the first to pass counts.
+                          URL and HOST must be this machine unless config.json names the host (ready_hosts)
       --check-in SEC      ask whether the job is still needed every SEC of running (0 = never; default 3600 for
-                          a --ready-on job without --timeout, else 0)
+                          a --ready-on or ready probe job without --timeout, else 0)
       --lock NAME[:shared][:cluster]  named lock, repeatable (cluster: one holder across all machines)
       --env K=V           repeatable
       --needs CAP[>=VER]  capability on the machine, repeatable (e.g. go>=1.23, docker, xcode)
@@ -90,7 +101,15 @@ const usage = `daleq — run long commands for agents without blocking them
                                      shows every active job and the --limit (default 10) newest finished ones, also
                                      with --json; --all: every job the daemon keeps (retain_days)
   daleq wait REF [--max-wait SEC] [--until-ready] [--json | -q | -qq] [--summary RE]
-  daleq logs REF [--tail N | --offset N | --grep RE [--offset N]] [--follow [--max-wait SEC]]
+  daleq logs REF [--tail N | --offset N | --grep RE [-C N | -B N | -A N] [--offset N]] [--since WHEN]
+                                     [--until WHEN] [--follow [--max-wait SEC]]
+                                     --grep RE: only the matching lines, as "OFFSET: line". -C, -B, -A N: also N lines
+                                     around, before or after each match (at most 100; --context N is -C N), as
+                                     "OFFSET- line"; groups that touch are one, "--" stands between the others.
+                                     --since, --until: only the output written in that time, to the second. WHEN is 2m
+                                     (two minutes ago), +2m (two minutes after the job started), 12:03 or 12:03:05 (that
+                                     time of day while the job ran) or a full time (2026-11-19T12:03:00Z; without a zone:
+                                     local). Output written by a daleq older than these two has no times: they refuse it.
   daleq cancel REF
   daleq keep REF                     a job daleq asks about (--check-in) is still needed: it runs on, asked again later
   daleq pools [--json]               resource pools of plugins and the state of each slot
@@ -110,11 +129,28 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq top [--once] [--every SEC] [--recent N]
                                      live panel: nodes, running and queued jobs, pools, recent outcomes
                                      (Ctrl-C quits; one frame when stdout is not a terminal)
+  daleq watch [--scope auto|session|dir|all] [--session ID] [--cwd DIR] [--every SEC] [--waited] [-v]
+                                     print one line per job event until stopped: a job ended (state, exit code,
+                                     the watchdog's reason) or became ready (--ready-on matched or a ready probe
+                                     passed; the line says which). auto: the jobs of this
+                                     Claude Code session (--session, else CLAUDE_CODE_SESSION_ID) and the jobs
+                                     submitted in this checkout (--cwd, else the working directory); session or
+                                     dir: only those; all: every job. Nothing from before it started, and no
+                                     result a wait call already returned (--waited: those too). Asks the daemon
+                                     every 2 s (--every), never starts it, and keeps asking while it is away.
+                                     -v, --verbose: say on stderr what is in scope. The plugin runs it as a monitor: each
+                                     line reaches the live Claude Code session (DALEQ_WATCH=off: it reports nothing)
   daleq node [--id ID]               run a node as its own process (for a daemon with no_local_node)
   daleq prune                        remove finished jobs older than retain_days
   daleq doctor                       check the install, the daemon and the Claude Code hook
   daleq mcp                          MCP server on stdio (for Claude Code); starts the daemon when needed
   daleq hook pretooluse              Claude Code PreToolUse hook: send long/waiting Bash commands to daleq
+                                     (DALEQ_HOOK=off, strict: background runs too, deny: never start one itself)
+                                     and, where [guard] tests = true in .daleq.toml, keep existing tests as they
+                                     are (only DALEQ_GUARD_TESTS=off in your environment puts tests in scope)
+  daleq hook stop                    Claude Code Stop hook (verify gate): with [verify] tasks = ["test"] in
+                                     .daleq.toml, the agent may not stop while one of those tasks fails
+                                     (DALEQ_HOOK=off turns it off; DALEQ_VERIFY_WAIT=SEC: how long it waits, 240)
   daleq serve [--standby]            run the daemon in the foreground (normally started on demand); --standby
                                      waits for a running daemon to exit instead of failing
   daleq stop                         stop the daemon (after an update; the next call starts one on the new
@@ -221,6 +257,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		code, err = clusterCmd(paths, args[1:], stdout, stderr)
 	case "top":
 		code, err = topCmd(cl, args[1:], stdout)
+	case "watch":
+		code, err = watchCmd(cl, args[1:], stdout, stderr)
 	case "node":
 		code, err = nodeCmd(paths, args[1:], stderr)
 	case "prune":
@@ -231,10 +269,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "mcp":
 		err = mcp.Serve(cl, os.Stdin, stdout)
 	case "hook":
-		if len(args) < 2 || args[1] != "pretooluse" {
+		switch {
+		case len(args) > 1 && args[1] == "pretooluse":
+			code = hook.Run(os.Stdin, stdout, stderr)
+		case len(args) > 1 && args[1] == "stop":
+			code = hook.Stop(os.Stdin, stdout, cl)
+		default:
 			return 64
 		}
-		code = hook.PreToolUse(os.Stdin, stdout, stderr)
 	case "doctor":
 		code, err = doctor(cl, stdout)
 	case "ping":
@@ -478,6 +520,9 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	checkIn := fs.Int("check-in", -1, "")
 	fs.StringVar(&r.FailOn, "fail-on", "", "")
 	fs.StringVar(&r.ReadyOn, "ready-on", "", "")
+	fs.StringVar(&r.ReadyHTTP, "ready-http", "", "")
+	fs.StringVar(&r.ReadyTCP, "ready-tcp", "", "")
+	fs.StringVar(&r.ReadyCmd, "ready-cmd", "", "")
 	fs.StringVar(&r.Cwd, "cwd", "", "")
 	fs.StringVar(&r.Label, "label", "", "")
 	fs.StringVar(&r.Task, "task", "", "")
@@ -503,6 +548,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	fs.Var(&after, "after", "")
 	fs.Var(&inputs, "input", "")
 	fs.Var(&outputs, "output", "")
+	fs.Var((*multi)(&r.ReuseOn), "reuse-on", "")
 	wait := fs.Bool("wait", false, "")
 	untilReady := fs.Bool("until-ready", false, "")
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
@@ -640,6 +686,9 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	r.ShellFamily = shellFamily(r)
 	if applied.Task != "" && !*quieter {
 		fmt.Fprintf(stderr, "daleq: task %s: %s\n", applied.Task, r.Cmd)
+		if r.ReadyCmd != "" { // a command of the project's too: show it like the task's own
+			fmt.Fprintf(stderr, "daleq: task %s: ready_cmd: %s\n", applied.Task, r.ReadyCmd)
+		}
 	}
 	if len(applied.Env) > 0 && !*quieter {
 		note := "daleq: project env: " + strings.Join(applied.Env, ", ")
@@ -666,6 +715,10 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		}
 		fmt.Fprintf(stderr, "daleq: input %s:%s unpacks %s\n", in.Job, in.Name, where)
 	}
+	if len(applied.ReuseOn) > 0 && !*quieter {
+		fmt.Fprintf(stderr, "daleq: task %s: its result is reused while the files matching %s are unchanged "+
+			"(reuse_on); other edits do not run it again\n", applied.Task, strings.Join(applied.ReuseOn, ", "))
+	}
 	if len(applied.Ignored) > 0 {
 		fmt.Fprintln(stderr, "daleq: warning: skipped keys this daleq does not know (a newer daleq, or a typo): "+
 			strings.Join(applied.Ignored, ", "))
@@ -683,6 +736,9 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	v := *res.Job
 	if v.ToolsChanged != "" && !v.Attached {
 		fmt.Fprintf(stderr, "daleq: running again: tools changed since the last success (%s)\n", v.ToolsChanged)
+	}
+	if len(r.ReuseOn) > 0 && v.Request.ReuseFallback != "" {
+		fmt.Fprintf(stderr, "daleq: warning: %s\n", v.Request.ReuseFallback)
 	}
 	if !*wait && !*untilReady {
 		if *asJSON {
@@ -792,8 +848,13 @@ func reusedNote(v model.View) string {
 	if !v.Attached || v.FinishedAt == nil {
 		return ""
 	}
-	return fmt.Sprintf("REUSED: an earlier run of the same command on the same tree, %s %s ago; --force runs it again",
-		v.State, time.Since(*v.FinishedAt).Round(time.Second))
+	on := "on the same tree"
+	if g := v.Request.ReuseOn; len(g) > 0 && v.Request.ReuseFallback == "" {
+		// The key covered less than the tree: name it, so a glob that misses a file the result depends on shows.
+		on = "with the same files matching " + strings.Join(g, ", ") + " (reuse_on: no other file was compared)"
+	}
+	return fmt.Sprintf("REUSED: an earlier run of the same command %s, %s %s ago; --force runs it again",
+		on, v.State, time.Since(*v.FinishedAt).Round(time.Second))
 }
 
 // summaryLine matches the result lines of common test runners, for -qq: go test's ok lines, pytest's
@@ -1040,19 +1101,48 @@ func logs(cl client.Client, args []string, stdout, stderr io.Writer) (int, error
 	fs.BoolVar(follow, "f", false, "")
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
 	grep := fs.String("grep", "", "")
+	since, until := fs.String("since", "", ""), fs.String("until", "", "")
+	before, after, around := fs.Int("B", 0, ""), fs.Int("A", 0, ""), fs.Int("C", 0, "")
+	fs.IntVar(around, "context", 0, "")
 	pos, err := parse(fs, args)
-	if err != nil || len(pos) != 1 || (*grep != "" && (*tail > 0 || *follow)) {
-		return 64, usageError{"usage: daleq logs REF [--tail N | --offset N | --grep RE [--offset N]] [--follow [--max-wait SEC]]"}
+	if err != nil || len(pos) != 1 || (*grep != "" && (*tail > 0 || *follow)) || (*grep == "" && *before+*after+*around != 0) {
+		return 64, usageError{"usage: daleq logs REF [--tail N | --offset N | --grep RE [-C N | -B N | -A N] [--offset N]] " +
+			"[--since WHEN] [--until WHEN] [--follow [--max-wait SEC]]"}
 	}
 	ref := pos[0]
+	if *before == 0 {
+		*before = *around
+	}
+	if *after == 0 {
+		*after = *around
+	}
+	// window checks that the daemon read --since/--until, and keeps them where its first answer put them: "2m" must
+	// not move while the output is read piece by piece.
+	window := func(w *server.LogWindow) error {
+		if *since == "" && *until == "" {
+			return nil
+		}
+		if w == nil {
+			return fmt.Errorf("the daemon is older than --since/--until: restart it (daleq doctor says how)")
+		}
+		*since, *until = w.Since, w.Until
+		return nil
+	}
 	if *grep != "" {
 		for {
-			res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, Offset: *offset, MaxBytes: 1 << 20, Grep: *grep})
+			res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, Offset: *offset, MaxBytes: 1 << 20, Grep: *grep,
+				Since: *since, Until: *until, CtxBefore: *before, CtxAfter: *after})
 			if err != nil {
 				return 4, err
 			}
 			if res.Grep == nil {
 				return 4, fmt.Errorf("the daemon is older than --grep: restart it (daleq doctor says how)")
+			}
+			if *before+*after > 0 && res.Grep.Before+res.Grep.After == 0 {
+				return 4, fmt.Errorf("the daemon is older than -A/-B/-C: restart it (daleq doctor says how)")
+			}
+			if err := window(res.Grep.Window); err != nil {
+				return 4, err
 			}
 			io.WriteString(stdout, res.Grep.Text)
 			if !res.Grep.More {
@@ -1065,8 +1155,11 @@ func logs(cl client.Client, args []string, stdout, stderr io.Writer) (int, error
 		}
 	}
 	if *tail > 0 {
-		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, TailLines: *tail})
+		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, TailLines: *tail, Since: *since, Until: *until})
 		if err != nil {
+			return 4, err
+		}
+		if err := window(res.Logs.Window); err != nil {
 			return 4, err
 		}
 		fmt.Fprintln(stdout, res.Logs.Text)
@@ -1080,11 +1173,14 @@ func logs(cl client.Client, args []string, stdout, stderr io.Writer) (int, error
 		deadline = time.Now().Add(time.Duration(*maxWait) * time.Second)
 	}
 	for {
-		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, Offset: *offset, MaxBytes: 1 << 20})
+		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, Offset: *offset, MaxBytes: 1 << 20, Since: *since, Until: *until})
 		if err != nil {
 			return 4, err
 		}
 		c := res.Logs
+		if err := window(c.Window); err != nil {
+			return 4, err
+		}
 		io.WriteString(stdout, c.Text)
 		*offset = c.NextOffset
 		if c.EOF || (!*follow && c.NextOffset >= c.Size) {
@@ -1226,6 +1322,9 @@ func printView(w io.Writer, v model.View, withTail bool) {
 	ts("submitted", &v.SubmittedAt)
 	ts("started", v.StartedAt)
 	ts("ready", v.ReadyAt)
+	if v.ReadyAt != nil && v.ReadyBy != "" {
+		fmt.Fprintf(w, "  ready by: %s\n", model.ReadyNote(v.ReadyBy))
+	}
 	ts("finished", v.FinishedAt)
 	if v.KillReason != "" {
 		fmt.Fprintf(w, "  reason: %s\n", v.KillReason)

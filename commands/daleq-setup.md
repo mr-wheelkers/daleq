@@ -26,4 +26,5 @@ Tell the user in one line that `daleq init` in a project's folder sets that proj
 `.daleq.toml` with its tasks, a CLAUDE.md section, and the plugin enabled for everyone who opens it).
 
 Tell the user in one line how to turn the hook off if it gets in their way: set `DALEQ_HOOK=off`, or add
-`# daleq:allow` to a single command.
+`# daleq:allow` to a single command (`DALEQ_HOOK=deny` only stops it from starting dev servers as daleq jobs
+itself).

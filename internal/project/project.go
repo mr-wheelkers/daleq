@@ -16,7 +16,9 @@ import (
 	"strings"
 
 	"github.com/mr-wheelkers/daleq/internal/capability"
+	"github.com/mr-wheelkers/daleq/internal/fingerprint"
 	"github.com/mr-wheelkers/daleq/internal/model"
+	"github.com/mr-wheelkers/daleq/internal/probe"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/tomlite"
 )
@@ -37,6 +39,7 @@ type Applied struct {
 	Task      string   // the task it ran, when the request named one
 	Pinned    bool     // it pinned the job to this machine, because a value only makes sense here
 	Ignored   []string // keys this daleq does not know (a newer one wrote them, or a typo): skipped, not fatal
+	ReuseOn   []string // the task's reuse_on, when it narrowed the request's key: the caller did not ask for it, so it is told
 }
 
 // Task is a named command of the project: `daleq run NAME`, or task over MCP.
@@ -55,6 +58,12 @@ type Task struct {
 	Locks       []string `json:"locks,omitempty"`
 	Resources   []string `json:"resources,omitempty"` // pool slots the task needs: "watch", "sim:2"
 	Outputs     []string `json:"outputs,omitempty"`
+	ReuseOn     []string `json:"reuse_on,omitempty"` // globs of the files its result depends on (default: the whole tree)
+
+	// Ready probes, beside ReadyOn: see model.Request.
+	ReadyHTTP string `json:"ready_http,omitempty"`
+	ReadyTCP  string `json:"ready_tcp,omitempty"`
+	ReadyCmd  string `json:"ready_cmd,omitempty"`
 
 	env   map[string]variable
 	local bool // something in it came from the machine's own file
@@ -74,6 +83,7 @@ type config struct {
 	timeout     int
 	idleTimeout *int
 	keepAwake   *bool
+	verify      []string // [verify] tasks: what the Stop hook checks before an agent may stop (see verify.go)
 	privileged  []string // variables the local file set that a committed file may not (see refused)
 	ignored     []string // unknown keys, "file: key", skipped so an older daleq still runs a newer file
 }
@@ -178,8 +188,20 @@ func Apply(r *model.Request) (Applied, error) {
 		if r.ReadyOn == "" {
 			r.ReadyOn = t.ReadyOn
 		}
+		if r.ReadyHTTP == "" {
+			r.ReadyHTTP = t.ReadyHTTP
+		}
+		if r.ReadyTCP == "" {
+			r.ReadyTCP = t.ReadyTCP
+		}
+		if r.ReadyCmd == "" {
+			r.ReadyCmd = t.ReadyCmd
+		}
 		if len(r.Outputs) == 0 {
 			r.Outputs = t.Outputs
+		}
+		if len(r.ReuseOn) == 0 {
+			r.ReuseOn, out.ReuseOn = t.ReuseOn, t.ReuseOn
 		}
 		for _, rs := range t.Resources {
 			name, n, _ := ParseResource(rs) // checked when the file was read
@@ -238,7 +260,7 @@ func Apply(r *model.Request) (Applied, error) {
 	if r.Weight == 0 {
 		r.Weight = cfg.weight
 	}
-	if r.TimeoutSec == 0 && (r.ReadyOn == "" || r.CheckInSec != nil) {
+	if r.TimeoutSec == 0 && (!r.HasReadyCheck() || r.CheckInSec != nil) {
 		// Not for a server: without a timeout of its own it runs while it is needed (daleq asks; see check-ins).
 		r.TimeoutSec = cfg.timeout
 	}
@@ -460,6 +482,9 @@ func (c *config) set(key string, v tomlite.Value, root, main string, local bool)
 		c.requires[tool] = need
 		return nil
 	}
+	if strings.HasPrefix(key, "guard.") {
+		return checkGuardKey(key, v) // applied by the hook (guard.go), not by a submit
+	}
 	if name, ok := strings.CutPrefix(key, "env."); ok {
 		if !envName.MatchString(name) {
 			return fmt.Errorf("%q is not a variable name", name)
@@ -491,6 +516,8 @@ func (c *config) set(key string, v tomlite.Value, root, main string, local bool)
 		return nil
 	}
 	switch key {
+	case "verify.tasks":
+		return c.setVerify(v)
 	case "defaults.kind":
 		s, _ := v.String()
 		if s != string(model.CPU) && s != string(model.IO) {
@@ -519,7 +546,7 @@ func (c *config) set(key string, v tomlite.Value, root, main string, local bool)
 		}
 		c.keepAwake = &b
 	default:
-		return fmt.Errorf("%w %s (expected [env], [requires], [tasks.NAME] or defaults.kind, weight, timeout, idle_timeout, keep_awake)", errUnknown, key)
+		return fmt.Errorf("%w %s (expected [env], [requires], [tasks.NAME], [guard], verify.tasks or defaults.kind, weight, timeout, idle_timeout, keep_awake)", errUnknown, key)
 	}
 	return nil
 }
@@ -679,6 +706,19 @@ func (c *config) setTask(rest string, v tomlite.Value, root, main string, local 
 				t.ReadyOn = s
 			}
 		}
+	case "ready_http", "ready_tcp":
+		// Only the form is checked here; which hosts a probe may reach is the daemon's decision at submit.
+		var s string
+		if s, err = str(); err == nil && field == "ready_http" {
+			t.ReadyHTTP, err = s, probe.Validate(s, "", []string{probe.AnyHost})
+		} else if err == nil {
+			t.ReadyTCP, err = s, probe.Validate("", s, []string{probe.AnyHost})
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %v", key, err)
+		}
+	case "ready_cmd":
+		t.ReadyCmd, err = str()
 	case "needs":
 		var l []string
 		if l, err = list(); err == nil {
@@ -703,9 +743,15 @@ func (c *config) setTask(rest string, v tomlite.Value, root, main string, local 
 		}
 	case "outputs":
 		t.Outputs, err = list()
+	case "reuse_on":
+		if t.ReuseOn, err = list(); err == nil {
+			if gerr := fingerprint.CheckGlobs(t.ReuseOn); gerr != nil {
+				return fmt.Errorf("%s: %v", key, gerr)
+			}
+		}
 	default:
 		return fmt.Errorf("%w %s (a task has cmd, dir, description, kind, weight, timeout, idle_timeout, "+
-			"fail_on, ready_on, needs, locks, resources, outputs and [tasks.%s.env])", errUnknown, key, name)
+			"fail_on, ready_on, ready_http, ready_tcp, ready_cmd, needs, locks, resources, outputs, reuse_on and [tasks.%s.env])", errUnknown, key, name)
 	}
 	return err
 }

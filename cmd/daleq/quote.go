@@ -7,6 +7,7 @@ import (
 
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/proc"
+	"github.com/mr-wheelkers/daleq/internal/shquote"
 )
 
 // Several arguments after -- are a program and its arguments, which reach the program as typed. They are joined
@@ -74,23 +75,9 @@ func quoteFor(shell string, args []string) (string, error) {
 	return cmd, nil
 }
 
-func isAlnum(c rune) bool {
-	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
-}
-
 // plainIn reports whether a needs no quoting: it is not empty, every character is a letter, digit or one of
 // extra, and it does not start with @ (echo-off in cmd, splatting in PowerShell).
-func plainIn(a, extra string) bool {
-	if a == "" || a[0] == '@' {
-		return false
-	}
-	for _, c := range a {
-		if !isAlnum(c) && !strings.ContainsRune(extra, c) {
-			return false
-		}
-	}
-	return true
-}
+func plainIn(a, extra string) bool { return shquote.Plain(a, extra) }
 
 // allPlain: no argument needs quoting in any shell daleq runs, so the joined line means the same in all of them.
 func allPlain(args []string) bool {
@@ -103,12 +90,8 @@ func allPlain(args []string) bool {
 }
 
 // quoteSh: single quotes, inside which sh and bash expand nothing; a ' ends them, so it becomes '\”.
-func quoteSh(a string) string {
-	if plainIn(a, "_@%+=:,./-") {
-		return a
-	}
-	return "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
-}
+// The hook quotes with it too, so it lives in internal/shquote.
+func quoteSh(a string) string { return shquote.Sh(a) }
 
 // quotePowerShell: single quotes, inside which PowerShell expands nothing. PowerShell also takes the typographic
 // single quotes (U+2018-U+201B) as quote marks, so each of them is doubled like '.
@@ -157,5 +140,8 @@ func shellFamily(r model.Request) string {
 	if r.Shell != "" || r.OS != "" || r.Node != "" || r.Plugin != "" {
 		return ""
 	}
-	return proc.SyntaxFamily(r.Cmd)
+	if fam := proc.SyntaxFamily(r.Cmd); fam != "" {
+		return fam
+	}
+	return proc.SyntaxFamily(r.ReadyCmd) // the ready probe's command runs under the same shell
 }

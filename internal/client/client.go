@@ -305,7 +305,7 @@ func IsUsage(err error) bool {
 	return errors.As(err, &e) && (e.Code == "not_found" || e.Code == "bad_request" || e.Code == "denied")
 }
 
-// checkClaudeDeny refuses a job whose command or notify command matches one of Claude Code's Bash deny rules.
+// checkClaudeDeny refuses a job whose command, notify command or ready_cmd matches one of Claude Code's Bash deny rules.
 // A command handed to daleq never passes Claude Code's own Bash check, so this is where the user's rules hold.
 // It runs where the job is submitted (the agent's machine), with the settings of the job's directory and of the
 // submitter's (Claude Code starts the MCP server in its project).
@@ -339,7 +339,8 @@ func checkClaudeDeny(j model.Request) error {
 	for _, c := range []struct {
 		what, cmd string
 		shells    []string
-	}{{"command", j.Cmd, jobShells(j)}, {"notify command", j.Notify, claudeperm.AnyShell}} {
+	}{{"command", j.Cmd, jobShells(j)}, {"notify command", j.Notify, claudeperm.AnyShell},
+		{"ready_cmd", j.ReadyCmd, jobShells(j)}} { // the ready probe's command runs under the job's shell
 		if r, denied := claudeperm.DeniedIn(rules, c.cmd, c.shells...); denied {
 			return &Error{Code: "denied", Msg: fmt.Sprintf("refused: the job's %s matches the Claude Code permission rule "+
 				"deny %s (in %s). daleq honours Bash deny rules; this command is not to be run. Ask the user.",
@@ -681,7 +682,7 @@ func prepareHere(paths store.Paths, j model.Request) (model.Request, error) {
 			return j, err
 		}
 	}
-	j.SourceFingerprint = fingerprint.OfCommand(j.Cwd, j.Cmd, j.Outputs)
+	j.SourceFingerprint, j.ReuseFallback = fingerprint.Scoped(j.Cwd, j.Cmd, j.Outputs, j.ReuseOn)
 	j.Prepared = true
 	return j, nil
 }
