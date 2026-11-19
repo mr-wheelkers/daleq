@@ -163,3 +163,79 @@ func TestWatchReportsJobEventsAcrossADaemonRestart(t *testing.T) {
 		}
 	}
 }
+
+// DALEQ_WATCH=off keeps the command running, so the monitor does not end, but it asks the daemon nothing and
+// prints nothing.
+func TestWatchOffStaysQuietUntilStopped(t *testing.T) {
+	root, err := os.MkdirTemp("", "dw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(root)
+	t.Setenv("DALEQ_SOCKET", filepath.Join(root, "s.sock"))
+	t.Setenv("DALEQ_WATCH", "off")
+	p := store.Paths{Root: root}
+	_, stopDaemon := watchTestDaemon(t, p)
+	defer stopDaemon()
+	cl := client.Client{Paths: p}
+	if _, err := cl.Call(server.Request{Op: server.OpSubmit, Job: &model.Request{Cmd: "exit 1", Cwd: root, Key: "-"}}); err != nil {
+		t.Fatal(err)
+	}
+	var out, errb lines
+	ctx, cancel := context.WithCancel(context.Background())
+	type result struct {
+		code int
+		err  error
+	}
+	ran := make(chan result, 1)
+	go func() {
+		code, err := watchUntil(ctx, cl, []string{"--scope", "all", "--waited", "--every", "0.2", "-v"}, &out, &errb)
+		ran <- result{code, err}
+	}()
+	select {
+	case r := <-ran:
+		t.Fatalf("ended on its own: %d %v", r.code, r.err)
+	case <-time.After(800 * time.Millisecond):
+	}
+	cancel()
+	if r := <-ran; r.code != 0 || r.err != nil {
+		t.Fatalf("%d %v", r.code, r.err)
+	}
+	if got := out.all(); got != nil {
+		t.Fatalf("printed %q", got)
+	}
+	if got := strings.Join(errb.all(), "\n"); !strings.Contains(got, "DALEQ_WATCH=off") {
+		t.Fatalf("-v does not say it is off: %q", got)
+	}
+}
+
+func TestWatchScopeFromFlagsAndEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "env-session")
+	for _, c := range []struct {
+		mode, session string
+		want          string
+	}{
+		{"auto", "", "jobs of session env-session and jobs submitted "},
+		{"auto", "given", "jobs of session given and jobs submitted "},
+		{"session", "", "jobs of session env-session"},
+		{"dir", "", "jobs submitted "},
+		{"all", "", "every job"},
+	} {
+		s, err := watchScope(c.mode, c.session, dir)
+		if err != nil || !strings.HasPrefix(s.Describe(), c.want) || (c.mode == "session" && s.Describe() != c.want) {
+			t.Errorf("--scope %s --session %q: %v, %q", c.mode, c.session, err, s.Describe())
+		}
+	}
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	t.Setenv("CLAUDE_SESSION_ID", "")
+	if s, err := watchScope("auto", "", dir); err != nil || !strings.HasPrefix(s.Describe(), "jobs submitted ") {
+		t.Errorf("auto without a session id: %v %q", err, s.Describe())
+	}
+	if _, err := watchScope("session", "", dir); err == nil {
+		t.Error("--scope session without a session id was accepted")
+	}
+	if _, err := watchScope("mine", "", dir); err == nil {
+		t.Error("an unknown scope was accepted")
+	}
+}

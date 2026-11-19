@@ -75,6 +75,13 @@ func watchScope(mode, session, dir string) (*watch.Scope, error) {
 }
 
 func watchCmd(cl client.Client, args []string, stdout, stderr io.Writer) (int, error) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return watchUntil(ctx, cl, args, stdout, stderr)
+}
+
+// watchUntil is `daleq watch`, running until ctx is done.
+func watchUntil(ctx context.Context, cl client.Client, args []string, stdout, stderr io.Writer) (int, error) {
 	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
 	mode := fs.String("scope", "auto", "")
 	session := fs.String("session", "", "")
@@ -106,8 +113,14 @@ func watchCmd(cl client.Client, args []string, stdout, stderr io.Writer) (int, e
 		w.Logf = func(format string, a ...any) { fmt.Fprintf(stderr, "daleq watch: "+format+"\n", a...) }
 		w.Logf("reporting %s, asking every %s", scope.Describe(), interval)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	if os.Getenv("DALEQ_WATCH") == "off" {
+		// Off, but still there: a monitor that exits may be reported to the session as ended, every time.
+		if w.Logf != nil {
+			w.Logf("DALEQ_WATCH=off: reporting nothing")
+		}
+		<-ctx.Done()
+		return 0, nil
+	}
 	if err := w.Run(ctx, interval); err != nil {
 		return 4, err
 	}

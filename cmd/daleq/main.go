@@ -119,7 +119,7 @@ const usage = `daleq — run long commands for agents without blocking them
                                      result a wait call already returned (--waited: those too). Asks the daemon
                                      every 2 s (--every), never starts it, and keeps asking while it is away.
                                      -v: say on stderr what is in scope. The plugin runs it as a monitor: each
-                                     line reaches the live Claude Code session
+                                     line reaches the live Claude Code session (DALEQ_WATCH=off: it reports nothing)
   daleq node [--id ID]               run a node as its own process (for a daemon with no_local_node)
   daleq prune                        remove finished jobs older than retain_days
   daleq doctor                       check the install, the daemon and the Claude Code hook

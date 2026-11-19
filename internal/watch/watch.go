@@ -27,8 +27,9 @@ type Source interface {
 	Status(id string) (v model.View, found bool, err error)
 }
 
-// MaxLines is the most lines one poll prints: Claude Code drops monitor lines that come faster than it takes
-// them, so a burst (a pipeline's fan-out ending at once) is cut to the failures first and a count of the rest.
+// MaxLines is the most lines one poll prints. Claude Code limits how fast a monitor's lines reach the session
+// (2.1.328: about ten at once, then one every two seconds, the rest dropped with a count), so a burst (a
+// pipeline's fan-out ending at once) is cut to the failures first and a count of the rest.
 const MaxLines = 8
 
 // Watcher follows the jobs in its scope and writes a line per event.
