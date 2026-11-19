@@ -33,7 +33,8 @@ done with it.
    `daleq_logs {"ref": id, "tail_lines": 200}` or `{"offset": N}` (continue from `next_offset`) for more.
    `{"grep": "FAIL|panic|error:"}` returns only the matching lines, each as `OFFSET: line`, to find a failure
    far above the tail; then read around it with `{"offset": OFFSET}`, or add `"context": 5` to get the 5 lines
-   before and after each match in the same call (`OFFSET- line`; `--` between groups).
+   before and after each match in the same call (`OFFSET- line`; `--` between groups; `context_before` and
+   `context_after` for one side only).
    `{"since": "2m"}` reads only what was written in the last 2 minutes; `since`/`until` also take `"+90s"`
    (after the job started), `"12:03"` and RFC 3339 times, and combine with `tail_lines`, `offset` and `grep`.
    The result's `window` shows the times it used. A job run by an older daleq has no times and says so: read it
@@ -153,7 +154,7 @@ task brings its own directory, timeout, weight, `fail_on`/`ready_on`/ready probe
 once with what to install (`project_needs` names what it added). A success is reused only while the tools it ran with
 keep their versions: after an upgrade, `previous` says `tools changed since: go 1.23.1 → 1.23.2`.
 
-**Verify gate.** A project with `[verify] tasks = [...]` in `.daleq.toml` checks those tasks when you stop. If one
+**Verify gate.** A project with `[verify] tasks = ["test"]` in `.daleq.toml` checks those tasks when you stop. If one
 does not pass you are sent back with its job id and first failure lines (`daleq_logs` has the rest): fix the cause,
 never the test, and finish again. A failed job stands while the tree is unchanged (with `reuse_on` in the task:
 while the files matching its globs are); `daleq run NAME` runs it again.

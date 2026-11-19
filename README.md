@@ -178,7 +178,8 @@ daleq job 20261119-102210-77a1 (dev server) ready: ready_on matched, still runni
   count on it. And the id is not stable: after `/clear` Bash commands carry a new one, while the MCP server keeps
   the one it started with, and so does a running monitor. The price: two sessions in the same checkout hear about
   each other's jobs. Sessions in separate worktrees do not. `daleq watch --scope session` or `--scope dir` uses
-  one rule only; `--scope all` reports every job.
+  one rule only; `--scope all` reports every job. `--session ID` and `--cwd DIR` name the session and the
+  directory when the environment does not, and `--every SEC` sets how often the daemon is asked (2).
 - **What is left out.** Anything from before the watcher started. And a result that a wait call already returned
   (`daleq_wait`, `daleq_submit` with `wait_sec`, `daleq submit --wait`, `daleq wait`, and `daleq cancel`, which
   waits briefly), to whoever called it: that caller has the result, and a second copy would cost the agent a turn.
@@ -684,6 +685,8 @@ and tell you what it would change and why, not to find another way. `DALEQ_HOOK=
 **What it does not catch.** The hook reads what a command says, not what it does:
 
 - a path held in a variable (`f=a_test.go; rm "$f"`), or names that only arrive through a pipe (`ls | xargs rm`);
+- a command handed to daleq (`daleq submit -- rm a_test.go`, a task, `daleq_submit`): the hook reads the Bash call,
+  not the job it starts;
 - programs that write files themselves: `python -c`, `node -e`, a script, a code generator, a formatter, or a
   test run that updates snapshots because of a variable (`UPDATE_GOLDEN=1 go test`);
 - `git apply`, `patch`, `git stash`, `git reset --hard`, `git checkout -- .`, and switching to a branch whose

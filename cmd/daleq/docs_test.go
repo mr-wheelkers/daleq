@@ -72,12 +72,18 @@ var foreignFlags = map[string]string{
 	"-o":        "the output flag of a job's own command, which the fingerprint leaves out",
 	"--out":     "the same",
 	"-dirty":    "not a flag: the suffix `daleq version` gives a build with uncommitted changes",
+	// Coverage thresholds the test guard reads in other tools' command lines.
+	"--cov-fail-under": "pytest-cov's flag",
+	"--fail-under":     "coverage.py's flag",
 }
 
 // foreignNames are snake_case names in code formatting that belong to other programs.
 var foreignNames = map[string]string{
 	"node_modules": "npm's directory, in a lock name",
 	"TOOL_BIN":     "the README's example of a project variable",
+	// Coverage thresholds the test guard reads in other tools' files.
+	"fail_under":   "coverage.py's setting",
+	"MIN_COVERAGE": "an example of a variable name in a Makefile or CI file",
 	// Claude Code's own settings, under which it has no Monitor tool and so starts no `daleq watch`.
 	"DISABLE_TELEMETRY":                        "Claude Code's variable",
 	"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "Claude Code's variable",

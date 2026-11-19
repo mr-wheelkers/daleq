@@ -104,8 +104,8 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq logs REF [--tail N | --offset N | --grep RE [-C N | -B N | -A N] [--offset N]] [--since WHEN]
                                      [--until WHEN] [--follow [--max-wait SEC]]
                                      --grep RE: only the matching lines, as "OFFSET: line". -C, -B, -A N: also N lines
-                                     around, before or after each match (at most 100), as "OFFSET- line"; groups that
-                                     touch are one, "--" stands between the others.
+                                     around, before or after each match (at most 100; --context N is -C N), as
+                                     "OFFSET- line"; groups that touch are one, "--" stands between the others.
                                      --since, --until: only the output written in that time, to the second. WHEN is 2m
                                      (two minutes ago), +2m (two minutes after the job started), 12:03 or 12:03:05 (that
                                      time of day while the job ran) or a full time (2026-11-19T12:03:00Z; without a zone:
@@ -138,7 +138,7 @@ const usage = `daleq — run long commands for agents without blocking them
                                      dir: only those; all: every job. Nothing from before it started, and no
                                      result a wait call already returned (--waited: those too). Asks the daemon
                                      every 2 s (--every), never starts it, and keeps asking while it is away.
-                                     -v: say on stderr what is in scope. The plugin runs it as a monitor: each
+                                     -v, --verbose: say on stderr what is in scope. The plugin runs it as a monitor: each
                                      line reaches the live Claude Code session (DALEQ_WATCH=off: it reports nothing)
   daleq node [--id ID]               run a node as its own process (for a daemon with no_local_node)
   daleq prune                        remove finished jobs older than retain_days
@@ -150,6 +150,7 @@ const usage = `daleq — run long commands for agents without blocking them
                                      are (only DALEQ_GUARD_TESTS=off in your environment puts tests in scope)
   daleq hook stop                    Claude Code Stop hook (verify gate): with [verify] tasks = ["test"] in
                                      .daleq.toml, the agent may not stop while one of those tasks fails
+                                     (DALEQ_HOOK=off turns it off; DALEQ_VERIFY_WAIT=SEC: how long it waits, 240)
   daleq serve [--standby]            run the daemon in the foreground (normally started on demand); --standby
                                      waits for a running daemon to exit instead of failing
   daleq stop                         stop the daemon (after an update; the next call starts one on the new
