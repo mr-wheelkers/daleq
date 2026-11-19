@@ -145,6 +145,9 @@ type Daemon struct {
 	// agent's full detection, which runs every 30 minutes.
 	fresh       map[string]freshTool
 	detectCache map[detectKey]freshTool
+
+	// handedTo is, per job, the state a wait call last returned to its caller (handed.go).
+	handedTo map[string]model.State
 }
 
 // freshTool is one tool as a submit-time detection found it.
@@ -777,6 +780,7 @@ func (d *Daemon) viewLocked(j *model.Job) model.View {
 	if j.State.Terminal() {
 		v.Tail = d.Paths.TailLines(j.ID, 30)
 	}
+	v.Handed = d.handedTo[j.ID]
 	return v
 }
 
@@ -850,6 +854,7 @@ func (d *Daemon) Wait(ref string, maxWait time.Duration, untilReady bool) (model
 			return model.View{}, err
 		}
 		if j.State.Terminal() || (untilReady && j.State == model.Ready) {
+			d.handLocked(j)
 			v := d.viewLocked(j)
 			d.mu.Unlock()
 			return v, nil
@@ -860,7 +865,7 @@ func (d *Daemon) Wait(ref string, maxWait time.Duration, untilReady bool) (model
 		select {
 		case <-ch:
 		case <-timer.C:
-			return d.Status(ref)
+			return d.handed(ref)
 		}
 	}
 }
@@ -911,6 +916,7 @@ func (d *Daemon) Prune() []string {
 		if j.State.Terminal() && j.FinishedAt != nil && j.FinishedAt.Before(cutoff) {
 			if err := os.RemoveAll(d.Paths.JobDir(id)); err == nil {
 				delete(d.jobs, id)
+				delete(d.handedTo, id)
 				removed = append(removed, id)
 			}
 		}

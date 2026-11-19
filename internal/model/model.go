@@ -277,6 +277,9 @@ type View struct {
 	// SourceChanged: submit attached to an active job that started from another source tree than the caller's.
 	SourceChanged bool   `json:"source_changed,omitempty"`
 	Waiting       string `json:"waiting,omitempty"` // queued: why it has not started yet
+	// Handed is the state a wait call last returned to its caller (ready, or the final one): whoever waited has
+	// that news already, so `daleq watch` does not report it again. Kept in memory: empty after a daemon restart.
+	Handed State `json:"handed,omitempty"`
 }
 
 // NotifyState tracks the completion callback of a finished job.
