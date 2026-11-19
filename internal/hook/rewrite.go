@@ -24,7 +24,12 @@ import (
 //     no operators, redirects, pipes, expansions, globs, comments or line breaks, and no argument that needs
 //     quoting, so the rewritten line holds nothing of the agent's that a shell could read as code;
 //   - no Bash deny or ask rule of Claude Code matches the command (a deny rule would be refused again at submit,
-//     an ask rule would be stepped around).
+//     an ask rule would be stepped around);
+//   - the test guard (guard.go) does not turn the command away: `vitest --watch -u` is a watcher, and it writes
+//     snapshots again.
+//
+// The order for a Bash call is: the test guard (Run), then the rules for commands that wait (PreToolUse), and for
+// a command those turn away, Claude Code's deny and ask rules, and only then the rewrite.
 //
 // The decision sent with the rewrite is "allow", which skips Claude Code's prompt, only where Claude Code would
 // run the `daleq submit` without asking anyway: the permission mode is bypassPermissions, or a Bash allow rule
@@ -238,6 +243,11 @@ func rewrite(raw []byte, tool, cmd string) []byte {
 		ToolInput      map[string]json.RawMessage `json:"tool_input"`
 	}
 	if err := json.NewDecoder(bytes.NewReader(raw)).Decode(&in); err != nil {
+		return nil
+	}
+	// Never for a command the test guard turns away. Run asks the guard before it gets here; this holds for any
+	// other caller too.
+	if Guard(raw) != "" {
 		return nil
 	}
 	wd, _ := os.Getwd()
