@@ -22,6 +22,10 @@ Fixes go into the next release, and the report is credited unless you ask otherw
 - `daleq stop`, and the install scripts through it, only stop a process they can tie to the daemon: the pid the
   daemon reports over its socket, or, from an older daemon, `daemon.pid` while the daemon lock is held and only if
   that process is older than the file. A stale pid left by a crash or a reboot is never signalled.
+- With the plugin, `daleq watch` puts a line into the live Claude Code session when a job ends or becomes ready.
+  The line names the job by its label, or the start of its command, and gives the watchdog's reason, which for
+  `fail_on` quotes the output line that matched: text a job wrote reaches the agent without the agent asking for
+  it. It is cut to one line of printable characters (label 60, reason 160). `DALEQ_WATCH=off` turns the lines off.
 - It has no telemetry.
 
 ## Verifying a download
