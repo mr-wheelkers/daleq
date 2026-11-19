@@ -62,7 +62,7 @@ func StatePatterns(full bool) []string {
 		p = append(p, "cluster/"+f)
 	}
 	if full {
-		p = append(p, "cluster/ca.key", "jobs/*/output.log", "jobs/*/output.*.seg", "jobs/*/result.json")
+		p = append(p, "cluster/ca.key", "jobs/*/output.log", "jobs/*/output.*.seg", "jobs/*/output.idx", "jobs/*/result.json")
 	}
 	return p
 }

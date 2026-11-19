@@ -4,8 +4,8 @@ package store
 // "OFFSET SECOND [WIDTH]" line per entry. An entry says that the bytes from the logical OFFSET up to the next entry
 // were written during the WIDTH seconds (1 when left out) that start at the unix time SECOND. The log writer adds
 // an entry, before the bytes it describes, when output arrives in a new second, so a silent job adds nothing. After
-// every stampBand entries the seconds are counted in twice as coarse steps: a job printing all day and night keeps
-// the index under a megabyte for almost three days, and it grows by one band per doubling of the run time.
+// every stampBand entries (about 0.4 MB) the seconds are counted in twice as coarse steps, so the index grows by
+// one such band per doubling of the run time: a job that prints every second for a week has about 2 MB of it.
 //
 // The index always starts with the stream (offset 0). A log that already has output and no index was written by a
 // daleq without one, and stays without: a time window on it is refused, never guessed.
