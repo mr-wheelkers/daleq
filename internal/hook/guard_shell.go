@@ -119,12 +119,10 @@ func gitCommand(args []string) (sub string, rest []string, elsewhere bool) {
 }
 
 func guardShell(in *guardInput, l lang, mode string) string {
-	p := loadPolicy(in.Cwd, mode)
-	if p == nil {
-		return ""
-	}
-	if why := p.checkShell(in.ToolInput.Command, in.Cwd, l, true, 0); why != "" {
-		return guardMessage("command "+why, p.source)
+	for _, p := range policies(in.Cwd, mode) {
+		if why := p.checkShell(in.ToolInput.Command, in.Cwd, l, true, 0); why != "" {
+			return guardMessage("command "+why, p.source)
+		}
 	}
 	return ""
 }

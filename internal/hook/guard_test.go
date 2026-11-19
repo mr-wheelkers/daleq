@@ -412,3 +412,48 @@ func TestRun(t *testing.T) {
 		})
 	}
 }
+
+// A checkout inside a guarded one stays guarded, so giving a directory a .git of its own is no way out; a
+// separate project keeps its own setting.
+func TestGuardCoversNestedCheckouts(t *testing.T) {
+	dir := guardRepo(t)
+	t.Setenv(GuardEnv, "")
+	if err := os.Mkdir(filepath.Join(dir, "pkg", ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := Guard(hookInput(t, "Edit", dir, edit("pkg/a_test.go", "1", "2"))); !strings.Contains(got, "existing test file (pkg/a_test.go") {
+		t.Fatalf("pkg/.git took pkg out of the guard: %q", got)
+	}
+	if got := Guard(hookInput(t, "Bash", filepath.Join(dir, "pkg"), map[string]any{"command": "rm a_test.go"})); !strings.Contains(got, "deletes an existing test file") {
+		t.Fatalf("from inside pkg: %q", got)
+	}
+	if got := Guard(hookInput(t, "Write", dir, write("pkg/fresh_test.go", "package pkg\n"))); got != "" {
+		t.Fatalf("a new test in the nested checkout was blocked: %s", got)
+	}
+
+	other := t.TempDir() // a project of its own, guard off
+	writeFile(t, filepath.Join(other, ".daleq.toml"), "[env]\nA = \"1\"\n")
+	writeFile(t, filepath.Join(other, "b_test.go"), "package b\n")
+	if got := Guard(hookInput(t, "Edit", dir, edit(filepath.Join(other, "b_test.go"), "b", "c"))); got != "" {
+		t.Fatalf("another project's test was blocked by this session's guard: %s", got)
+	}
+	loose := filepath.Join(t.TempDir(), "c_test.go") // in no project: the session's guard holds
+	writeFile(t, loose, "package c\n")
+	if got := Guard(hookInput(t, "Edit", dir, edit(loose, "c", "d"))); !strings.Contains(got, "existing test file") {
+		t.Fatalf("a test outside any project was not protected: %q", got)
+	}
+}
+
+func TestGuardStatus(t *testing.T) {
+	dir := guardRepo(t)
+	for env, want := range map[string]string{"": "agents may add tests", "off": "puts tests in scope"} {
+		t.Setenv(GuardEnv, env)
+		if got := GuardStatus(filepath.Join(dir, "pkg")); !strings.Contains(got, "test guard on here") || !strings.Contains(got, want) {
+			t.Errorf("%s=%q: %q", GuardEnv, env, got)
+		}
+	}
+	t.Setenv(GuardEnv, "")
+	if got := GuardStatus(t.TempDir()); got != "" {
+		t.Errorf("outside a project: %q", got)
+	}
+}

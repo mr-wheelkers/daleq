@@ -99,6 +99,16 @@ the command (`$TOOL_BIN …`), or pass the variable with the job's `env`; don't 
 around it, that file is the user's. `project_env_overrides` lists project variables that replace one the job would
 have inherited.
 
+## Test guard
+
+A project can turn on a guard in the same hook (`[guard] tests = true` in `.daleq.toml`). There you may add new
+test files, and rework the ones your branch added, but not change, skip, move or delete the tests, snapshots and
+golden files that were already there, and not lower coverage thresholds, with Edit, Write or a shell command. When
+the guard blocks you: do not look for another way (a script, `sed -i`, a copy of the file, a special case in the
+code so the test passes). If the existing test is wrong or contradicts the task, stop and tell the user which test,
+what you would change and why. Only the user can put tests in scope, by starting the session with
+`DALEQ_GUARD_TESTS=off`; do not set that variable, edit `[guard]` or Claude Code's settings to get past it.
+
 ## Keeping the machine awake
 
 daleq keeps the machine from idle-sleeping while builds and tests are queued or running, on its own. Servers and

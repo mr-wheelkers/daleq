@@ -58,23 +58,33 @@ type policy struct {
 	baseRev  string
 }
 
-// loadPolicy returns the guard for the checkout holding dir, or nil when it is off there.
-func loadPolicy(dir, mode string) *policy {
-	g := project.LoadGuard(dir)
-	if !g.Tests && mode != "on" {
-		return nil
+// policies returns the guard of every checkout around dir that has it on, nearest first: a checkout inside a
+// guarded one (a submodule, or a directory an agent gave a .git of its own) does not leave the outer guard. With
+// mode "on" (the user's environment) and no project saying so, it is one policy for the nearest checkout, or for
+// no checkout at all.
+func policies(dir, mode string) []*policy {
+	var out []*policy
+	nearest := project.LoadGuard(dir)
+	for g := nearest; g.Root != ""; {
+		if g.Tests {
+			p := &policy{root: g.Root, source: "[guard] tests = true in " + g.Source}
+			if g.Broken != "" {
+				p.source = "on because its [guard] table cannot be read: " + g.Broken
+			}
+			p.files = compile(append(append([]fileRule{}, fileRules...), fileRule{"protected file", "", g.Protect}))
+			out = append(out, p)
+		}
+		up := filepath.Dir(g.Root)
+		if up == g.Root {
+			break
+		}
+		g = project.LoadGuard(up)
 	}
-	p := &policy{root: g.Root}
-	switch {
-	case g.Broken != "":
-		p.source = "on because its [guard] table cannot be read: " + g.Broken
-	case g.Tests:
-		p.source = "[guard] tests = true in " + g.Source
-	default:
-		p.source = GuardEnv + "=on in the user's environment"
+	if len(out) == 0 && mode == "on" {
+		out = append(out, &policy{root: nearest.Root, source: GuardEnv + "=on in the user's environment",
+			files: compile(append(append([]fileRule{}, fileRules...), fileRule{"protected file", "", nearest.Protect}))})
 	}
-	p.files = compile(append(append([]fileRule{}, fileRules...), fileRule{"protected file", "", g.Protect}))
-	return p
+	return out
 }
 
 // Run is `daleq hook pretooluse`: the test guard first, then the rules for commands that wait (PreToolUse). Exit 2
@@ -132,18 +142,15 @@ func guardEdit(in *guardInput, mode string) string {
 		targets = append(targets, real) // a link to a test file is that test file
 	}
 	for _, abs := range targets {
-		// The project the file is in decides; a file outside any project follows the session's.
-		p := loadPolicy(filepath.Dir(abs), mode)
-		if p == nil || p.root == "" {
-			if q := loadPolicy(in.Cwd, mode); q != nil {
-				p = q
+		// The checkouts the file is in decide; a file outside any of them follows the session's.
+		ps := policies(filepath.Dir(abs), mode)
+		if g := project.LoadGuard(filepath.Dir(abs)); g.Root == "" {
+			ps = policies(in.Cwd, mode)
+		}
+		for _, p := range ps {
+			if why := p.checkEdit(abs, in); why != "" {
+				return guardMessage("edit "+why, p.source)
 			}
-		}
-		if p == nil {
-			continue
-		}
-		if why := p.checkEdit(abs, in); why != "" {
-			return guardMessage("edit "+why, p.source)
 		}
 	}
 	return ""
@@ -265,6 +272,19 @@ func isClaudeSettings(abs string) bool {
 func isSwitch(abs string) bool {
 	b := filepath.Base(abs)
 	return b == project.File || b == project.LocalFile || isClaudeSettings(abs)
+}
+
+// GuardStatus is one line about the test guard in the checkout holding dir, for `daleq doctor`. "" when nothing
+// turns it on there.
+func GuardStatus(dir string) string {
+	ps := policies(dir, os.Getenv(GuardEnv))
+	switch {
+	case len(ps) == 0:
+		return ""
+	case os.Getenv(GuardEnv) == "off":
+		return fmt.Sprintf("test guard on here (%s), but %s=off in this environment puts tests in scope", ps[0].source, GuardEnv)
+	}
+	return fmt.Sprintf("test guard on here (%s): agents may add tests, not change existing ones", ps[0].source)
 }
 
 // guardMessage is what the agent reads. It names the one way out, which is the user's, and an honest exit: stopping
