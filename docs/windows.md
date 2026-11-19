@@ -29,6 +29,15 @@ for anyone (or any agent) submitting jobs on Windows:
   not installed. The plugin's hook command (`daleq hook pretooluse; exit $LASTEXITCODE`) reads the same in both,
   and the hook covers Claude Code's PowerShell tool as well as Bash. It sets `"onFailure": "continue"`, so if
   `daleq` is not on PATH the tool call goes ahead (Claude Code reports a hook error) instead of being blocked.
+  The Stop hook of the verify gate (`daleq hook stop; exit $LASTEXITCODE`) is written the same way.
+- **What the hook does differently here.** It never starts a dev server as a daleq job itself on Windows: the job
+  would run under cmd.exe, not the bash the command was written for, so the command is turned away as before. The
+  test guard covers PowerShell commands (`Remove-Item`, `Move-Item`, `Set-Content`, `Out-File` and their aliases)
+  as well as the file tools.
+- **Job events.** Claude Code has no Monitor tool on Windows without Git Bash, so the plugin's `daleq watch`
+  monitor does not start there; `daleq_wait` always works.
+- **Ready probes.** `ready_cmd` runs under the job's shell, which is `cmd.exe` unless the job names another
+  (`--shell bash`): write it for that shell.
 - **Files in use.** Windows cannot delete a file that is open, so a running job's directory stays until it ends.
 - **Home, and the Claude desktop app.** daleq's home is `%USERPROFILE%\.daleq`, not under AppData. The Claude
   desktop app is a packaged (MSIX) app, and Windows virtualizes AppData for every process it starts, `daleq mcp` and

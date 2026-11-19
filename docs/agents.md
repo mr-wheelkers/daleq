@@ -45,6 +45,19 @@ section where the instruction file has room. What it says about Claude Code's Ba
   `tool_input.command`. It acts only when `tool_name` is `Bash` or `PowerShell`, and it turns a command away with
   exit code 2 and the reason on stderr. An agent whose hooks send another tool name gets every command let
   through. Each section below says how close that agent's hooks are.
+- **The hook's rewrite.** For a plain dev server command the hook does not exit 2: it prints Claude Code's JSON
+  answer (`hookSpecificOutput` with `updatedInput`, the command replaced by a `daleq submit`) and exits 0
+  ([README](../README.md#troubleshooting)). An agent that does not apply that answer runs the original command.
+  So under another agent set `DALEQ_HOOK=deny`, as the examples below do: the hook then only ever turns commands
+  away.
+- **The test guard** ([README](../README.md#test-guard)) reads Claude Code's file tools by name (`Edit`, `Write`,
+  `MultiEdit`, `NotebookEdit`, with `file_path`, `content`, `old_string` and `new_string`) and shell commands as
+  above. Under an agent whose file tool has another name or other fields it sees the shell commands at most.
+  `scripts/check-test-integrity.sh` in CI does not depend on the agent.
+- **The verify gate.** `daleq hook stop` reads Claude Code's Stop input (`stop_hook_active`,
+  `last_assistant_message`) and answers with its JSON (`decision`, `reason`). No section below sets it up.
+- **Job events.** The monitor that runs `daleq watch` is part of the Claude Code plugin. Elsewhere `daleq watch`
+  in a terminal prints the same lines, and `daleq_wait` is how the agent hears about a job.
 - **Deny rules.** daleq refuses a job that matches a `Bash(…)` deny rule in Claude Code's settings. It does not
   read any other agent's permission rules, and a command sent through daleq is not checked by that agent's shell
   rules or sandbox: to the agent it is an argument of `daleq_submit`. Keep that tool on "ask" if you want to see
@@ -87,7 +100,7 @@ is:
 {
   "hooks": {
     "PreToolUse": [
-      {"matcher": "Bash", "hooks": [{"type": "command", "command": "daleq hook pretooluse"}]}
+      {"matcher": "Bash", "hooks": [{"type": "command", "command": "DALEQ_HOOK=deny daleq hook pretooluse"}]}
     ]
   }
 }
@@ -162,8 +175,8 @@ such as `Bash`, and exit code 2 denies the call. That is close to what daleq's h
     "PreToolUse": [
       {
         "type": "command",
-        "bash": "daleq hook pretooluse",
-        "powershell": "daleq hook pretooluse; exit $LASTEXITCODE",
+        "bash": "DALEQ_HOOK=deny daleq hook pretooluse",
+        "powershell": "$env:DALEQ_HOOK = 'deny'; daleq hook pretooluse; exit $LASTEXITCODE",
         "timeoutSec": 10
       }
     ]
