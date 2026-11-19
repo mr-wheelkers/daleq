@@ -281,6 +281,7 @@ func tools() []any {
 				"priority":         num("Higher runs first (default 0); waiting jobs gain priority over time"),
 				"key":              str("Idempotency key; default derived from cmd+cwd+env and the source tree. A key you choose applies within cwd: the same key in another directory is another job. \"-\" disables."),
 				"force":            boolean("Run again even if the key matches a finished success"),
+				"reuse_on":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Globs (relative to cwd, ** crosses directories) of the files the result depends on, e.g. [\"**/*.go\", \"go.mod\", \"go.sum\"]: a finished success is reused while they are unchanged, whatever else in the tree changed (default: the whole tree). A glob that matches no file: the whole tree again, and reuse_fallback says why. The result's reuse_on names the globs the key covered, also when a task set them"},
 				"timeout_sec":      num("Wall-clock limit, also for a ready server (default 1800, max 21600; a larger value is lowered to the max)"),
 				"idle_timeout_sec": num("Kill after this long without output (default 600, 0 = off; not applied once ready)"),
 				"fail_on":          str("Regex on output that ends the job as failed (e.g. a fatal error line)"),
@@ -427,6 +428,10 @@ type summary struct {
 
 	// submit: those of project_env that replace a variable the submitter had, which the job would have inherited
 	ProjectEnvOverrides []string `json:"project_env_overrides,omitempty"`
+
+	// submit: the key covered only the files matching these globs, or why it covered the whole tree after all
+	ReuseOn       []string `json:"reuse_on,omitempty"`
+	ReuseFallback string   `json:"reuse_fallback,omitempty"`
 }
 
 // FailureLine matches the lines test runners and compilers print when something failed. A succeeded job whose tail
@@ -488,8 +493,12 @@ func summarize(v model.View) summary {
 	if v.Attached {
 		// The command did not run now: say so, so a stale result is never mistaken for a fresh one.
 		if v.FinishedAt != nil {
-			s.Next = strings.TrimPrefix(s.Next+"; ", "; ") + fmt.Sprintf("this is an earlier run of the same command in the same tree, finished %s ago; force=true runs it again",
-				time.Since(*v.FinishedAt).Round(time.Second))
+			on := "in the same tree"
+			if g := v.Request.ReuseOn; len(g) > 0 && v.Request.ReuseFallback == "" {
+				on = "with the same files matching " + strings.Join(g, ", ") + " (reuse_on: no other file was compared)"
+			}
+			s.Next = strings.TrimPrefix(s.Next+"; ", "; ") + fmt.Sprintf("this is an earlier run of the same command %s, finished %s ago; force=true runs it again",
+				on, time.Since(*v.FinishedAt).Round(time.Second))
 		} else {
 			s.Next = "the same command was already " + string(v.State) + "; attached to it. " + s.Next
 		}
@@ -738,6 +747,9 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 				s.Adjusted = append(s.Adjusted, fmt.Sprintf("timeout_sec %d is over the daemon's cap: the job runs with %d", a.TimeoutSec, v.Request.TimeoutSec))
 			}
 			s.ProjectEnvOverrides = applied.Overrides
+			if s.ReuseFallback = v.Request.ReuseFallback; s.ReuseFallback == "" {
+				s.ReuseOn = v.Request.ReuseOn
+			}
 			if !v.Attached {
 				s.Previous = previousRun(cl, v, r.Force)
 			}

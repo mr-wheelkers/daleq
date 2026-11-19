@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/mr-wheelkers/daleq/internal/capability"
+	"github.com/mr-wheelkers/daleq/internal/fingerprint"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/tomlite"
@@ -37,6 +38,7 @@ type Applied struct {
 	Task      string   // the task it ran, when the request named one
 	Pinned    bool     // it pinned the job to this machine, because a value only makes sense here
 	Ignored   []string // keys this daleq does not know (a newer one wrote them, or a typo): skipped, not fatal
+	ReuseOn   []string // the task's reuse_on, when it narrowed the request's key: the caller did not ask for it, so it is told
 }
 
 // Task is a named command of the project: `daleq run NAME`, or task over MCP.
@@ -55,6 +57,7 @@ type Task struct {
 	Locks       []string `json:"locks,omitempty"`
 	Resources   []string `json:"resources,omitempty"` // pool slots the task needs: "watch", "sim:2"
 	Outputs     []string `json:"outputs,omitempty"`
+	ReuseOn     []string `json:"reuse_on,omitempty"` // globs of the files its result depends on (default: the whole tree)
 
 	env   map[string]variable
 	local bool // something in it came from the machine's own file
@@ -180,6 +183,9 @@ func Apply(r *model.Request) (Applied, error) {
 		}
 		if len(r.Outputs) == 0 {
 			r.Outputs = t.Outputs
+		}
+		if len(r.ReuseOn) == 0 {
+			r.ReuseOn, out.ReuseOn = t.ReuseOn, t.ReuseOn
 		}
 		for _, rs := range t.Resources {
 			name, n, _ := ParseResource(rs) // checked when the file was read
@@ -703,9 +709,15 @@ func (c *config) setTask(rest string, v tomlite.Value, root, main string, local 
 		}
 	case "outputs":
 		t.Outputs, err = list()
+	case "reuse_on":
+		if t.ReuseOn, err = list(); err == nil {
+			if gerr := fingerprint.CheckGlobs(t.ReuseOn); gerr != nil {
+				return fmt.Errorf("%s: %v", key, gerr)
+			}
+		}
 	default:
 		return fmt.Errorf("%w %s (a task has cmd, dir, description, kind, weight, timeout, idle_timeout, "+
-			"fail_on, ready_on, needs, locks, resources, outputs and [tasks.%s.env])", errUnknown, key, name)
+			"fail_on, ready_on, needs, locks, resources, outputs, reuse_on and [tasks.%s.env])", errUnknown, key, name)
 	}
 	return err
 }
