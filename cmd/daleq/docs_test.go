@@ -324,9 +324,9 @@ func gatherFacts(t *testing.T) *docsFacts {
 				}
 			}
 		}
-		var any any
-		json.Unmarshal(tool.InputSchema, &any)
-		walk(any)
+		var whole any
+		json.Unmarshal(tool.InputSchema, &whole)
+		walk(whole)
 	}
 
 	// config.json keys.
