@@ -97,6 +97,13 @@ that means, and what daleq does about it:
   while git does not track it, may set them: it is your file, as trusted as your shell profile, so anything that
   can write it (an agent with file access included) can change your jobs the same way. Submit names every
   variable the project set and which ones replace an inherited value (`project_env`, `project_env_overrides`).
+- **The verify gate starts nothing that nobody ran.** With `[verify]` in a `.daleq.toml`, the Stop hook checks
+  the named tasks when Claude stops. It reruns a task only when the same command, directory and environment were
+  run on purpose before (`daleq run`, `daleq_submit`), which went through your approval; otherwise it asks the
+  agent to run it and starts nothing. It submits like every other client, so your deny rules and the variables a
+  committed file may not set hold. What a committed `[verify]` gains is that it can send an agent back to work,
+  at most three times in a row, and every stop that goes through unverified is shown to you. As with any task, a
+  script the command names can change without the command changing.
 - **Jobs outlive the session.** A job keeps running after the agent's turn or session ends, can wait on others
   (`--after`), and in a cluster can run on another machine you joined. `daleq list` and `daleq top` show what is
   running; `daleq cancel` stops a job's whole process tree.

@@ -59,6 +59,7 @@ type stopInput struct {
 	SessionID   string `json:"session_id"`
 	Cwd         string `json:"cwd"`
 	Active      bool   `json:"stop_hook_active"` // Claude Code is already continuing because a Stop hook blocked
+	Mode        string `json:"permission_mode"`
 	LastMessage string `json:"last_assistant_message"`
 }
 
@@ -123,6 +124,9 @@ func stop(in io.Reader, stdout io.Writer, cl client.Client, wait time.Duration, 
 	}
 	if err := json.NewDecoder(br).Decode(&h); err != nil {
 		return 0
+	}
+	if h.Mode == "plan" {
+		return 0 // in plan mode the agent changes nothing, so there is nothing new to check and nothing it could fix
 	}
 	if h.Cwd == "" {
 		h.Cwd, _ = os.Getwd()

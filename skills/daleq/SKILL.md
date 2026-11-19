@@ -112,6 +112,15 @@ task brings its own directory, timeout, weight, `fail_on`/`ready_on`, env and ne
 once with what to install (`project_needs` names what it added). A success is reused only while the tools it ran with
 keep their versions: after an upgrade, `previous` says `tools changed since: go 1.23.1 → 1.23.2`.
 
+**Verify gate.** A project with `[verify] tasks = [...]` in `.daleq.toml` checks those tasks when you stop. If one
+does not pass you are sent back with its job id and first failure lines (`daleq_logs` has the rest): fix the cause,
+never the test, and finish again. A failed job stands while the tree is unchanged; `daleq run NAME` runs it again.
+`never run here` means run the task once yourself (`daleq run NAME`, or `daleq_submit {"task": NAME}`): the hook
+only reruns what was run on purpose. If a task cannot pass for a reason outside your work (a missing tool or
+secret, a failure that was there before), tell the user why and end your reply with the line
+`daleq-verify: impossible TASK: REASON`. The user is shown it; it is not for a failure you caused. Do not turn
+the gate off yourself (`[verify]`, `.daleq.local.toml`, `DALEQ_HOOK`): that is the user's decision.
+
 ## On Windows
 
 daleq does not paper over cmd.exe and PowerShell; write commands for the shell that will run them.

@@ -118,6 +118,7 @@ type stopCall struct {
 	session string
 	active  bool
 	message string
+	mode    string
 	wait    time.Duration
 }
 
@@ -131,7 +132,7 @@ func fire(t *testing.T, cl client.Client, dir string, c stopCall) (stopOutput, s
 		c.wait = 20 * time.Second
 	}
 	in, _ := json.Marshal(map[string]any{"session_id": c.session, "cwd": dir, "hook_event_name": "Stop",
-		"stop_hook_active": c.active, "last_assistant_message": c.message})
+		"stop_hook_active": c.active, "last_assistant_message": c.message, "permission_mode": c.mode})
 	var stdout bytes.Buffer
 	if code := stop(bytes.NewReader(in), &stdout, cl, c.wait, StopBlocks); code != 0 {
 		t.Fatalf("exit %d: the hook answers in JSON and always exits 0", code)
@@ -373,6 +374,33 @@ func TestStopNeverBlocksOnBrokenSettings(t *testing.T) {
 	}
 	if n := jobCount(t, cl); n != 0 {
 		t.Fatalf("broken settings ran something: %d jobs", n)
+	}
+}
+
+// Without a daemon nothing can be checked, and nobody is held on that.
+func TestStopWithoutADaemonLetsTheStopThrough(t *testing.T) {
+	t.Setenv("DALEQ_HOOK", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("DALEQ_SOCKET", filepath.Join(t.TempDir(), "none.sock"))
+	cl := client.Client{Paths: store.Paths{Root: t.TempDir()}} // cannot reach a daemon, and does not start one
+	dir := verifyProject(t, "")
+	write(t, dir, "broken", "")
+	out, raw := fire(t, cl, dir, stopCall{})
+	if out.Decision != "" || !strings.Contains(out.SystemMessage, "not checked, daleq is not reachable") {
+		t.Fatalf("want the stop let through with a note, got %s", raw)
+	}
+}
+
+func TestStopInPlanModeIsLeftAlone(t *testing.T) {
+	cl := stopDaemon(t)
+	dir := verifyProject(t, "")
+	runTask(t, cl, dir, "test", true)
+	write(t, dir, "broken", "")
+	if _, raw := fire(t, cl, dir, stopCall{mode: "plan"}); raw != "" || jobCount(t, cl) != 1 {
+		t.Fatalf("plan mode: want nothing at all, got %q, %d jobs", raw, jobCount(t, cl))
+	}
+	if out, raw := fire(t, cl, dir, stopCall{mode: "default"}); out.Decision != "block" {
+		t.Fatalf("default mode: want a block, got %s", raw)
 	}
 }
 
