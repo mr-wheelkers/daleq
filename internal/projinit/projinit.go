@@ -542,6 +542,8 @@ func starterToml(tasks []task, requires map[string]string) []byte {
 	var b strings.Builder
 	b.WriteString("# daleq's settings for this project. `daleq tasks` lists the tasks, `daleq run NAME` runs one.\n")
 	b.WriteString("# Written by `daleq init` from what it found here: edit freely. Keys: the Tasks paragraph of https://github.com/" + Repo + "#use\n")
+	b.WriteString("# A result is reused until anything in the tree changes. A task can name the files it depends on instead:\n" +
+		"#   reuse_on = [\"**/*.go\", \"go.mod\", \"go.sum\"]   (every file its command reads: a missed one gives a stale result)\n")
 	if len(requires) > 0 {
 		b.WriteString("\n[requires]\n")
 		names := make([]string, 0, len(requires))

@@ -231,6 +231,25 @@ privately, as described in [SECURITY.md](SECURITY.md).
   `--force` to rerun. Your own key applies within its working directory: the same key from another repository or
   worktree is a separate job, and a key held by a running job with another command in the same directory is
   refused. A key used as a ref (`daleq status build`) names the latest job with that key, from any directory.
+- **Reuse on chosen files.** By default any change in the tree runs the command again, a README edit included.
+  `--reuse-on GLOB` (repeatable; MCP `reuse_on`; `reuse_on = […]` in a task) names the files the result depends on:
+  `--reuse-on '**/*.go' --reuse-on go.mod --reuse-on go.sum`. The fingerprint then covers the contents of the
+  tracked and untracked files that match, plus the files the command names. It leaves out the rest of the tree and
+  HEAD, so a commit that touches none of them reuses the result too. Globs are relative to the job's directory:
+  `*`, `?` and `[a-z]` match within one name, `**` crosses directories (`**/*.go` includes `main.go`), `dir/` is
+  everything in it, and `../` may reach up inside the checkout. Gitignored files are not looked at, as in the
+  default.
+  - It fails closed. When a glob matches no file (a typo, a file that does not exist yet), reaches outside the
+    checkout, or the checkout holds a submodule or another repository, the key covers the whole tree again and
+    the submit says why (a warning on stderr; `reuse_fallback` over MCP). A result keyed on globs is never reused
+    by a submit without them, or with other globs.
+  - It is always said. A reused result reads `REUSED: … with the same files matching **/*.go, go.mod (reuse_on: no
+    other file was compared)`, MCP results carry `reuse_on`, and a task that brings its own globs prints them on
+    every submit. A repository's `.daleq.toml` can set them only for its own named tasks, never for other
+    commands. Your `--reuse-on` wins over the task's (`'**'` is every file again), and `reuse_on = []` for the
+    task in `.daleq.local.toml` turns its globs off.
+  - A glob that misses a file the result depends on (a fixture, an embedded file, a config) reuses a stale
+    result. List everything the command reads, or leave the default.
 - **Bounded waits.**
   - A server-side `wait` blocks at most 120 s.
   - `daleq submit --wait` / `daleq wait` block at most `--max-wait`: default 540 s, under an agent's 10-minute
@@ -249,7 +268,7 @@ Exit codes: 0 succeeded, 1 failed, 3 timed out / idle-killed, 4 orphaned or daem
 daleq submit [flags] -- CMD...      # prints the id; --wait / --until-ready to block (bounded); -q: short result, -qq: tail only on failure (a test summary line on success; --summary RE)
     # jobs get the daemon's environment: --env K=V, --pass-env NAME|PREFIX* for the shell's; --ok-exit 77
     # one CMD argument is a shell command ('make test | tail'); several reach the program as typed (-- grep "a b" f)
-    --kind cpu|io  --weight N  --priority N  --key K  --force
+    --kind cpu|io  --weight N  --priority N  --key K  --force  --reuse-on GLOB
     --timeout SEC  --idle-timeout SEC  --fail-on RE  --ready-on RE
     --lock NAME[:shared]  --resource POOL[:N]  --env K=V  --cwd DIR  --label TEXT  --max-wait SEC  --json
 daleq status [REF] [--json]          # REF = id, key, or a unique part of an id
@@ -378,7 +397,7 @@ its command; it is `submit --wait --task test`, so every submit flag works and w
 without waiting, use `daleq submit --task test [-- ARGS]`, which prints the job id at once. Over MCP:
 `daleq_tasks`, and `daleq_submit` with `task` and `task_args`. A task runs in its `dir` from wherever you are in the
 checkout. Its keys are `cmd` (required), `dir`, `description`, `kind`, `weight`, `timeout`, `idle_timeout`,
-`fail_on`, `ready_on`, `needs`, `locks`, `resources` (pool slots, e.g. `["watch"]` or `["sim:2"]`), `outputs` and `[tasks.NAME.env]`. `.daleq.local.toml` can change a task for
+`fail_on`, `ready_on`, `needs`, `locks`, `resources` (pool slots, e.g. `["watch"]` or `["sim:2"]`), `outputs`, `reuse_on` (globs of the files its result depends on, e.g. `["**/*.go", "go.mod", "go.sum"]`; see Reuse on chosen files) and `[tasks.NAME.env]`. `.daleq.local.toml` can change a task for
 one machine, which then keeps it on that machine. Nothing runs a task unless it is asked for by name, and the
 submit prints the command it expanded to.
 
