@@ -50,7 +50,7 @@ tool's ignore option.
 | --- | --- |
 | build / test suite | `kind: cpu`, `weight` 2–4 for heavy builds, 1 for lint/unit tests |
 | download, install, API polling | `kind: io` |
-| dev server, emulator, anything you use while it runs | `kind: io`, `ready_on: "listening on|ready in"`, then `daleq_wait` with `until_ready: true`; `daleq_cancel` when done. The wall clock (`timeout_sec`, default 1800) stops it even when ready (`stops_at` in the result): pass up to `timeout_sec: 21600` for a server you need longer |
+| dev server, emulator, anything you use while it runs | `kind: io`, `ready_on: "listening on|ready in"`, then `daleq_wait` with `until_ready: true`; `daleq_cancel` when done. Without `timeout_sec` it runs until it is not needed (daleq asks after an hour, below); with one (up to `timeout_sec: 21600`) the wall clock stops it even when ready. `stops_at` in the result says when |
 | fail fast on a known fatal line | `fail_on: "FATAL|npm ERR!|error: linker"` |
 | long build or suite (over 30 min) | `timeout_sec` up to 21600; a larger value is lowered to that (`adjusted` in the result says so) |
 | legitimately silent for long (big link step, model download without progress) | `idle_timeout_sec: 1800` (0 = off) |
