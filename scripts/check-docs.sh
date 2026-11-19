@@ -4,7 +4,7 @@
 # `daleq mcp` lists; .daleq.toml examples and key lists against the project parser; config.json keys against the
 # daemon's; DALEQ_* variables and field names against the source; relative links and repository paths against the
 # files. The check is TestDocs in cmd/daleq/docs_test.go, which also says how to teach it an exception. CI runs
-# this on every push.
+# this on every push to main and every pull request.
 #
 #   scripts/check-docs.sh       failures only
 #   scripts/check-docs.sh -v    also how much it checked, and each code span it could not check ("assumption")

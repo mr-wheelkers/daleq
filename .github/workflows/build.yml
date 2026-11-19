@@ -1,7 +1,7 @@
-# Cross-compiles daleq for macOS, Linux and Windows (amd64 and arm64) on every push to main, and publishes those
-# binaries as a GitHub release when a v* tag is pushed. One Linux job: vet, the docs check, the plugin lints and the
-# build. The test suite runs locally (it is long and mostly exercises process trees, which would burn CI minutes
-# for little gain); the docs check is the one test run here, and it starts no process.
+# Cross-compiles daleq for macOS, Linux and Windows (amd64 and arm64) on every push to main and every pull request,
+# and publishes those binaries as a GitHub release when a v* tag is pushed. One Linux job: vet, the docs check, the
+# plugin lints and the build. The test suite runs locally (it is long and mostly exercises process trees, which
+# would burn CI minutes for little gain); the docs check is the one test run here, and it starts no process.
 # Released binaries carry GitHub build provenance attestations, which scripts/install-release.sh verifies with
 # `gh attestation verify`.
 name: build
@@ -10,6 +10,7 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+  pull_request:
   workflow_dispatch:
 
 concurrency:
