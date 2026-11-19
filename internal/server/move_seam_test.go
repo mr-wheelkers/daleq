@@ -47,11 +47,17 @@ func TestMoveCarriesTheLogIndexAndDropsTheHandedMark(t *testing.T) {
 	if s, _ := d.Status(job.ID); s.Handed != model.Succeeded {
 		t.Fatalf("status after the wait: handed %q", s.Handed)
 	}
-	// The coordinator's mirror of the node's output has the node's times.
+	// The coordinator's mirror of the node's output has the node's times. Which of the two lines the window
+	// holds depends on where in its second the job started (the index counts in seconds), so the test only asks
+	// that the window is read, holds the last line, and reads the same after the move.
 	window := LogOptions{Since: "+1s"}
 	before, err := d.LogsIn(job.ID, 0, 0, 0, window)
-	if err != nil || !strings.Contains(before.Text, "second") || strings.Contains(before.Text, "first") {
+	if err != nil || !strings.Contains(before.Text, "second") || before.Window == nil {
 		t.Fatalf("a window on the coordinator's mirror: %v %q", err, before.Text)
+	}
+	index, err := os.ReadFile(d.Paths.LogIndex(job.ID))
+	if err != nil || len(index) == 0 {
+		t.Fatalf("the coordinator's mirror has no time index: %v", err)
 	}
 	if _, err := os.Stat(far.Paths.JobDir(job.ID)); err == nil {
 		t.Fatal("the job is on the target's home before the move: the test would prove nothing")
@@ -77,6 +83,9 @@ func TestMoveCarriesTheLogIndexAndDropsTheHandedMark(t *testing.T) {
 			t.Fatalf("the state did not carry %s: %v", name, err)
 		}
 	}
+	if moved, err := os.ReadFile(far.Paths.LogIndex(job.ID)); err != nil || string(moved) != string(index) {
+		t.Fatalf("the time index changed on the way: %v\nwas %q\nis  %q", err, index, moved)
+	}
 	record, err := os.ReadFile(far.Paths.JobFile(job.ID))
 	if err != nil || strings.Contains(string(record), `"handed"`) {
 		t.Fatalf("the job's record carries the handed mark: %v\n%s", err, record)
@@ -101,7 +110,7 @@ func TestMoveCarriesTheLogIndexAndDropsTheHandedMark(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a window on the moved job: %v", err)
 	}
-	if after.Text != before.Text || after.Window == nil || before.Window == nil || *after.Window != *before.Window {
+	if after.Text != before.Text || after.Window == nil || *after.Window != *before.Window {
 		t.Fatalf("the window reads differently after the move:\nbefore %q %+v\nafter  %q %+v", before.Text, before.Window, after.Text, after.Window)
 	}
 	g, err := d2.GrepLogsIn(job.ID, "second", 0, 0, LogOptions{Since: "+1s", Before: 1})
