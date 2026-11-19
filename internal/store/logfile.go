@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -69,6 +70,9 @@ type LogWriter struct {
 	written int64 // logical size of the stream
 	// leftovers: a dropped segment could not be removed yet (Windows, a reader had it open); retried on rotation
 	leftovers bool
+	// The time index (logindex.go): idx is written from now's clock, or, with now nil, by Stamp alone.
+	idx stamper
+	now func() time.Time
 }
 
 // OpenLog opens a job's output for appending. capBytes <= 0 means no cap.
@@ -78,7 +82,8 @@ func OpenLog(p Paths, id string, capBytes int64) (*LogWriter, error) {
 		return nil, err
 	}
 	// Reopening (a log mirror after a restart) continues at the logical end, segments included.
-	w := &LogWriter{paths: p, id: id, head: f, written: p.LogSize(id)}
+	w := &LogWriter{paths: p, id: id, head: f, written: p.LogSize(id), now: time.Now}
+	w.idx = openStamper(p.LogIndex(id), w.written)
 	if capBytes > 0 {
 		w.headCap = max(capBytes/2, 1)
 		w.segCap = max(capBytes/4, 1)
@@ -89,6 +94,9 @@ func OpenLog(p Paths, id string, capBytes int64) (*LogWriter, error) {
 // Write appends to the stream; it always consumes all of b unless a file operation fails.
 func (w *LogWriter) Write(b []byte) (int, error) {
 	total := len(b)
+	if total > 0 && w.now != nil {
+		w.idx.stampNow(w.written, w.now())
+	}
 	for len(b) > 0 {
 		if w.headCap == 0 || w.written < w.headCap {
 			n := len(b)
@@ -170,6 +178,7 @@ func (w *LogWriter) Close() error {
 	if w.seg != nil {
 		w.seg.Close()
 	}
+	w.idx.close()
 	return w.head.Close()
 }
 
@@ -327,14 +336,18 @@ func cutLine(l string) string {
 // TailLines returns the last n lines of a job's output (reading at most the last 256 KiB), each cut at TailLineMax
 // bytes and at most TailMax bytes in all.
 func (p Paths) TailLines(id string, n int) string {
-	size := p.LogSize(id)
-	start := max(size-256*1024, 0)
+	return p.TailLinesIn(id, n, 0, p.LogSize(id))
+}
+
+// TailLinesIn is TailLines of the logical range [from, to) of the output.
+func (p Paths) TailLinesIn(id string, n int, from, size int64) string {
+	start := max(size-256*1024, from, 0)
 	text := strings.TrimRight(string(p.readRange(id, start, size)), "\n")
 	if text == "" {
 		return ""
 	}
 	lines := strings.Split(text, "\n")
-	if start > 0 && len(lines) > 1 {
+	if start > max(from, 0) && len(lines) > 1 {
 		lines = lines[1:] // the first one is probably cut
 	}
 	if len(lines) > n {
@@ -362,33 +375,97 @@ type GrepResult struct {
 // GrepLog scans a job's output from the logical offset for lines matching re, returning at most about maxBytes of
 // matches. Lines longer than 64 KiB are matched in 64 KiB pieces; a printed match is cut at 500 bytes.
 func (p Paths) GrepLog(id string, re *regexp.Regexp, offset, maxBytes int64) GrepResult {
+	return p.GrepLogIn(id, re, offset, maxBytes, GrepOptions{})
+}
+
+// GrepOptions widen or narrow GrepLog.
+type GrepOptions struct {
+	Before, After int   // lines of context to print before and after each match (grep -B, -A)
+	End           int64 // stop the scan at this logical offset (0 = the end of the output)
+}
+
+// GrepLogIn is GrepLog with options. With context, the lines around a match are "OFFSET- line", and "--" stands
+// between groups of lines that do not touch, as in grep -C; groups that touch or overlap are one group. Context
+// counts towards maxBytes like the matches: the first match is always printed, with as much of its leading context
+// as fits, and a result that stops at maxBytes may stop inside the context after a match (the next scan starts
+// there, and does not print the rest of it).
+func (p Paths) GrepLogIn(id string, re *regexp.Regexp, offset, maxBytes int64, o GrepOptions) GrepResult {
 	const chunk = 64 * 1024
 	var out strings.Builder
 	res := GrepResult{Next: max(offset, 0)}
 	pos := res.Next
 	var carry []byte
 	carryStart := pos
+	entry := func(at int64, sep string, line []byte) string {
+		if len(line) > 500 {
+			line = append(line[:500:500], "…"...)
+		}
+		return strconv.FormatInt(at, 10) + sep + string(line) + "\n"
+	}
+	var (
+		before   []string // the lines since the last printed one, o.Before at most: a match prints them first
+		beforeAt []int64
+		after    int // lines still to print after the last match
+		skipped  int // lines not printed since the last printed one
+	)
 	// emit reports whether the scan may go on.
 	emit := func(line []byte, at int64) bool {
 		line = bytes.TrimSuffix(line, []byte("\r"))
 		if !re.Match(line) {
+			if after > 0 {
+				e := entry(at, "- ", line)
+				if int64(out.Len()+len(e)) > maxBytes {
+					res.More, res.Next = true, at
+					return false
+				}
+				out.WriteString(e)
+				after--
+				return true
+			}
+			skipped++
+			if o.Before > 0 {
+				if len(before) == o.Before {
+					before, beforeAt = before[1:], beforeAt[1:]
+				}
+				before, beforeAt = append(before, entry(at, "- ", line)), append(beforeAt, at)
+			}
 			return true
 		}
-		if len(line) > 500 {
-			line = append(line[:500:500], "…"...)
+		e := entry(at, ": ", line)
+		lead := ""
+		if (o.Before > 0 || o.After > 0) && out.Len() > 0 && skipped > len(before) {
+			lead = "--\n" // lines were left out between the last group and this one
 		}
-		entry := strconv.FormatInt(at, 10) + ": " + string(line) + "\n"
-		if res.Matches > 0 && int64(out.Len()+len(entry)) > maxBytes {
+		need := len(lead) + len(e)
+		for _, b := range before {
+			need += len(b)
+		}
+		if res.Matches > 0 && int64(out.Len()+need) > maxBytes {
 			res.More, res.Next = true, at
+			if len(before) > 0 {
+				res.Next = beforeAt[0] // the next scan finds this match's leading context again
+			}
 			return false
 		}
-		out.WriteString(entry)
+		for len(before) > 0 && int64(need) > maxBytes {
+			need -= len(before[0])
+			before = before[1:]
+		}
+		out.WriteString(lead)
+		for _, b := range before {
+			out.WriteString(b)
+		}
+		out.WriteString(e)
 		res.Matches++
+		before, beforeAt, after, skipped = nil, nil, o.After, 0
 		return true
 	}
 	size := p.LogSize(id)
+	if o.End > 0 && o.End < size {
+		size = o.End
+	}
 	for pos < size {
-		data, next, err := p.ReadLog(id, pos, chunk)
+		data, next, err := p.ReadLog(id, pos, min(chunk, size-pos))
 		if err != nil || next <= pos {
 			break
 		}
