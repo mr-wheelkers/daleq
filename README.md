@@ -2,10 +2,47 @@
 
 *Named in homage to the Daleks: it exterminates hung processes.*
 
+**A job daemon for coding agents: every long command gets a watchdog and a durable result, and is never run twice
+on the same tree.**
+
 Coding agents hang on long commands. A build, a test suite or a dev server ties up the session, a rate-limit pause
 or a crash loses the result, and a process that never ends blocks the agent for good. daleq is a small local daemon
 that runs those commands for the agent instead: it hands back a job id at once, runs the command under watchdogs,
 and keeps every output and outcome on disk, so a long build started before a pause still has its result afterwards.
+
+## daleq or Claude Code's own background tasks
+
+Claude Code runs commands in the background by itself: Bash with `run_in_background`, a foreground command that
+moves to the background at its timeout, the Monitor tool, and `/tasks` to list and stop them. That needs no install
+and is enough for a command that ends while you are in the session. daleq is for what it leaves out:
+
+| | Claude Code's background tasks | daleq |
+| --- | --- | --- |
+| When Claude Code exits | Background tasks are cleaned up (they carry on if you background the session instead of exiting it) | The job runs on under its own supervisor; its output and outcome stay on disk for 7 days |
+| A command that hangs | No check for silence. No time limit in a local session; unattended runs (`claude -p`, the Agent SDK, CI, cloud) stop a background command after 30 minutes by default, 10 in some `claude -p` runs | Killed after 10 minutes without output, and at a wall clock (30 minutes by default, 6 hours at most) |
+| Failing early, a server being ready | Monitor passes each output line to Claude, which decides; a watch ends after 5 minutes by default, 30 at most | A regex ends the job as failed (`fail_on`) or marks it ready (`ready_on`); no model is asked |
+| The same command on an unchanged tree | Runs again | Returns the earlier success for 24 hours, with nothing declared: the key is the command plus a fingerprint of the git tree |
+| Long commands in the foreground | Moved to the background at their timeout, unless they start with `sleep` | A hook reads the command as a shell would and turns away ones that never end or only wait, before they start |
+| Several sessions or worktrees | Each has its own tasks; the docs describe no shared queue or locks | One queue for the machine: a CPU budget, priorities and named locks |
+| Simulators and other devices | Nothing | Pools with leases; a slot left in a bad state is healed before anyone reuses it |
+| Hearing about output | Monitor pushes lines into the conversation as they arrive | Asked for: `daleq_wait` in steps of at most 120 s, or a `notify` command when the job ends |
+| Permissions | They are Bash tool calls, under your permission rules and sandbox; Monitor follows the same Bash rules | Bash deny rules are honoured; allow and ask rules and the sandbox are not ([Permissions](#permissions)) |
+| Agents | Claude Code | Any MCP client or shell ([docs/agents.md](docs/agents.md); only Claude Code is tested) |
+
+The Claude Code column is from its [tools reference](https://code.claude.com/docs/en/tools-reference) and
+[interactive mode](https://code.claude.com/docs/en/interactive-mode) pages as of 2026-11-19; it changes often.
+
+**Prefer the native tools** when the command ends while the session is open and you are there to see it: a quick
+build, a dev server for the next ten minutes, a log to watch. There is nothing to install, Monitor tells Claude
+without being asked, and the command stays under your Bash permission rules and sandbox.
+
+**Prefer daleq** when the result must outlive the session (a rate-limit pause, a crash, tomorrow's session), when a
+command may hang without output, when several sessions or worktrees share the machine's cores or one simulator, or
+when the same build and tests are asked for again and again on an unchanged tree.
+
+Both can be installed together. By default daleq's hook also turns away dev servers, watch modes, followed logs and
+long sleeps that Claude asks to run in the background: add `# daleq:allow` to a command to run it natively, or set
+`DALEQ_HOOK=off`.
 
 ## What you get
 
@@ -39,6 +76,9 @@ The plugin brings the MCP server (`daleq mcp`), the hook (`daleq hook pretooluse
 agent when and how to use it, and `/daleq-status`.
 
 Without the plugin, install the binary yourself and add the MCP server: `claude mcp add daleq -- daleq mcp`.
+
+Other agents (Codex CLI, Cursor, GitHub Copilot, Gemini CLI) use the same MCP server and CLI:
+[docs/agents.md](docs/agents.md) has the setup for each, none of it tested yet.
 
 **Setting up a project.** `daleq init`, in a project's folder, prepares it so that everyone who opens it in Claude
 Code uses daleq:
@@ -412,7 +452,17 @@ go vet ./... && go test -race ./...
 ```
 
 CI (`.github/workflows/build.yml`) vets and cross-compiles every push to `main` for macOS, Linux and Windows on amd64
-and arm64 (`scripts/dist.sh`, kept as a build artifact for 7 days); it does not run the tests, which run locally.
+and arm64 (`scripts/dist.sh`, kept as a build artifact for 7 days); it does not run the test suite, which runs
+locally. It does run three checks, and fails on any of them:
+
+- `scripts/check-docs.sh`: every `daleq …` command and flag, MCP tool and argument, `.daleq.toml` and `config.json`
+  key, `DALEQ_*` variable, link and repository path in this README, `docs/`, `SECURITY.md`, the skill and the slash
+  commands must exist in the program. It is the `TestDocs` test; `scripts/check-docs.sh -v` lists what it could not
+  check.
+- `npx agnix@0.61.0 .` lints the skill, the hook configuration and the MCP configuration.
+- `claude plugin validate --strict .` checks the plugin and marketplace manifests. It needs Claude Code installed,
+  not signed in.
+
 Pushing a `v*` tag publishes those binaries and their `SHA256SUMS` as a GitHub release, which `/daleq-setup` and
 `scripts/install-release.sh` install from.
 
@@ -433,216 +483,30 @@ Plugins add job types and resource pools, all compiled into the one binary. A pl
 supervisor and watchdogs, leases slots from its pools, and returns a structured result. Slots left in a bad state
 (timeout, hang, crash) are healed before anyone reuses them.
 
-**iOS** (`--plugin ios`, simulator test runs; pools of iPhone, iPad and Apple Watch simulators):
+The iOS plugin (`--plugin ios`: pools of iPhone, iPad and Apple Watch simulators), pools of your own devices (the
+`shell` plugin, `plugins.shell` in `config.json`) and holding a device yourself (`daleq lease`) are described in
+[docs/plugins.md](docs/plugins.md).
 
-```bash
-cd MyApp && daleq submit --plugin ios --args '{"kind":"unit"}' --wait   # 0 passed, 1 failed, 2 build failed, 3 timeout, 4 infra
-daleq submit --plugin ios --args '{"pool":"watch"}' --wait              # the same on a watch simulator
-daleq submit --resource watch -- ./sim.sh test                          # any command, with a booted watch simulator
-daleq lease watch                                                       # one for yourself (screenshots, UI work)
-daleq pools                                                             # simulators: 2 of at most 3 up; sim/1 ready up …
-daleq pools reset sim/2                                                 # heal a slot again after fixing it
-```
+## Pipelines
 
-The pools are `sim` (iPhone), `ipad` and `watch`. They share one limit, `max_devices` (default 3, about what an
-M4 MacBook Air runs well): at most that many simulators are up at once across all three. A job or lease gets a
-booted simulator; one is booted for it on demand (cloned from a per-pool golden simulator the first time), and
-it stays up after use so the next job starts at once. When the limit is reached and another pool needs a device,
-an idle one is shut down for it. A job given a slot finds its simulator's name in `DALEQ_SLOT_<POOL>`
-(`simq-watch-1`), which `xcrun simctl` accepts in place of a UDID.
-
-While it runs, `daleq status`, `wait`, `top` and the MCP summaries show real counts read from xcodebuild's
-output: `running (building, targets 2/3)`, then `running (testing, tests 37)`. Targets are those the build has
-reached out of its dependency graph; xcodebuild prints no test total up front, so tests count without one.
-Counts only, never percentages: a percentage sits at 99% for minutes and says nothing. Plugins report them with
-`env.Progress(label, done, total)` (total 0 = unknown), usually from an `ExecOptions.OnLine` callback.
-
-Per project it reads `.simq.toml` (the settings file of simq, the tool this plugin replaces). Configure it in
-`config.json`:
-
-```json
-{"plugins": {"ios": {"max_devices": 3, "pools": {
-  "sim":   {"model": "iPhone 17", "runtime": "26.5"},
-  "watch": {"model": "Apple Watch Series 11 (46mm)", "size": 2},
-  "ipad":  {}}}}}
-```
-
-A pool's `kind` (iphone, ipad, watch) comes from its name unless set; `model` defaults to the newest device of
-its kind for the runtime, `runtime` to the newest installed, `size` to `max_devices`. Without `pools`, the older
-`workers`, `model` and `runtime` keys set the `sim` pool.
-
-**Your own devices.** The `shell` plugin turns any list of devices into a pool, with an optional heal command
-that gets `DALEQ_POOL` and `DALEQ_SLOT`:
-
-```json
-{"plugins": {"shell": {"phones": {"slots": ["R5CT01", "R5CT02"], "heal": "adb -s $DALEQ_SLOT reboot", "heal_timeout_sec": 300}}}}
-```
-
-`daleq submit --resource phones -- ./ui-tests.sh` waits for a free phone and passes its id in
-`DALEQ_SLOT_PHONES` (`phones:2` leases two, comma-separated). A run that times out, goes silent, is cancelled or
-loses its supervisor leaves its slot dirty, and the heal runs before anyone else gets it. A failed heal is retried
-after 30 s × failures, and three failures in a row mark the slot broken: `daleq doctor` reports it, queued jobs
-that can no longer be served fail with the reason, and `daleq pools reset phones/R5CT02` heals it again once you
-have fixed it.
-
-**Holding a device yourself.** Interactive work, such as screenshots or poking at a simulator's UI, is not one
-command, so an agent can lease a slot for itself instead of through a job (same machine only: the agent drives the
-device directly):
-
-```bash
-daleq lease sim --note "login screen screenshots"   # prints the lease id and DALEQ_SLOT_SIM=simq-2
-daleq lease renew lease-3f9a1c2e                    # or run any daleq command with DALEQ_LEASE=lease-3f9a1c2e
-daleq leases                                        # holder, time held, time active, idle, when it ends
-daleq release lease-3f9a1c2e                        # the slot is healed before anyone else gets it
-```
-
-The MCP server has the same as `daleq_lease` and `daleq_release`; every daleq tool call renews the leases taken
-through it, and they are released when the session ends. A lease is meant to be held only while it is used, so a
-holder that goes quiet loses it: after `--ttl` (120 s) without a call, a queued job that needs the pool may
-reclaim it; after `--lapse` (900 s) it ends anyway; and it ends after `--max` (2 h) however often it is renewed.
-A compacted, cooled-down or crashed session therefore never keeps a scarce device. However a lease ends, the slot
-is dirty and the plugin's heal runs before reuse. `daleq lease` exits 75 when no slot frees up within `--wait`.
-Each lease records its holder (`--holder`, default `$CLAUDE_CODE_SESSION_ID`, which Claude Code sets), the time held and the time active
-(within the TTL of a holder's call); `daleq pools`, `daleq doctor` and `daleq top` show them, with the last few
-ended leases and why they ended. Leases survive daemon restarts with the rest of `pools.json`.
+Submit a whole chain at once and it keeps moving while the agent sleeps: `--output` keeps a job's files, `--input`
+unpacks them into the next job's directory, `--after` only orders, and `daleq fetch` brings them to you. See
+[docs/pipelines.md](docs/pipelines.md).
 
 ## Several machines
 
-One queue can span several machines (a Mac, a Linux box, a Windows PC), connected over any network where they can
-reach each other: a LAN, Tailscale or WireGuard. One machine coordinates; every machine, the coordinator included,
-runs jobs as a node.
-
-```bash
-daleq cluster init --advertise mac.local        # on the coordinator: prints a one-time join command
-daleq cluster join mac.local:7787 TOKEN --ca FP # on each other machine
-daleq cluster status                            # role, coordinator, nodes and what each has
-daleq cluster token                             # another join command (each works once, for an hour)
-daleq cluster token --for NODE                  # a join command that re-admits NODE with a new certificate
-daleq cluster remove NODE                       # revoke a node's certificates
-daleq cluster leave                             # make this machine single again
-daleq cluster backup-ca DIR                     # keep the CA key safe (needed to recover the coordinator)
-```
-
-- **Security.** `cluster init` creates a small certificate authority. Joining sends a certificate request with
-  the token over TLS pinned to the CA fingerprint in the join command, so the token never reaches an impostor.
-  A token works once, and only for a node id the cluster does not have yet; `cluster token --for NODE` makes one
-  that re-admits NODE (a machine that lost its key, or was removed) and retires its earlier certificate. From
-  then on every call is mutual TLS (TLS 1.3): the coordinator only answers certificates its CA signed, a node can
-  only sync as itself, and `cluster remove` revokes a node's certificates at once. Nothing is installed or opened
-  beyond the coordinator's listening port (`--listen`, default `:7787`). The machines of a cluster trust each
-  other: any of them can submit, cancel and read any job. [SECURITY.md](SECURITY.md#clusters) says exactly what
-  each member can see and do.
-- **Agents need no cluster knowledge.** On a joined machine, `daleq submit`, MCP and the hook talk to the
-  coordinator; the local daemon only runs that machine's node. What needs the submitter's files (the cwd check,
-  a plugin's `Prepare`, the source fingerprint) happens on the submitting machine.
-- **Placement.** Each node reports its OS, architecture, CPU budget, IO slots, memory, tags (`"tags"` in its
-  `config.json`), plugin pools and capabilities: a built-in catalog detects git, go, python3, node, java, docker,
-  xcode, ios-sim, android-sdk, cuda, directx, pwsh and msbuild with versions. A job may ask for `--os`, `--arch`,
-  `--node`, `--tag`, `--memory MB` and `--needs go>=1.23` (repeatable); plugins add their own (iOS: darwin and
-  ios-sim). Budgets, IO slots, memory, pools and node-scope locks are per node; `--lock NAME:cluster` is one holder
-  across all machines. Among the nodes that fit, the least loaded gets the job.
-- **Clear refusals.** A job no node could ever run fails at once with the reason: impossible in this cluster
-  (`xcode cannot exist on linux`), or something to install on a named node (`install go>=1.24 on linux-box (it
-  has go 1.23.2)`). A job that only has to wait says why in `status`, `wait`, MCP (`waiting`) and `daleq top`.
-- **Snapshots: code travels with the job.** In a cluster, a job submitted from a git work tree carries a snapshot
-  of it, so any node can run it: the commit, a git bundle of the commits the remote does not have yet, and a
-  binary patch of everything uncommitted, untracked files included (ignored ones are not). It is built in a
-  throwaway index, so your repository, index and stash are never touched. A node on another machine keeps one
-  repository cache per source, fetches only what it lacks, checks the job out in a worktree of its own and runs it
-  at the same relative directory; the worktree goes when the job ends. On the machine it came from a job runs in
-  place. `--here` (MCP `here`) keeps a job on its own machine; jobs outside git always stay there.
-- **Pipelines.** Submit a whole chain at once and it keeps moving while the agent sleeps:
-  ```bash
-  A=$(daleq submit --node mac --output build/app -- make app)
-  B=$(daleq submit --input $A:build/app --output report.xml -- ./run-tests build/app)
-  daleq fetch $B --to .          # unpack report.xml here, wherever B ran
-  ```
-  `--output` keeps a path or glob when the job succeeds (a missing one fails it); `--input JOB:OUTPUT[:DIR]` unpacks
-  it into the next job's directory before it starts. When that job runs on the machine it was submitted from, that
-  directory is your checkout itself (the job runs where you are), so the input lands in your work tree: give it a
-  DIR (`--input $A:build/app:.daleq-in`) and gitignore it to keep the tree clean; on another machine it lands in the
-  job's own checkout. The submit says where. `--after JOB` only orders. A downstream job waits (`after
-  JOB (running)`) and is cancelled with the reason when an upstream job fails. MCP: `outputs`, `inputs`, `after`,
-  and `daleq_fetch`. Outputs and input directories are relative paths that stay inside the job's directory on
-  every OS (no `..`, root, drive or UNC prefix, with either slash). Unpacking, for an input or a fetch, never
-  writes outside its destination: it does not pass through a symlink, one from the archive or one already there,
-  and replaces an existing file or link instead of writing through it. Symlinks in outputs are kept when their
-  target stays inside by its text (relative, `..` only at the start).
-- **Output.** A node on another machine ships output to the coordinator in chunks by offset, and the plugin
-  result with the outcome; the coordinator keeps a copy under the same log cap, so `logs`, `wait` and `status`
-  work from any machine. A node that goes quiet past `lease_sec` loses its running jobs (`orphaned`), exactly as
-  on one machine.
-
-**Windows nodes.** A Windows machine joins like any other (`daleq.exe cluster join …`). Jobs run under `cmd.exe` by
-default; `--shell powershell|pwsh|bash|sh|cmd` picks another and sends the job to a node that has it. Each command
-tree is a Job Object, so a kill takes all of it. `daleq service install` registers a scheduled task at logon. Git
-never prompts on a node: snapshot checkouts run with Git Credential Manager set to never interactive. See
-[Windows](#windows) for how jobs behave there.
+Experimental. One queue can span several machines (a Mac, a Linux box, a Windows PC), connected over any network
+where they can reach each other: a LAN, Tailscale or WireGuard. One machine coordinates; every machine, the
+coordinator included, runs jobs as a node. Setup, security (mutual TLS with certificates from the cluster's own
+certificate authority), placement, snapshots of the source, Windows nodes and moving the coordinator are in
+[docs/cluster.md](docs/cluster.md).
 
 ## Windows
 
-daleq runs commands as the Windows shells run them and does not try to make them behave like sh. What that means
-for anyone (or any agent) submitting jobs on Windows:
-
-- **Shells.** The default is `cmd.exe`, whoever submits: a command written for bash (`;`, `$VAR`, single quotes,
-  `2>/dev/null`) fails or does something else. `--shell bash` and `--shell sh` are Git for Windows' bash and sh,
-  with pipefail; they are never the WSL launcher (`C:\Windows\System32\bash.exe`), which would run the job inside
-  Linux. `DALEQ_BASH` (or Claude Code's `CLAUDE_CODE_GIT_BASH_PATH`) names another bash.exe. `--shell powershell` is
-  Windows PowerShell 5.1, `--shell pwsh` PowerShell 7. To run something in WSL, say so: `wsl -- make test`.
-- **No pipefail in cmd.exe**: a pipeline's status is its last command's.
-- **`notify` and pool `heal` commands** always run under `cmd.exe`: `%DALEQ_ID%`, `%DALEQ_SLOT%`. The
-  `notify: "claude"` preset runs `claude` directly, with no shell, and works the same on every OS.
-- **Text encoding.** cmd built-ins and Windows PowerShell 5.1 write piped output in the console's OEM code page, so
-  characters outside it come out as `?`. Programs that write UTF-8 themselves are unaffected; for the rest, use
-  bash or pwsh, or begin the command with `chcp 65001 >nul & `.
-- **Stopping.** A timeout, idle kill or cancel sends CTRL_BREAK to the tree, then terminates the Job Object after
-  the 5 s grace. Programs that handle CTRL_BREAK and keep going (`ping` prints statistics) run out the grace. The
-  exit code of a killed job is the shell's: 1 under cmd.exe, 3221225786 (0xC000013A, "ended by Ctrl+C") under
-  `--shell bash`, and others elsewhere; the state and kill reason say why.
-- **CRLF.** Output keeps its `\r\n`. `fail_on`, `ready_on`, `--grep`, the tail and highlights ignore the `\r`, so
-  `$` anchors work.
-- **Paths.** A job's directory is a Windows path (`C:\src\app`). MCP's `cwd` refuses MSYS paths (`/c/src/app`);
-  the CLI gets them already converted when called from Git Bash.
-- **Calling the CLI from Windows PowerShell 5.1** loses `"` inside arguments (a PowerShell bug with native
-  programs); call it from Git Bash or cmd, or use MCP. A UTF-8 byte order mark that PowerShell puts in front of
-  piped input is ignored by `daleq mcp` and `daleq hook`.
-- **The hook without Git Bash.** Claude Code runs hook commands with Git Bash, or with PowerShell when Git Bash is
-  not installed. The plugin's hook command (`daleq hook pretooluse; exit $LASTEXITCODE`) reads the same in both,
-  and the hook covers Claude Code's PowerShell tool as well as Bash. It sets `"onFailure": "continue"`, so if
-  `daleq` is not on PATH the tool call goes ahead (Claude Code reports a hook error) instead of being blocked.
-- **Files in use.** Windows cannot delete a file that is open, so a running job's directory stays until it ends.
-- **Home, and the Claude desktop app.** daleq's home is `%USERPROFILE%\.daleq`, not under AppData. The Claude
-  desktop app is a packaged (MSIX) app, and Windows virtualizes AppData for every process it starts, `daleq mcp` and
-  the daemon included: what they create in `%LOCALAPPDATA%` really lands in
-  `%LOCALAPPDATA%\Packages\Claude_…\LocalCache\Local`, which only that app sees, and unix sockets under AppData
-  fail there (`connect: An invalid argument was supplied`), even in a folder that exists for real. The user
-  profile is not virtualized, so a daleq run from a terminal and one started by the Claude app share one daemon and
-  one set of jobs. An older daleq's home in `%LOCALAPPDATA%\daleq` moves there by itself on the first call when
-  no daemon or job runs in it (until then it stays in use); a copy of it that only the Claude app could see is
-  left alone, and `daleq doctor` says it can be deleted. Set `DALEQ_HOME` to any folder outside AppData (another
-  drive, `%TEMP%`) to put it elsewhere; `daleq doctor` fails with an explanation when the home is in a packaged
-  app's virtualized storage. `daleq service install` keeps its launcher in `%USERPROFILE%\.daleq` too; run it
-  again after upgrading so the scheduled task picks that one up.
-
-Tests: `go test ./...` runs on Windows as on unix; the daemon, MCP and CLI suites are written for sh and stay unix
-only (they also pass on Windows with sh routed to Git Bash, apart from cmd-only behaviour above).
-
-**Access.** Nodes also detect, locally and without reading any secret, what they can reach or sign with: `ssh-key`,
-`gh-auth` (GitHub CLI logged in), `codesign` (macOS signing identities) and `ios-profiles` (provisioning profiles).
-A deploy or signing step asks for them like any tool: `--needs ssh-key`, `--needs codesign`. Nodes also remember
-whether fetching a snapshot's remote worked, so a big repository's jobs (whose snapshot does not carry all of its
-history) avoid nodes without access to it. Remote URLs lose any credentials in them before they leave the machine.
-A node checks a snapshot before git sees it: the commit must be a full hex id, and the remote an `https`, `http`,
-`ssh`, `git` or `file` URL, an scp-like `host:path` or an absolute path; its git may only use those transports
-(`GIT_ALLOW_PROTOCOL`), so remote helpers such as `ext::` are refused.
-
-**Moving the coordinator.** `daleq cluster move-coordinator NODE` (on the coordinator) hands the role to another
-machine while jobs keep running: the new coordinator takes the whole state, every node follows it, and the old
-coordinator becomes one of its nodes. If the coordinator is gone for good, run `daleq cluster move-coordinator NODE
---force --ca-key FILE` on the node taking over: it rebuilds the state from the snapshot every node keeps (refreshed
-every `state_every_sec`, 300) and the CA key from `daleq cluster backup-ca`. That snapshot keeps job environment
-variables by name only, so queued jobs that had any fail on takeover and need submitting again; the other nodes find it among their
-peers once their coordinator has been quiet for twice `lease_sec`, and the jobs they run are adopted.
+Experimental. daleq runs commands as the Windows shells run them and does not try to make them behave like sh.
+[docs/windows.md](docs/windows.md) says what that means for anyone (or any agent) submitting jobs on Windows: shells,
+pipefail, text encoding, stopping, CRLF, paths, the hook without Git Bash, and daleq's home and the Claude desktop
+app. Updating `daleq.exe` is under [Install](#install).
 
 ## Roadmap
 

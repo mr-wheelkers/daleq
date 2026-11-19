@@ -50,7 +50,7 @@ tool's ignore option.
 | --- | --- |
 | build / test suite | `kind: cpu`, `weight` 2–4 for heavy builds, 1 for lint/unit tests |
 | download, install, API polling | `kind: io` |
-| dev server, emulator, anything you use while it runs | `kind: io`, `ready_on: "listening on|ready in"`, then `daleq_wait` with `until_ready: true`; `daleq_cancel` when done. The wall clock (`timeout_sec`, default 1800) stops it even when ready (`stops_at` in the result): pass up to `timeout_sec: 21600` for a server you need longer |
+| dev server, emulator, anything you use while it runs | `kind: io`, `ready_on: "listening on|ready in"`, then `daleq_wait` with `until_ready: true`; `daleq_cancel` when done. Without `timeout_sec` it runs until it is not needed (daleq asks after an hour, below); with one (up to `timeout_sec: 21600`) the wall clock stops it even when ready. `stops_at` in the result says when |
 | fail fast on a known fatal line | `fail_on: "FATAL|npm ERR!|error: linker"` |
 | long build or suite (over 30 min) | `timeout_sec` up to 21600; a larger value is lowered to that (`adjusted` in the result says so) |
 | legitimately silent for long (big link step, model download without progress) | `idle_timeout_sec: 1800` (0 = off) |
@@ -139,6 +139,16 @@ daleq does not paper over cmd.exe and PowerShell; write commands for the shell t
   current directory.
 - **Calling `daleq.exe` from Windows PowerShell 5.1**: it does not escape `"` inside arguments, so
   `daleq submit -- 'Write-Output ("a")'` arrives broken. Use the MCP tools, or call daleq from Git Bash.
+
+## Kept outputs, and servers without a timeout
+
+- `outputs: ["build/app"]` on a submit keeps those paths or globs (relative to `cwd`) when the job succeeds. A
+  later job takes them with `inputs: [{"job": id, "name": "build/app"}]` and waits for that job; `after: [id]` only
+  orders. `daleq_fetch {"ref": id, "dest": "<absolute directory>"}` unpacks a finished job's outputs, wherever it
+  ran.
+- A `ready_on` job submitted without `timeout_sec` runs until it is not needed: after an hour daleq asks you
+  whether it is. Answer KEEP or STOP, or call `daleq_keep {"ref": id}`; 15 minutes after an unanswered question it
+  is stopped.
 
 ## From the shell (no MCP)
 

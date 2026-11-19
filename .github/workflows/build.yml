@@ -1,6 +1,7 @@
 # Cross-compiles daleq for macOS, Linux and Windows (amd64 and arm64) on every push to main, and publishes those
-# binaries as a GitHub release when a v* tag is pushed. One Linux job, vet and build only: the test suite runs
-# locally (it is long and mostly exercises process trees, which would burn CI minutes for little gain).
+# binaries as a GitHub release when a v* tag is pushed. One Linux job: vet, the docs check, the plugin lints and the
+# build. The test suite runs locally (it is long and mostly exercises process trees, which would burn CI minutes
+# for little gain); the docs check is the one test run here, and it starts no process.
 # Released binaries carry GitHub build provenance attestations, which scripts/install-release.sh verifies with
 # `gh attestation verify`.
 name: build
@@ -18,7 +19,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write # only used by the release step, on tags
       id-token: write # attestation: the OIDC token that Sigstore signs the provenance with
@@ -32,6 +33,24 @@ jobs:
 
       - name: Vet
         run: go vet ./...
+
+      # Every command, flag, MCP tool and config key the docs name exists in the program (cmd/daleq/docs_test.go).
+      - name: Check the docs against the program
+        run: sh scripts/check-docs.sh
+
+      # The two lints below read the checkout and nothing else: no account, token or API key. Versions are pinned;
+      # raise them by hand, after running the same commands locally.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Lint the skill, hooks and MCP config
+        run: npx --yes agnix@0.61.0 .
+
+      - name: Validate the plugin and marketplace manifests
+        run: |
+          npm install --global --no-audit --no-fund @anthropic-ai/claude-code@2.1.328
+          claude plugin validate --strict .
 
       - name: Cross-compile
         run: sh scripts/dist.sh
