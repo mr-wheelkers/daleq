@@ -91,6 +91,15 @@ that means, and what daleq does about it:
   words after `--`: a command with anything a shell could expand or split is turned away instead. Claude Code
   still checks its deny and ask rules against the replacement. This rests on Claude Code applying the hook's
   `updatedInput`; `DALEQ_HOOK=deny` makes the hook only ever turn commands away.
+- **The test guard is a guard rail, not a boundary.** With `[guard] tests = true` the same hook turns away edits
+  and shell commands that change the tests a branch started with ([README](README.md#test-guard)). It reads the
+  tool call (the file path, the text of an Edit or Write, the command line) on this machine and keeps nothing. It
+  judges what a call says, not what it does: a script, a program that writes files, or a command handed to daleq
+  gets past it, and the README lists what else does. What holds is the order of trust: a repository can switch
+  the guard on and never off, only `DALEQ_GUARD_TESTS=off` in the environment you start Claude Code with puts
+  tests in scope, and the guard turns away the edits and commands that would set that switch. For a check that
+  cannot be stepped around, run `scripts/check-test-integrity.sh` in CI. The guard comes before everything else
+  the hook does: a command it turns away is never rewritten into a `daleq submit`.
 - **Bash deny rules still hold.** Before a job is sent to the daemon, daleq reads Claude Code's settings (managed
   policy, `~/.claude/settings.json` and `settings.local.json` or `$CLAUDE_CONFIG_DIR`, and `.claude/settings.json`
   and `settings.local.json` in the job's directory, the submitter's directory and every directory above them) and
@@ -112,21 +121,24 @@ that means, and what daleq does about it:
   while git does not track it, may set them: it is your file, as trusted as your shell profile, so anything that
   can write it (an agent with file access included) can change your jobs the same way. Submit names every
   variable the project set and which ones replace an inherited value (`project_env`, `project_env_overrides`).
-  The committed file can also narrow what a task's result is keyed on (`reuse_on`: only the files matching its
-  globs), so a careless or hostile glob would pass off an old result as current. It can do so only for its own
-  named tasks, never for other commands; every submit of such a task prints the globs, a reused result names
-  them (`REUSED: … files matching …`, `reuse_on` over MCP), and `--reuse-on '**'` or `--force` overrides them.
+- **`reuse_on` narrows a result's key in plain sight.** The committed file can narrow what a task's result is
+  keyed on (`reuse_on`: only the files matching its globs), so a careless or hostile glob would pass off an old
+  result as current. It can do so only for its own named tasks, never for other commands; every submit of such a
+  task prints the globs, a reused result names them (`REUSED: … files matching …`, `reuse_on` over MCP), and
+  `--reuse-on '**'` or `--force` overrides them.
 - **Ready probes stay on the machine.** `ready_http` and `ready_tcp` make daleq itself open a connection, which
   no Bash rule sees. They may reach only the machine the job runs on (loopback; checked again on the address
   actually connected to), follow no redirect, use no proxy and send nothing but a GET. Only `ready_hosts` in your
   `config.json` (in a cluster, the coordinator's) widens that: not a job, not a repository's `.daleq.toml`.
+  `ready_cmd` is a command like the job's own, and is held to your deny rules like it (above).
 - **The verify gate starts nothing that nobody ran.** With `[verify]` in a `.daleq.toml`, the Stop hook checks
   the named tasks when Claude stops. It reruns a task only when the same command, directory and environment were
   run on purpose before (`daleq run`, `daleq_submit`), which went through your approval; otherwise it asks the
   agent to run it and starts nothing. It submits like every other client, so your deny rules and the variables a
   committed file may not set hold. What a committed `[verify]` gains is that it can send an agent back to work,
   at most three times in a row, and every stop that goes through unverified is shown to you. As with any task, a
-  script the command names can change without the command changing.
+  script the command names can change without the command changing, and a task's `reuse_on` decides which edits
+  the gate looks at: one outside its globs is not verified.
 - **Jobs outlive the session.** A job keeps running after the agent's turn or session ends, can wait on others
   (`--after`), and in a cluster can run on another machine you joined. `daleq list` and `daleq top` show what is
   running; `daleq cancel` stops a job's whole process tree.

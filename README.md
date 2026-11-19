@@ -20,12 +20,12 @@ and is enough for a command that ends while you are in the session. daleq is for
 | --- | --- | --- |
 | When Claude Code exits | Background tasks are cleaned up (they carry on if you background the session instead of exiting it) | The job runs on under its own supervisor; its output and outcome stay on disk for 7 days |
 | A command that hangs | No check for silence. No time limit in a local session; unattended runs (`claude -p`, the Agent SDK, CI, cloud) stop a background command after 30 minutes by default, 10 in some `claude -p` runs | Killed after 10 minutes without output, and at a wall clock (30 minutes by default, 6 hours at most) |
-| Failing early, a server being ready | Monitor passes each output line to Claude, which decides; a watch ends after 5 minutes by default, 30 at most | A regex ends the job as failed (`fail_on`) or marks it ready (`ready_on`); no model is asked |
-| The same command on an unchanged tree | Runs again | Returns the earlier success for 24 hours, with nothing declared: the key is the command plus a fingerprint of the git tree |
-| Long commands in the foreground | Moved to the background at their timeout, unless they start with `sleep` | A hook reads the command as a shell would and turns away ones that never end or only wait, before they start |
+| Failing early, a server being ready | Monitor passes each output line to Claude, which decides; a watch ends after 5 minutes by default, 30 at most | A regex ends the job as failed (`fail_on`) or marks it ready (`ready_on`), or a probe of a URL, a port or a command does (`ready_http`, `ready_tcp`, `ready_cmd`); no model is asked |
+| The same command on an unchanged tree | Runs again | Returns the earlier success for 24 hours, with nothing declared: the key is the command plus a fingerprint of the git tree, or of the files a task names with `reuse_on` |
+| Long commands in the foreground | Moved to the background at their timeout, unless they start with `sleep` | A hook reads the command as a shell would and turns away ones that never end or only wait, before they start; a plain dev server or watcher command it starts as a daleq job instead |
 | Several sessions or worktrees | Each has its own tasks; the docs describe no shared queue or locks | One queue for the machine: a CPU budget, priorities and named locks |
 | Simulators and other devices | Nothing | Pools with leases; a slot left in a bad state is healed before anyone reuses it |
-| Hearing about output | Monitor pushes lines into the conversation as they arrive | Asked for: `daleq_wait` in steps of at most 120 s, or a `notify` command when the job ends |
+| Hearing about output | Monitor pushes lines into the conversation as they arrive | With the plugin, a monitor (`daleq watch`) puts one line into the conversation when a job ends or becomes ready, not its output. Otherwise asked for: `daleq_wait` in steps of at most 120 s, or a `notify` command when the job ends |
 | Permissions | They are Bash tool calls, under your permission rules and sandbox; Monitor follows the same Bash rules | Bash deny rules are honoured; allow and ask rules and the sandbox are not ([Permissions](#permissions)) |
 | Agents | Claude Code | Any MCP client or shell ([docs/agents.md](docs/agents.md); only Claude Code is tested) |
 
@@ -40,9 +40,9 @@ without being asked, and the command stays under your Bash permission rules and 
 command may hang without output, when several sessions or worktrees share the machine's cores or one simulator, or
 when the same build and tests are asked for again and again on an unchanged tree.
 
-Both can be installed together. By default daleq's hook also turns away dev servers, watch modes, followed logs and
-long sleeps that Claude asks to run in the background: add `# daleq:allow` to a command to run it natively, or set
-`DALEQ_HOOK=off`.
+Both can be installed together. By default daleq's hook also takes dev servers, watch modes, followed logs and long
+sleeps that Claude asks to run in the background: it turns them away, or starts a plain dev server command as a
+daleq job itself. Add `# daleq:allow` to a command to run it natively, or set `DALEQ_HOOK=off`.
 
 ## What you get
 
@@ -50,13 +50,14 @@ long sleeps that Claude asks to run in the background: add `# daleq:allow` to a 
   `daleq_logs` (grep with context lines, time windows), `daleq_cancel`, `daleq_list`, `daleq_fetch` (a finished job's kept outputs), plus
   `daleq_lease`/`daleq_release` for holding a device. A call with an argument the tool does not know, or without a
   required one, is an error that lists the valid names.
-- **Watchdogs**: a wall-clock limit, a no-output limit, a regex that fails a job early, and a regex that marks a
-  server ready. A kill takes the whole process tree.
+- **Watchdogs**: a wall-clock limit, a no-output limit, a regex that fails a job early, and a regex or a probe (a
+  URL, a port, a command) that marks a server ready. A kill takes the whole process tree.
 - **Results that survive**: resubmitting the same command on an unchanged tree reuses the earlier result instead of
   running it again.
 - **A hook** that turns away Bash and PowerShell commands that never end or only wait (dev servers, `tail -f` and
-  `logs -f`, watch modes, `sleep`s of a minute or more, polling loops) and points the agent to daleq instead. It is
-  easy to turn off (below).
+  `logs -f`, watch modes, `sleep`s of a minute or more, polling loops) and points the agent to daleq instead. A
+  plain dev server or watcher command (`npm run dev`) it starts as a daleq job itself. It is easy to turn off
+  (below).
 - **Job events in the live session**: with the plugin, the agent is told when a job it is not waiting for ends or
   becomes ready ([below](#job-events-in-the-live-session)).
 - **A test guard** (off until a project turns it on): the same hook keeps an agent from editing, skipping or
@@ -729,9 +730,9 @@ guard is on there. With the guard off the extra calls cost a few milliseconds pe
 go vet ./... && go test -race ./...
 ```
 
-CI (`.github/workflows/build.yml`) vets and cross-compiles every push to `main` for macOS, Linux and Windows on amd64
-and arm64 (`scripts/dist.sh`, kept as a build artifact for 7 days); it does not run the test suite, which runs
-locally. It does run three checks, and fails on any of them:
+CI (`.github/workflows/build.yml`) vets and cross-compiles every push to `main` and every pull request for macOS,
+Linux and Windows on amd64 and arm64 (`scripts/dist.sh`, kept as a build artifact for 7 days); it does not run the
+test suite, which runs locally. It does run three checks, and fails on any of them:
 
 - `scripts/check-docs.sh`: every `daleq …` command and flag, MCP tool and argument, `.daleq.toml` and `config.json`
   key, `DALEQ_*` variable, link and repository path in this README, `docs/`, `SECURITY.md`, the skill and the slash
