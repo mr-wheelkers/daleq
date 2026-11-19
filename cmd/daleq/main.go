@@ -115,6 +115,7 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq doctor                       check the install, the daemon and the Claude Code hook
   daleq mcp                          MCP server on stdio (for Claude Code); starts the daemon when needed
   daleq hook pretooluse              Claude Code PreToolUse hook: send long/waiting Bash commands to daleq
+                                     (DALEQ_HOOK=off, strict: background runs too, deny: never start one itself)
   daleq serve [--standby]            run the daemon in the foreground (normally started on demand); --standby
                                      waits for a running daemon to exit instead of failing
   daleq stop                         stop the daemon (after an update; the next call starts one on the new

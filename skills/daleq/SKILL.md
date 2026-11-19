@@ -12,6 +12,9 @@ clock, and keeps every job's output and outcome on disk, so a rate-limit pause o
 **Do not** run these directly in Bash: anything that may take more than a minute, never ends on its own (dev
 servers, watchers, `tail -f`), or waits for something (`sleep`, `while/until` loops, `gh run watch`). Do not use
 Bash `run_in_background` for them either. A hook turns most of these away (in Bash and PowerShell) and points here.
+A plain dev server or watcher command (`npm run dev`, `vite`, `tsc --watch`) it may instead start as a daleq job
+for you: the result then begins with the job's id and state, and a note next to it says so. Follow that job with
+`daleq logs ID` or `daleq wait ID --until-ready`, and `daleq cancel ID` when you are done with it.
 
 ## With the MCP tools (preferred)
 
