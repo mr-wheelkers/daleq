@@ -429,3 +429,31 @@ func TestImpossibleLine(t *testing.T) {
 		}
 	}
 }
+
+// The hook must be done before Claude Code gives up on it: the registered timeout leaves room after the wait.
+func TestStopWaitFitsTheRegisteredTimeout(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "hooks", "hooks.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Hooks struct {
+			Stop []struct {
+				Hooks []struct {
+					Command string
+					Timeout int
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal(data, &f); err != nil || len(f.Hooks.Stop) != 1 || len(f.Hooks.Stop[0].Hooks) != 1 {
+		t.Fatalf("hooks.json: %v %+v", err, f)
+	}
+	h := f.Hooks.Stop[0].Hooks[0]
+	if !strings.HasPrefix(h.Command, "daleq hook stop") || h.Timeout != StopTimeout {
+		t.Fatalf("registered as %q with timeout %d, want %d", h.Command, h.Timeout, StopTimeout)
+	}
+	if room := StopTimeout*time.Second - StopWait; room < 30*time.Second {
+		t.Fatalf("only %s between the wait and the timeout", room)
+	}
+}

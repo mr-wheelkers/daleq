@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/mr-wheelkers/daleq/internal/proc"
@@ -32,6 +33,8 @@ const (
 	// HookCmd is the hook command the plugin runs (hooks/hooks.json); `exit $LASTEXITCODE` makes it work from
 	// PowerShell too, and is a plain `exit` in sh.
 	HookCmd = "daleq hook pretooluse; exit $LASTEXITCODE"
+	// StopHookCmd is the plugin's Stop hook, the verify gate: it does nothing until .daleq.toml has [verify] tasks.
+	StopHookCmd = "daleq hook stop; exit $LASTEXITCODE"
 
 	beginMark = "<!-- daleq:begin -->"
 	endMark   = "<!-- daleq:end -->"
@@ -249,8 +252,9 @@ func claudeMDChange(root string) (Change, error) {
 	return change(root, rel, "the daleq section (between its markers)", []byte(s)), nil
 }
 
-// setup is where daleq already reaches Claude Code: a hand-written hook, or the plugin enabled.
-type setup struct{ hook, plugin bool }
+// setup is where daleq already reaches Claude Code: a hand-written hook (stop: its Stop hook too), or the plugin
+// enabled.
+type setup struct{ hook, stop, plugin bool }
 
 func scanSettings(dir string) (setup, *object) {
 	var s setup
@@ -269,6 +273,7 @@ func scanSettings(dir string) (setup, *object) {
 		}
 		if h, ok := o.get("hooks"); ok && strings.Contains(string(encode(h)), "daleq hook") {
 			s.hook = true
+			s.stop = s.stop || strings.Contains(string(encode(h)), "daleq hook stop")
 		}
 		if pluginEnabled(o) != "" {
 			s.plugin = true
@@ -363,6 +368,14 @@ func claudeChanges(root string, opt Options, res *Result) error {
 	case user.plugin || proj.plugin:
 		res.Changes = append(res.Changes, Change{Path: rel, Action: "skipped", What: "the daleq hook",
 			Reason: "the daleq plugin is enabled and brings it"})
+	case proj.hook && !proj.stop && !user.stop:
+		// A project set up by an older daleq init: it has the first hook, not the Stop hook.
+		if err := addStopHook(settings); err != nil {
+			return fmt.Errorf("%s: %v", rel, err)
+		}
+		edited = true
+		res.Changes = append(res.Changes, settingsChange(root, rel, old, settings, edited,
+			"the daleq Stop hook (verify gate; off until .daleq.toml has [verify] tasks)"))
 	case user.hook || proj.hook:
 		res.Changes = append(res.Changes, Change{Path: rel, Action: "skipped", What: "the daleq hook",
 			Reason: "a daleq hook is already set up (in your user or project settings)"})
@@ -370,9 +383,12 @@ func claudeChanges(root string, opt Options, res *Result) error {
 		if err := addHook(settings); err != nil {
 			return fmt.Errorf("%s: %v", rel, err)
 		}
+		if err := addStopHook(settings); err != nil {
+			return fmt.Errorf("%s: %v", rel, err)
+		}
 		edited = true
 		res.Changes = append(res.Changes, settingsChange(root, rel, old, settings, edited,
-			"the daleq hook (PreToolUse on Bash and PowerShell)"))
+			"the daleq hooks (PreToolUse on Bash and PowerShell; Stop, the verify gate)"))
 	}
 	const skillRel = ".claude/skills/daleq/SKILL.md"
 	if user.plugin || proj.plugin {
@@ -450,6 +466,24 @@ func addHook(settings *object) error {
 	entry := &object{keys: []string{"matcher", "hooks"}, vals: map[string]any{
 		"matcher": "^(Bash|PowerShell)$", "hooks": []any{hook}}}
 	hooks.set("PreToolUse", append(list, entry))
+	return nil
+}
+
+// addStopHook registers the verify gate as hooks/hooks.json does. Stop takes no matcher.
+func addStopHook(settings *object) error {
+	hooks, err := settings.child("hooks")
+	if err != nil {
+		return err
+	}
+	stop, _ := hooks.get("Stop")
+	list, ok := stop.([]any)
+	if stop != nil && !ok {
+		return fmt.Errorf("hooks.Stop is not a list")
+	}
+	hook := &object{keys: []string{"type", "command", "timeout"}, vals: map[string]any{
+		"type": "command", "command": StopHookCmd, "timeout": json.Number("300")}}
+	entry := &object{keys: []string{"hooks"}, vals: map[string]any{"hooks": []any{hook}}}
+	hooks.set("Stop", append(list, entry))
 	return nil
 }
 
@@ -559,6 +593,17 @@ func starterToml(tasks []task, requires map[string]string) []byte {
 	if len(tasks) == 0 {
 		b.WriteString("\n# No build or test commands found. Add tasks like this one:\n" +
 			"# [tasks.test]\n# cmd = \"make test\"\n# description = \"all tests\"\n")
+	}
+	// The verify gate is the project's decision, so it comes commented out.
+	var gate []string
+	for _, t := range tasks {
+		if t.name == "test" || t.name == "lint" {
+			gate = append(gate, strconv.Quote(t.name))
+		}
+	}
+	if len(gate) > 0 {
+		b.WriteString("\n# Verify gate: uncomment, and Claude Code may not stop while one of these tasks fails.\n" +
+			"# [verify]\n# tasks = [" + strings.Join(gate, ", ") + "]\n")
 	}
 	return []byte(b.String())
 }
