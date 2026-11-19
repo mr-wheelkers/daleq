@@ -147,6 +147,8 @@ const usage = `daleq — run long commands for agents without blocking them
                                      (DALEQ_HOOK=off, strict: background runs too, deny: never start one itself)
                                      and, where [guard] tests = true in .daleq.toml, keep existing tests as they
                                      are (only DALEQ_GUARD_TESTS=off in your environment puts tests in scope)
+  daleq hook stop                    Claude Code Stop hook (verify gate): with [verify] tasks = ["test"] in
+                                     .daleq.toml, the agent may not stop while one of those tasks fails
   daleq serve [--standby]            run the daemon in the foreground (normally started on demand); --standby
                                      waits for a running daemon to exit instead of failing
   daleq stop                         stop the daemon (after an update; the next call starts one on the new
@@ -265,10 +267,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "mcp":
 		err = mcp.Serve(cl, os.Stdin, stdout)
 	case "hook":
-		if len(args) < 2 || args[1] != "pretooluse" {
+		switch {
+		case len(args) > 1 && args[1] == "pretooluse":
+			code = hook.Run(os.Stdin, stdout, stderr)
+		case len(args) > 1 && args[1] == "stop":
+			code = hook.Stop(os.Stdin, stdout, cl)
+		default:
 			return 64
 		}
-		code = hook.Run(os.Stdin, stdout, stderr)
 	case "doctor":
 		code, err = doctor(cl, stdout)
 	case "ping":

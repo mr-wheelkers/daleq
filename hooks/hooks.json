@@ -12,6 +12,17 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "daleq hook stop; exit $LASTEXITCODE",
+            "timeout": 300
+          }
+        ]
+      }
     ]
   }
 }

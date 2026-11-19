@@ -78,9 +78,9 @@ type hookOutput struct {
 	} `json:"hookSpecificOutput"`
 }
 
-// outcome is what the hook did with a call: "pass", "deny", or a rewrite with the command it put in: "rewrite"
+// hookOutcome is what the hook did with a call: "pass", "deny", or a rewrite with the command it put in: "rewrite"
 // when Claude Code is to run it unasked, "ask" when it is to ask the user first.
-func outcome(t *testing.T, code int, stdout, stderr string) (what, command string, out hookOutput) {
+func hookOutcome(t *testing.T, code int, stdout, stderr string) (what, command string, out hookOutput) {
 	t.Helper()
 	switch {
 	case code == 2:
@@ -279,7 +279,7 @@ func TestRewriteDenyOrPass(t *testing.T) {
 		{`'npm' run dev`, "pass"},
 	} {
 		code, stdout, stderr := call(t, "Bash", c.cmd, nil, nil)
-		what, command, _ := outcome(t, code, stdout, stderr)
+		what, command, _ := hookOutcome(t, code, stdout, stderr)
 		if c.want == "deny" || c.want == "pass" {
 			if what != c.want {
 				t.Errorf("%q: %s %s, want %s", c.cmd, what, command, c.want)
@@ -359,7 +359,7 @@ func TestRewriteAsksUnlessDaleqSubmitIsAlreadyAllowed(t *testing.T) {
 				top["permission_mode"] = c.mode
 			}
 			code, stdout, stderr := call(t, "Bash", "npm run dev", nil, top)
-			what, command, out := outcome(t, code, stdout, stderr)
+			what, command, out := hookOutcome(t, code, stdout, stderr)
 			if what != c.want {
 				t.Fatalf("%s %s, want %s", what, command, c.want)
 			}
@@ -413,7 +413,7 @@ func TestRewriteAskedKeepsTheSameLimits(t *testing.T) {
 	} {
 		t.Setenv("DALEQ_HOOK", c.mode)
 		code, stdout, stderr := call(t, c.tool, c.cmd, c.fields, nil)
-		what, command, out := outcome(t, code, stdout, stderr)
+		what, command, out := hookOutcome(t, code, stdout, stderr)
 		if what != c.want {
 			t.Errorf("DALEQ_HOOK=%q %s %q: %s %s, want %s", c.mode, c.tool, c.cmd, what, command, c.want)
 		}
@@ -425,7 +425,7 @@ func TestRewriteAskedKeepsTheSameLimits(t *testing.T) {
 	for _, user := range []string{`{"permissions":{"deny":["Bash(npm run:*)"]}}`, `{"permissions":{"ask":["Bash(npm:*)"]}}`} {
 		claude(t, user)
 		code, stdout, stderr := call(t, "Bash", "npm run dev", nil, nil)
-		if what, command, _ := outcome(t, code, stdout, stderr); what != "deny" {
+		if what, command, _ := hookOutcome(t, code, stdout, stderr); what != "deny" {
 			t.Errorf("%s: %s %s, want deny", user, what, command)
 		}
 	}
@@ -468,7 +468,7 @@ func TestRewriteNeverStepsAroundDenyOrAskRules(t *testing.T) {
 				top["permission_mode"] = c.mode
 			}
 			code, stdout, stderr := call(t, "Bash", c.cmd, nil, top)
-			if what, command, _ := outcome(t, code, stdout, stderr); what != "deny" {
+			if what, command, _ := hookOutcome(t, code, stdout, stderr); what != "deny" {
 				t.Errorf("%s %s, want deny", what, command)
 			}
 		})
@@ -504,7 +504,7 @@ func TestRewriteModes(t *testing.T) {
 		t.Setenv("DALEQ_HOOK", c.mode)
 		onWindows = c.windows
 		code, stdout, stderr := call(t, c.tool, c.cmd, c.fields, nil)
-		if what, command, _ := outcome(t, code, stdout, stderr); what != c.want {
+		if what, command, _ := hookOutcome(t, code, stdout, stderr); what != c.want {
 			t.Errorf("DALEQ_HOOK=%q %s %q (windows %v): %s %s, want %s", c.mode, c.tool, c.cmd, c.windows, what, command, c.want)
 		}
 	}
@@ -522,7 +522,7 @@ func TestRewriteKeepsTheRestOfTheInput(t *testing.T) {
 			fields["timeout"] = c.timeout
 		}
 		code, stdout, stderr := call(t, "Bash", "npm run dev", fields, nil)
-		what, command, out := outcome(t, code, stdout, stderr)
+		what, command, out := hookOutcome(t, code, stdout, stderr)
 		if what != "rewrite" || !strings.Contains(command, " --until-ready --max-wait "+c.maxWait+" -- npm run dev") {
 			t.Fatalf("timeout %v: %s %s", c.timeout, what, command)
 		}
@@ -547,7 +547,7 @@ func TestRewriteKeepsTheRestOfTheInput(t *testing.T) {
 func TestRewriteTellsTheAgent(t *testing.T) {
 	claude(t, allowSubmit)
 	code, stdout, stderr := call(t, "Bash", "npm run dev", nil, nil)
-	what, command, out := outcome(t, code, stdout, stderr)
+	what, command, out := hookOutcome(t, code, stdout, stderr)
 	if what != "rewrite" {
 		t.Fatal(what)
 	}
@@ -677,7 +677,7 @@ func TestRewrittenLineMeansTheSameToAShell(t *testing.T) {
 			{"tsc -w -p .", []string{"--kind", "io", "--here", "--ready-on", watchReady, "--until-ready", "--max-wait", "110"}},
 		} {
 			code, stdout, stderr := call(t, "Bash", c.cmd, nil, nil)
-			what, command, _ := outcome(t, code, stdout, stderr)
+			what, command, _ := hookOutcome(t, code, stdout, stderr)
 			if what != "rewrite" {
 				t.Fatalf("%q: %s", c.cmd, what)
 			}

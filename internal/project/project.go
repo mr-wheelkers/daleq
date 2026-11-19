@@ -83,6 +83,7 @@ type config struct {
 	timeout     int
 	idleTimeout *int
 	keepAwake   *bool
+	verify      []string // [verify] tasks: what the Stop hook checks before an agent may stop (see verify.go)
 	privileged  []string // variables the local file set that a committed file may not (see refused)
 	ignored     []string // unknown keys, "file: key", skipped so an older daleq still runs a newer file
 }
@@ -515,6 +516,8 @@ func (c *config) set(key string, v tomlite.Value, root, main string, local bool)
 		return nil
 	}
 	switch key {
+	case "verify.tasks":
+		return c.setVerify(v)
 	case "defaults.kind":
 		s, _ := v.String()
 		if s != string(model.CPU) && s != string(model.IO) {
@@ -543,7 +546,7 @@ func (c *config) set(key string, v tomlite.Value, root, main string, local bool)
 		}
 		c.keepAwake = &b
 	default:
-		return fmt.Errorf("%w %s (expected [env], [requires], [tasks.NAME], [guard] or defaults.kind, weight, timeout, idle_timeout, keep_awake)", errUnknown, key)
+		return fmt.Errorf("%w %s (expected [env], [requires], [tasks.NAME], [guard], verify.tasks or defaults.kind, weight, timeout, idle_timeout, keep_awake)", errUnknown, key)
 	}
 	return nil
 }

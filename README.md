@@ -61,6 +61,8 @@ long sleeps that Claude asks to run in the background: add `# daleq:allow` to a 
   becomes ready ([below](#job-events-in-the-live-session)).
 - **A test guard** (off until a project turns it on): the same hook keeps an agent from editing, skipping or
   deleting the tests that were already there. See [Test guard](#test-guard).
+- **A verify gate**, if the project asks for one: with `[verify] tasks = ["test"]` in `.daleq.toml`, Claude may not
+  stop while one of those tasks fails ([Use](#use), Verify gate).
 - **A CLI** (`daleq submit --wait -- go test ./...`) and a live panel (`daleq top`) for people.
 
 Supported: macOS and Linux. Windows is experimental: the process handling and the daemon are tested on Windows 11
@@ -76,7 +78,8 @@ As a Claude Code plugin:
    it against the release's checksums (and its build provenance when `gh` is signed in, below) and installs it to
    `~/.local/bin`. Then restart Claude Code so the MCP server starts.
 
-The plugin brings the MCP server (`daleq mcp`), the hook (`daleq hook pretooluse`), the `daleq` skill that tells the
+The plugin brings the MCP server (`daleq mcp`), the hooks (`daleq hook pretooluse`, and `daleq hook stop` for the
+verify gate, which does nothing until a project asks for it), the `daleq` skill that tells the
 agent when and how to use it, a monitor that reports job events (`daleq watch`), and `/daleq-status`.
 
 Without the plugin, install the binary yourself and add the MCP server: `claude mcp add daleq -- daleq mcp`.
@@ -96,7 +99,7 @@ Code uses daleq:
 - `.claude/settings.json`: the daleq plugin enabled for the project, with its marketplace, as
   `claude plugin install daleq@daleq --scope project` records it. Claude Code then asks each person who trusts the
   folder to install it; the plugin brings the hook, the skill and the MCP server. With `--no-plugin`, init writes
-  those into the project instead: the hook in `.claude/settings.json`, the skill in `.claude/skills/daleq/`, and
+  those into the project instead: the hooks in `.claude/settings.json`, the skill in `.claude/skills/daleq/`, and
   `.mcp.json`. It adds no hook when your user or project settings already run `daleq hook`, and says when the
   plugin and a hand-written hook would both run.
 
@@ -224,6 +227,9 @@ In a terminal, `daleq watch --scope all -v` is a live feed of every job's end.
 
   Sleeps, polling loops and followed logs are always turned away. `DALEQ_HOOK=deny` turns the replacing off;
   modes combine with a comma (`DALEQ_HOOK=strict,deny`).
+- **Claude is sent back to work when it wanted to stop.** The project has a verify gate (`[verify]` in
+  `.daleq.toml`) and one of its tasks fails: the message names the job. It gives up by itself after 3 rounds;
+  `DALEQ_HOOK=off` turns it off ([Use](#use), Verify gate).
 - **What the hook looks at.** Only code: quoted strings, heredoc bodies and comments are text, so a commit message
   that mentions `sleep 5` or `--watch` passes. The bodies of `bash -c '…'`, `sh -c "…"` and
   `powershell -Command '…'` are code and are checked. `sudo`, `env`, `VAR=value`, `nohup`, `npx` and subshell
@@ -552,6 +558,46 @@ or goes to a node of the cluster that has it. Versions are looked up in the job'
 mise's python is the one checked. The versions a job ran with are kept with it, and a finished success is reused
 only while they are unchanged: after `go` goes from 1.23.1 to 1.23.2, the same `go test` runs again and says why.
 daleq checks tools; it never installs them (use mise, uv, asdf or nix for that).
+
+**Verify gate.** A project can keep an agent from saying "done" while its own tasks fail. Name the tasks:
+
+```toml
+[verify]
+tasks = ["test", "lint"]   # tasks this file defines
+```
+
+When Claude finishes a turn in that checkout, the Stop hook (`daleq hook stop`) runs those tasks through daleq, as
+`daleq run` would. On an unchanged tree the earlier results stand, so a stop after a question costs nothing. If a
+task did not pass, Claude may not stop: it is given the task's name, the job id, the first failure lines and where
+the full log is (`daleq logs ID`), and works on. Without `[verify]` the hook does nothing and prints nothing.
+Subagents are not held, only the main agent, and not in plan mode, where it changes nothing.
+
+- **It never loops.** It does not block twice on the same failed job: when Claude stops again and has changed
+  nothing (Claude Code's `stop_hook_active`), the stop goes through. After 3 blocks in a row it goes through too,
+  and the count starts over. Claude Code's own limit on Stop hooks sits behind that. Each time, you are shown what
+  was not verified.
+- **It keeps to its timeout.** The hook waits 240 s for the tasks and is registered with a timeout of 300 s. A task
+  still running then does not block: you are shown its job id (`daleq wait ID`), the job runs on, and the next stop
+  checks its result. So a suite slower than the wait is checked one stop late. `DALEQ_VERIFY_WAIT=SEC` changes the
+  wait, for a hook you registered with another timeout.
+- **A failure is not run again on an unchanged tree.** The failed job stands until something changes.
+  `daleq run test` runs it again when you think it would pass now (a flaky test, a fix outside the tree).
+- **The agent has a way out, and you see it.** When a task cannot pass for a reason outside its work (a missing
+  tool, a failure that was there before), the agent ends its reply with `daleq-verify: impossible TASK: REASON`.
+  The hook then leaves that task out for the rest of the session and tells you so on every stop. The line counts
+  only right after a block on that task.
+- **It starts nothing that nobody ran.** The hook reruns a task only after someone ran it on purpose in that
+  checkout, with the same command, directory and environment (`daleq run test`, or `daleq_submit` with `task`).
+  Until then it blocks once and asks the agent to run it, which goes through your usual approval. So opening a
+  repository whose `.daleq.toml` has `[verify]` runs nothing by itself, and a changed command needs a run on
+  purpose again. Your deny rules, and the variables a committed file may not set, hold as for any task.
+- **Its own trouble never holds you.** A broken `.daleq.toml`, a `[verify]` that names an unknown task or a dev
+  server (`ready_on`), an unreachable daemon or a refused submit let the stop through with a note.
+
+`tasks = []` under `[verify]` in `.daleq.local.toml` turns the gate off on one machine, and `DALEQ_HOOK=off` turns
+both hooks off. What the hook remembers of a session (its count, the tasks declared impossible) is in `verify/` in
+daleq's home. Without the plugin, `daleq init --no-plugin` registers the hook; by hand it is a `Stop` hook with the
+command `daleq hook stop; exit $LASTEXITCODE` and `"timeout": 300`.
 
 **Watching.** `daleq top` redraws a panel in place every second: each node's CPU and IO use, running jobs with
 their phase, progress counts, slots and how long they have been quiet, the queue in order, pool health (free, busy, healing,

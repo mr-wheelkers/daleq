@@ -1,9 +1,11 @@
 package projinit
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -89,6 +91,13 @@ func TestInitSetsUpAProjectAndIsIdempotent(t *testing.T) {
 	if s := read(t, filepath.Join(dir, project.File)); !strings.Contains(s, `go = ">=1.23"`) {
 		t.Fatalf("requires: %s", s)
 	}
+	// The verify gate is offered, not turned on.
+	if s := read(t, filepath.Join(dir, project.File)); !strings.Contains(s, "# [verify]\n# tasks = [\"test\"]\n") {
+		t.Fatalf("verify hint: %s", s)
+	}
+	if _, gate, err := project.Verify(dir); err != nil || len(gate) != 0 {
+		t.Fatalf("init turned the verify gate on: %v %v", gate, err)
+	}
 	md := read(t, filepath.Join(dir, "CLAUDE.md"))
 	if !strings.HasPrefix(md, "# Notes\n\nkeep this\n\n"+beginMark) || strings.Count(md, beginMark) != 1 {
 		t.Fatalf("CLAUDE.md: %q", md)
@@ -162,6 +171,20 @@ func TestNoPluginWritesHookSkillAndMCP(t *testing.T) {
 	if !strings.Contains(s, HookCmd) || !strings.Contains(s, `"timeout": 10`) {
 		t.Fatalf("hook: %s", s)
 	}
+	if !strings.Contains(s, StopHookCmd) || !strings.Contains(s, `"timeout": 300`) {
+		t.Fatalf("stop hook: %s", s)
+	}
+	// The project gets the hooks exactly as the plugin registers them.
+	var written, plugin struct{ Hooks any }
+	if err := json.Unmarshal([]byte(s), &written); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(read(t, filepath.Join("..", "..", "hooks", "hooks.json"))), &plugin); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(written.Hooks, plugin.Hooks) {
+		t.Fatalf("init writes %v, the plugin has %v", written.Hooks, plugin.Hooks)
+	}
 	m := read(t, filepath.Join(dir, ".mcp.json"))
 	if !strings.Contains(m, `"other"`) || !strings.Contains(m, `"daleq"`) || strings.Index(m, `"other"`) > strings.Index(m, `"daleq"`) {
 		t.Fatalf("mcp: %s", m)
@@ -177,6 +200,24 @@ func TestNoPluginWritesHookSkillAndMCP(t *testing.T) {
 	res = run(t, Options{Dir: dir2, NoPlugin: true, UserDir: user})
 	if actions(res)[".claude/settings.json"] != "skipped" {
 		t.Fatalf("%+v", res.Changes)
+	}
+}
+
+// A project that an older daleq init gave the first hook gets the Stop hook added, once.
+func TestNoPluginAddsTheStopHookToAnOlderSetup(t *testing.T) {
+	dir := gitProject(t)
+	const older = `{"hooks": {"PreToolUse": [{"matcher": "^(Bash|PowerShell)$", "hooks": [{"type": "command", "command": "daleq hook pretooluse; exit $LASTEXITCODE", "timeout": 10, "onFailure": "continue"}]}]}}`
+	writeFile(t, filepath.Join(dir, ".claude", "settings.json"), older)
+	res := run(t, Options{Dir: dir, NoPlugin: true, UserDir: t.TempDir()})
+	if actions(res)[".claude/settings.json"] != "updated" {
+		t.Fatalf("%+v", res.Changes)
+	}
+	s := read(t, filepath.Join(dir, ".claude", "settings.json"))
+	if strings.Count(s, "daleq hook pretooluse") != 1 || strings.Count(s, StopHookCmd) != 1 {
+		t.Fatalf("settings: %s", s)
+	}
+	if again := run(t, Options{Dir: dir, NoPlugin: true, UserDir: t.TempDir()}); again.Changed() {
+		t.Fatalf("second run: %+v", again.Changes)
 	}
 }
 
