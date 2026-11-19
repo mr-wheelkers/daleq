@@ -681,7 +681,7 @@ func prepareHere(paths store.Paths, j model.Request) (model.Request, error) {
 			return j, err
 		}
 	}
-	j.SourceFingerprint = fingerprint.OfCommand(j.Cwd, j.Cmd, j.Outputs)
+	j.SourceFingerprint, j.ReuseFallback = fingerprint.Scoped(j.Cwd, j.Cmd, j.Outputs, j.ReuseOn)
 	j.Prepared = true
 	return j, nil
 }
