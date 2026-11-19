@@ -24,6 +24,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/fingerprint"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/plugin"
+	"github.com/mr-wheelkers/daleq/internal/probe"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
@@ -60,6 +61,9 @@ type Config struct {
 	// "off" never. KeepAwakeMaxHours caps one unbroken hold (default 12).
 	KeepAwake         string `json:"keep_awake,omitempty"`
 	KeepAwakeMaxHours int    `json:"keep_awake_max_hours,omitempty"`
+	// ReadyHosts are the hosts besides this machine that jobs' ready_http and ready_tcp probes may reach ("*" = any).
+	// Default none: a job description must not make daleq probe the network.
+	ReadyHosts []string `json:"ready_hosts,omitempty"`
 }
 
 func (c Config) withDefaults() Config {
@@ -330,7 +334,7 @@ func (d *Daemon) normalize(r model.Request) (model.Request, error) {
 		v := 0
 		r.CheckInSec = &v
 	}
-	if r.ReadyOn != "" && r.TimeoutSec <= 0 && r.CheckInSec == nil {
+	if r.HasReadyCheck() && r.TimeoutSec <= 0 && r.CheckInSec == nil {
 		// A server: it is needed as long as someone uses it, which a wall clock cannot know. It runs until it is
 		// no longer wanted (asked every hour), up to the daemon's longest timeout.
 		v := model.DefaultCheckInSec
@@ -358,6 +362,9 @@ func (d *Daemon) normalize(r model.Request) (model.Request, error) {
 				return r, fmt.Errorf("bad regex %q: %v", re, err)
 			}
 		}
+	}
+	if err := probe.Validate(r.ReadyHTTP, r.ReadyTCP, d.Config.ReadyHosts); err != nil {
+		return r, err
 	}
 	for i := range r.Locks {
 		if r.Locks[i].Name == "" {
@@ -440,7 +447,7 @@ func newID(at time.Time) string {
 // leaves its result behind; a server (ready_on), a VM or a poll (io without declared outputs) is worth only its
 // running process or its answer now, so resubmitting one after it ended runs it again.
 func FinishedRunReusable(r model.Request) bool {
-	return r.ReadyOn == "" && (r.Kind != model.IO || len(r.Outputs) > 0)
+	return !r.HasReadyCheck() && (r.Kind != model.IO || len(r.Outputs) > 0)
 }
 
 func (d *Daemon) Submit(r model.Request) (model.View, error) {
@@ -612,6 +619,7 @@ func (d *Daemon) startLocked(j *model.Job, node string, now time.Time) {
 	r := j.Request
 	spec := supervisor.Spec{Cmd: r.Cmd, Cwd: r.Cwd, Env: r.Env, TimeoutSec: r.TimeoutSec, IdleTimeoutSec: *r.IdleTimeoutSec,
 		FailOn: r.FailOn, ReadyOn: r.ReadyOn, OkExit: r.OkExit, Path: r.Path, Plugin: r.Plugin, Args: r.Args, Shell: r.Shell}
+	spec.ReadyHTTP, spec.ReadyTCP, spec.ReadyCmd, spec.ReadyHosts = r.ReadyHTTP, r.ReadyTCP, r.ReadyCmd, d.Config.ReadyHosts
 	if d.Config.MaxLogMB > 0 {
 		spec.LogCapBytes = int64(d.Config.MaxLogMB) << 20
 	}
