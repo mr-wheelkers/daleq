@@ -234,7 +234,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if len(args) < 2 || args[1] != "pretooluse" {
 			return 64
 		}
-		code = hook.PreToolUse(os.Stdin, stdout, stderr)
+		code = hook.Run(os.Stdin, stdout, stderr)
 	case "doctor":
 		code, err = doctor(cl, stdout)
 	case "ping":
