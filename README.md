@@ -207,7 +207,7 @@ privately, as described in [SECURITY.md](SECURITY.md).
   - Wall clock: default 30 min (`timeout_sec`, `--timeout`), capped at 6 h (`max_timeout_sec`). The cap lowers a
     larger value; the MCP result says so under `adjusted`. A ready server is stopped at its wall clock too: the
     MCP result of a ready job gives the time as `stops_at`.
-  - Check-ins, for servers: a `ready_on` job submitted without a timeout (a task's own `timeout` counts, the
+  - Check-ins, for servers: a `ready_on` or ready probe job submitted without a timeout (a task's own `timeout` counts, the
     project's `defaults.timeout` does not) is not stopped by a 30-minute clock. After an hour of running, daleq
     resumes the submitting Claude Code session headlessly (`claude --resume SESSION -p`) and asks whether it is
     still needed. `KEEP` in the answer (or `daleq keep ID`, MCP `daleq_keep`) keeps it for another hour; `STOP`
@@ -217,6 +217,24 @@ privately, as described in [SECURITY.md](SECURITY.md).
   - Idle output: no output for 10 min means hung.
   - `fail_on`: an output regex that ends the job as failed.
   - `ready_on`: an output regex that marks a server *ready* and keeps it running.
+  - Ready probes, for servers whose output says nothing reliable (or says "listening" before they answer):
+    `ready_http` (`--ready-http URL`: a GET that answers 2xx or 3xx; redirects are not followed), `ready_tcp`
+    (`--ready-tcp HOST:PORT`: the port accepts a connection) and `ready_cmd` (`--ready-cmd CMD`: exits 0, e.g.
+    `pg_isready -q`). daleq polls them while the job runs, 0.25 s apart at first and slowing to every 3 s, and
+    stops at the first one that passes. A job with a probe is a server like a `ready_on` job (check-ins, never
+    reused, idle watchdog off once ready). With several checks, `ready_on` included, the first to pass makes the
+    job ready; `daleq status` (`ready by:`), the MCP result (`ready_by`) and the job's log say which. A probe
+    that never passes changes nothing: the job ends when its command, timeout, idle watchdog or a cancel ends
+    it, the probe stops with it, and the log gets its last failure (`ready_tcp (localhost:5432) was never ready:
+    connection refused`).
+    - `ready_http` and `ready_tcp` reach only the machine the job runs on (`localhost`, `127.0.0.1`, `::1`), so
+      a job description cannot make daleq probe your network; a name that resolves elsewhere is refused when
+      connecting. To allow other hosts, list them in `config.json`: `"ready_hosts": ["db.internal"]` (`"*"` =
+      any). No proxy is used, an HTTP try gets 5 s and a TCP try 3 s, and a certificate is not checked on this
+      machine (it is for other hosts).
+    - `ready_cmd` runs like the job's command: same shell (`--shell`, pipefail), directory and environment,
+      stdin closed, output dropped. A try gets 10 s, then it is killed with everything it started. Claude Code
+      Bash deny rules apply to it as to the command.
 
   Kills go to the whole process group: SIGTERM, then SIGKILL after 5 s. Grandchildren that keep the output pipe
   open can't hold a finished job hostage.
@@ -224,7 +242,7 @@ privately, as described in [SECURITY.md](SECURITY.md).
   tree (HEAD + diff + untracked files) plus the contents of the files the command names as inputs, gitignored or not
   (`replay .pilot/s05.json`; not redirect targets, `-o`/`--out` values or declared outputs). Resubmitting attaches to a job that is still running, or that succeeded
   on the same tree in the last 24 h. If anything changed, the command runs again. Failures always rerun, and so
-  do finished servers (`ready_on`) and `io` jobs without `--output` (VMs, polls): their value was the running
+  do finished servers (`ready_on` or a ready probe) and `io` jobs without `--output` (VMs, polls): their value was the running
   process, not a result. A reused result says so (`REUSED: … --force runs it again`, on stdout). A resubmit that
   attaches to a running job started from another tree than yours says that it does not test your changes (MCP:
   in `next`; CLI: on stderr): cancel it and submit again. Use `--key` for your own keys, `--key -` to opt out, and
@@ -251,6 +269,7 @@ daleq submit [flags] -- CMD...      # prints the id; --wait / --until-ready to b
     # one CMD argument is a shell command ('make test | tail'); several reach the program as typed (-- grep "a b" f)
     --kind cpu|io  --weight N  --priority N  --key K  --force
     --timeout SEC  --idle-timeout SEC  --fail-on RE  --ready-on RE
+    --ready-http URL  --ready-tcp HOST:PORT  --ready-cmd CMD    # ready probes, polled; with --ready-on: whichever passes first
     --lock NAME[:shared]  --resource POOL[:N]  --env K=V  --cwd DIR  --label TEXT  --max-wait SEC  --json
 daleq status [REF] [--json]          # REF = id, key, or a unique part of an id
 daleq list [--all] [--limit N] [--label TEXT]   # --label: jobs whose label contains TEXT
@@ -276,7 +295,8 @@ Configuration lives in `config.json` in daleq's home. Every key is optional: `cp
 `aging_minutes`, `starvation_minutes`, `max_timeout_sec`, `reuse_hours`, `retain_days` (7; finished jobs and their
 logs are pruned after this), `poll_millis`, `orphan_grace_sec`, `lease_sec` (30), `no_local_node`, `max_log_mb` (200 per
 job, keeping head and tail; `-1` = no cap), `lease_ttl_sec` (120), `lease_lapse_sec` (900), `lease_max_sec` (7200)
-(agent leases, below), `plugins` (per-plugin settings, below), and for a cluster's coordinator `state_every_sec` (300)
+(agent leases, below), `plugins` (per-plugin settings, below), `ready_hosts` (hosts besides this machine that ready
+probes may reach; none), and for a cluster's coordinator `state_every_sec` (300)
 and `max_blob_mb` (4096, the largest blob a member may upload).
 
 Home is `$DALEQ_HOME`, else `~/Library/Application Support/daleq` (macOS), `$XDG_STATE_HOME/daleq` or
@@ -378,7 +398,7 @@ its command; it is `submit --wait --task test`, so every submit flag works and w
 without waiting, use `daleq submit --task test [-- ARGS]`, which prints the job id at once. Over MCP:
 `daleq_tasks`, and `daleq_submit` with `task` and `task_args`. A task runs in its `dir` from wherever you are in the
 checkout. Its keys are `cmd` (required), `dir`, `description`, `kind`, `weight`, `timeout`, `idle_timeout`,
-`fail_on`, `ready_on`, `needs`, `locks`, `resources` (pool slots, e.g. `["watch"]` or `["sim:2"]`), `outputs` and `[tasks.NAME.env]`. `.daleq.local.toml` can change a task for
+`fail_on`, `ready_on`, `ready_http`, `ready_tcp`, `ready_cmd`, `needs`, `locks`, `resources` (pool slots, e.g. `["watch"]` or `["sim:2"]`), `outputs` and `[tasks.NAME.env]`. `.daleq.local.toml` can change a task for
 one machine, which then keeps it on that machine. Nothing runs a task unless it is asked for by name, and the
 submit prints the command it expanded to.
 
@@ -421,6 +441,7 @@ The supervisor tests cover:
 - commands that ignore SIGTERM
 - grandchildren holding the pipe
 - fail_on, ready_on, cancel
+- ready probes (HTTP, TCP, command): which check made the job ready, and that a probe never outlives its job
 
 The daemon tests cover:
 - pools, weights, locks, aging

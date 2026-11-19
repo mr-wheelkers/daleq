@@ -31,7 +31,7 @@ Bash `run_in_background` for them either. A hook turns most of these away (in Ba
    far above the tail; then read around it with `{"offset": OFFSET}`.
 4. `daleq_cancel {"ref": id}` stops the whole process tree.
 
-States: `queued`, `running`, `ready` (ready_on matched, still running), `succeeded`, `failed`, `timed_out`,
+States: `queued`, `running`, `ready` (ready_on matched or a ready probe passed, still running; `ready_by` says which), `succeeded`, `failed`, `timed_out`,
 `idle_killed` (no output for idle_timeout), `cancelled`, `orphaned` (its supervisor died; rerun).
 
 Pipelines run with pipefail: `cmd | tail -30` fails when `cmd` does. You rarely need the pipe: the result has
@@ -51,6 +51,7 @@ tool's ignore option.
 | build / test suite | `kind: cpu`, `weight` 2–4 for heavy builds, 1 for lint/unit tests |
 | download, install, API polling | `kind: io` |
 | dev server, emulator, anything you use while it runs | `kind: io`, `ready_on: "listening on|ready in"`, then `daleq_wait` with `until_ready: true`; `daleq_cancel` when done. The wall clock (`timeout_sec`, default 1800) stops it even when ready (`stops_at` in the result): pass up to `timeout_sec: 21600` for a server you need longer |
+| server that logs nothing reliable, or logs "listening" before it answers | a ready probe instead of, or beside, `ready_on` (the first to pass counts; `ready_by` in the result names it): `ready_http: "http://localhost:3000/health"` (2xx/3xx), `ready_tcp: "localhost:5432"`, or `ready_cmd: "pg_isready -q"` (exit 0; same shell, cwd and env as `cmd`). HTTP and TCP probes reach only this machine; for another host use `ready_cmd` |
 | fail fast on a known fatal line | `fail_on: "FATAL|npm ERR!|error: linker"` |
 | long build or suite (over 30 min) | `timeout_sec` up to 21600; a larger value is lowered to that (`adjusted` in the result says so) |
 | legitimately silent for long (big link step, model download without progress) | `idle_timeout_sec: 1800` (0 = off) |
@@ -81,7 +82,7 @@ to that job (`"attached": true`) instead of running it again. A running job is a
 the source since it started; then `next` says the run does not test your changes: `daleq_cancel` it and submit
 again when you need them tested. A `key` you choose applies within `cwd`: another repository or worktree with the
 same key gets its own job. Or `daleq_list` and `daleq_status` by id. Pass
-`force: true` to rerun a success on purpose. Failed jobs always rerun, and so do finished servers (`ready_on`)
+`force: true` to rerun a success on purpose. Failed jobs always rerun, and so do finished servers (`ready_on` or a ready probe)
 and `io` jobs without outputs: only a running one is attached to. The fingerprint covers the git tree and the
 files the command names, even gitignored ones; an input it can't see (read by a script, or under a directory you
 named) needs `force`. From the shell, a reused result prints `REUSED: …`. When a submit runs the command again, the
@@ -107,7 +108,7 @@ daleq keeps the machine from idle-sleeping while builds and tests are queued or 
 
 **Tasks.** When the project defines tasks (`daleq_tasks`, or `daleq tasks`), run them by name instead of guessing
 the command: `daleq_submit {"task": "test", "task_args": "-run TestFoo"}`, or `daleq run test -- -run TestFoo`. A
-task brings its own directory, timeout, weight, `fail_on`/`ready_on`, env and needs. `[requires]` (e.g.
+task brings its own directory, timeout, weight, `fail_on`/`ready_on`/ready probes, env and needs. `[requires]` (e.g.
 `go = ">=1.23"`) holds for every task and for commands that run that tool; a missing or too old tool fails the job at
 once with what to install (`project_needs` names what it added). A success is reused only while the tools it ran with
 keep their versions: after an upgrade, `previous` says `tools changed since: go 1.23.1 → 1.23.2`.

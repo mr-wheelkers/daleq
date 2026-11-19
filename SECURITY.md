@@ -79,7 +79,7 @@ that means, and what daleq does about it:
 - **Bash deny rules still hold.** Before a job is sent to the daemon, daleq reads Claude Code's settings (managed
   policy, `~/.claude/settings.json` and `settings.local.json` or `$CLAUDE_CONFIG_DIR`, and `.claude/settings.json`
   and `settings.local.json` in the job's directory, the submitter's directory and every directory above them) and
-  refuses a job whose command or `notify` command matches a `Bash(…)` deny rule, part by part for compound
+  refuses a job whose command, `notify` command or `ready_cmd` matches a `Bash(…)` deny rule, part by part for compound
   commands (`cd x && rm -rf y` is caught by `Bash(rm:*)`). A settings file that exists but cannot be parsed refuses
   every job until it is fixed, rather than dropping its rules. There is no override in daleq: change the rule.
 - **What is not covered.** Allow and ask rules (daleq cannot ask you anything mid-job; approving the daleq tool
@@ -97,6 +97,10 @@ that means, and what daleq does about it:
   while git does not track it, may set them: it is your file, as trusted as your shell profile, so anything that
   can write it (an agent with file access included) can change your jobs the same way. Submit names every
   variable the project set and which ones replace an inherited value (`project_env`, `project_env_overrides`).
+- **Ready probes stay on the machine.** `ready_http` and `ready_tcp` make daleq itself open a connection, which
+  no Bash rule sees. They may reach only the machine the job runs on (loopback; checked again on the address
+  actually connected to), follow no redirect, use no proxy and send nothing but a GET. Only `ready_hosts` in your
+  `config.json` (in a cluster, the coordinator's) widens that: not a job, not a repository's `.daleq.toml`.
 - **Jobs outlive the session.** A job keeps running after the agent's turn or session ends, can wait on others
   (`--after`), and in a cluster can run on another machine you joined. `daleq list` and `daleq top` show what is
   running; `daleq cancel` stops a job's whole process tree.
