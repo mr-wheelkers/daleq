@@ -78,6 +78,9 @@ var foreignFlags = map[string]string{
 var foreignNames = map[string]string{
 	"node_modules": "npm's directory, in a lock name",
 	"TOOL_BIN":     "the README's example of a project variable",
+	// Claude Code's own settings, under which it has no Monitor tool and so starts no `daleq watch`.
+	"DISABLE_TELEMETRY":                        "Claude Code's variable",
+	"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "Claude Code's variable",
 }
 
 type docSpan struct {

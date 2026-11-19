@@ -152,11 +152,12 @@ Ask the agent in plain words; the skill and the hook steer it to daleq:
 ## Job events in the live session
 
 With the plugin, Claude Code starts `daleq watch` as a [monitor](https://code.claude.com/docs/en/plugins/components#monitors)
-in every interactive session. It prints one line when a job ends or its `ready_on` matches, and Claude Code hands
-each line to the agent as a notification. The agent can submit a job, go on with other work, and hear about it
+in every interactive session. It prints one line when a job ends or becomes ready (its `ready_on` matched, or a
+ready probe passed: the line says which, as in `ready: ready_tcp connected`), and Claude Code hands each line to
+the agent as a notification. The agent can submit a job, go on with other work, and hear about it
 without asking:
 
-```
+```text
 daleq job 20261119-101502-ab12 (unit tests) failed (exit 1, 42s). Check daleq_status 20261119-101502-ab12.
 daleq job 20261119-101731-0c4e (api) timed_out: timed out after 30m0s. Check daleq_status 20261119-101731-0c4e.
 daleq job 20261119-102210-77a1 (dev server) ready: ready_on matched, still running. Check daleq_status 20261119-102210-77a1.
@@ -179,7 +180,7 @@ daleq job 20261119-102210-77a1 (dev server) ready: ready_on matched, still runni
   that did not succeed first, then a count of the rest.
 - **The daemon.** `daleq watch` never starts it, and keeps asking while it is away (after `daleq stop`, during an
   update). A job that ended meanwhile is reported when the daemon answers again.
-- **Not a guarantee.** Monitors are an experimental Claude Code feature. They do not start in `-p` runs, nor where
+- **Not a guarantee.** Monitors are an experimental Claude Code feature. They do not start in `claude -p` runs, nor where
   Claude Code has no Monitor tool: on Amazon Bedrock, Google Cloud or Microsoft Foundry, with `DISABLE_TELEMETRY`
   or `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` set, and on Windows without Git Bash. `daleq_wait` and
   `daleq_status` always work, and `notify: "claude"` still resumes a session that is not running. If Claude Code
@@ -469,7 +470,7 @@ tools.
 
 **Keeping the machine awake.** While daleq has a build, test or other job that ends by itself (running, or queued
 to start), it asks the OS not to idle-sleep, so a laptop left alone finishes the work. The display may still turn
-off, and closing the lid still sleeps the machine: daleq does not fight either. Dev servers (`ready_on`) and `io`
+off, and closing the lid still sleeps the machine: daleq does not fight either. Dev servers (`ready_on` or a ready probe) and `io`
 jobs without outputs don't count, since they would hold the machine until their wall clock; `--keep-awake` (MCP
 `keep_awake`) makes one count, `--no-keep-awake` stops one from counting, and `.daleq.toml` `[defaults]
 keep_awake = false` changes a project's default. `"keep_awake": "off"` in `config.json` turns it off for the

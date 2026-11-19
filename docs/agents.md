@@ -50,7 +50,7 @@ section where the instruction file has room. What it says about Claude Code's Ba
   rules or sandbox: to the agent it is an argument of `daleq_submit`. Keep that tool on "ask" if you want to see
   each command.
 - **Check-ins and `notify: "claude"`** resume a Claude Code session (`claude --resume`). Under another agent, a
-  `ready_on` server submitted without a timeout is still asked about after an hour, and only `daleq keep` (or the
+  `ready_on` or ready probe server submitted without a timeout is still asked about after an hour, and only `daleq keep` (or the
   `daleq_keep` tool) answers.
 - **`daleq init`** writes `CLAUDE.md` and `.claude/settings.json`. Its `.daleq.toml` (tasks, environment) is the
   part every agent uses.

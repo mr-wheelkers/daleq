@@ -37,8 +37,8 @@ Bash `run_in_background` for them either. A hook turns most of these away (in Ba
 4. `daleq_cancel {"ref": id}` stops the whole process tree.
 
 **Job events come to you.** With the daleq plugin, a monitor (`daleq watch`) runs beside the session and tells
-you when a job you are not waiting for ends, or its `ready_on` matches. A line like this arrives on its own while
-you work:
+you when a job you are not waiting for ends or becomes ready (`ready_on` matched, or a ready probe passed). A line
+like this arrives on its own while you work:
 
     daleq job 20261119-101502-ab12 (unit tests) failed (exit 1, 42s). Check daleq_status 20261119-101502-ab12.
 
@@ -46,7 +46,7 @@ So after `daleq_submit` you can go on with other work instead of calling `daleq_
 line comes, read the result with `daleq_status` (and `daleq_logs`). Give each job a `label`: the line names it by
 that. No line comes for a result a wait call already gave you, nor for anything from before the session started.
 A line can be about a job another session, or the user, started in this checkout: leave those alone.
-`daleq_wait` is the fallback and always works. The monitor is not there in `-p` runs, without the plugin, or
+`daleq_wait` is the fallback and always works. The monitor is not there in `claude -p` runs, without the plugin, or
 where Claude Code has no Monitor tool; lines can be late or dropped, and after `/clear` you may get none for jobs
 running outside this checkout. When you need a result to go on and no line has come, call `daleq_wait`.
 
@@ -173,7 +173,7 @@ daleq does not paper over cmd.exe and PowerShell; write commands for the shell t
   later job takes them with `inputs: [{"job": id, "name": "build/app"}]` and waits for that job; `after: [id]` only
   orders. `daleq_fetch {"ref": id, "dest": "<absolute directory>"}` unpacks a finished job's outputs, wherever it
   ran.
-- A `ready_on` job submitted without `timeout_sec` runs until it is not needed: after an hour daleq asks you
+- A `ready_on` or ready probe job submitted without `timeout_sec` runs until it is not needed: after an hour daleq asks you
   whether it is. Answer KEEP or STOP, or call `daleq_keep {"ref": id}`; 15 minutes after an unanswered question it
   is stopped.
 
