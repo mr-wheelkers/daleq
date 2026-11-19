@@ -49,14 +49,7 @@ func guardRepo(t *testing.T) string {
 	for name, text := range files {
 		writeFile(t, filepath.Join(dir, name), text)
 	}
-	git := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com",
-			"-c", "commit.gpgsign=false"}, args...)...)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-	}
+	git := func(args ...string) { t.Helper(); gitIn(t, dir, args...) }
 	git("init", "-q", "-b", "main")
 	git("add", "-A")
 	git("commit", "-q", "-m", "base")
@@ -66,6 +59,15 @@ func guardRepo(t *testing.T) string {
 	git("commit", "-q", "-m", "a new test")
 	writeFile(t, filepath.Join(dir, "pkg/fresh_test.go"), "package pkg\n\nfunc TestFresh(t *testing.T) {}\n")
 	return dir
+}
+
+func gitIn(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com",
+		"-c", "commit.gpgsign=false"}, args...)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
 }
 
 func writeFile(t *testing.T, path, text string) {
@@ -322,44 +324,45 @@ func TestGlobs(t *testing.T) {
 	}
 }
 
-// Every language in the table protects its own files and nothing next to them.
+// fileRuleCases says, for every language in the table, which files are protected and which next to them are not.
+var fileRuleCases = []struct{ path, kind string }{
+	{"internal/hook/hook_test.go", "test file"},
+	{"internal/hook/hook.go", ""},
+	{"internal/hook/testdata/input.txt", ""},
+	{"internal/hook/testdata/want.golden", "snapshot"},
+	{"Tests/DaleqTests/QueueTests.swift", "test file"},
+	{"Sources/Daleq/QueueTests.swift", "test file"},
+	{"Sources/Daleq/Queue.swift", ""},
+	{"DaleqUITests/Launch.swift", "test file"},
+	{"Tests/DaleqTests/__Snapshots__/QueueTests/list.png", "test file"},
+	{"Sources/Daleq/__Snapshots__/list.png", "snapshot"},
+	{"src/queue.test.ts", "test file"},
+	{"src/queue.spec.jsx", "test file"},
+	{"src/__tests__/queue.js", "test file"},
+	{"e2e/login.cy.ts", "test file"},
+	{"src/queue.ts", ""},
+	{"src/__snapshots__/queue.test.ts.snap", "snapshot"},
+	{"app/test_queue.py", "test file"},
+	{"app/queue_test.py", "test file"},
+	{"app/conftest.py", "test file"},
+	{"tests/helpers/make.py", "test file"},
+	{"app/queue.py", ""},
+	{"app/latest.py", ""},
+	{"app/__snapshots__/test_queue.ambr", "snapshot"},
+	{"crate/tests/it.rs", "test file"},
+	{"crate/src/lib.rs", ""},
+	{"app/src/test/java/QueueIT.java", "test file"},
+	{"app/src/main/java/QueueTest.java", "test file"},
+	{"app/src/main/java/Queue.kt", ""},
+	{"App.Tests/QueueTests.cs", "test file"},
+	{"spec/queue_spec.rb", "test file"},
+	{"lib/queue.rb", ""},
+	{"docs/report.approved.txt", "snapshot"},
+}
+
 func TestFileRules(t *testing.T) {
 	p := &policy{files: compile(fileRules)}
-	cases := []struct{ path, kind string }{
-		{"internal/hook/hook_test.go", "test file"},
-		{"internal/hook/hook.go", ""},
-		{"internal/hook/testdata/input.txt", ""},
-		{"internal/hook/testdata/want.golden", "snapshot"},
-		{"Tests/DaleqTests/QueueTests.swift", "test file"},
-		{"Sources/Daleq/QueueTests.swift", "test file"},
-		{"Sources/Daleq/Queue.swift", ""},
-		{"DaleqUITests/Launch.swift", "test file"},
-		{"Tests/DaleqTests/__Snapshots__/QueueTests/list.png", "test file"},
-		{"Sources/Daleq/__Snapshots__/list.png", "snapshot"},
-		{"src/queue.test.ts", "test file"},
-		{"src/queue.spec.jsx", "test file"},
-		{"src/__tests__/queue.js", "test file"},
-		{"e2e/login.cy.ts", "test file"},
-		{"src/queue.ts", ""},
-		{"src/__snapshots__/queue.test.ts.snap", "snapshot"},
-		{"app/test_queue.py", "test file"},
-		{"app/queue_test.py", "test file"},
-		{"app/conftest.py", "test file"},
-		{"tests/helpers/make.py", "test file"},
-		{"app/queue.py", ""},
-		{"app/latest.py", ""},
-		{"app/__snapshots__/test_queue.ambr", "snapshot"},
-		{"crate/tests/it.rs", "test file"},
-		{"crate/src/lib.rs", ""},
-		{"app/src/test/java/QueueIT.java", "test file"},
-		{"app/src/main/java/QueueTest.java", "test file"},
-		{"app/src/main/java/Queue.kt", ""},
-		{"App.Tests/QueueTests.cs", "test file"},
-		{"spec/queue_spec.rb", "test file"},
-		{"lib/queue.rb", ""},
-		{"docs/report.approved.txt", "snapshot"},
-	}
-	for _, c := range cases {
+	for _, c := range fileRuleCases {
 		if kind, _ := p.match(c.path); kind != c.kind {
 			t.Errorf("%s: %q, want %q", c.path, kind, c.kind)
 		}

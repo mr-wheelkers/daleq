@@ -32,6 +32,9 @@ const (
 	// HookCmd is the hook command the plugin runs (hooks/hooks.json); `exit $LASTEXITCODE` makes it work from
 	// PowerShell too, and is a plain `exit` in sh.
 	HookCmd = "daleq hook pretooluse; exit $LASTEXITCODE"
+	// HookMatcher is the tools it runs for: the shells, and the file tools the test guard reads ([guard] in
+	// .daleq.toml). MultiEdit is for Claude Code versions that still have it.
+	HookMatcher = "^(Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit)$"
 
 	beginMark = "<!-- daleq:begin -->"
 	endMark   = "<!-- daleq:end -->"
@@ -448,7 +451,7 @@ func addHook(settings *object) error {
 	hook := &object{keys: []string{"type", "command", "timeout", "onFailure"}, vals: map[string]any{
 		"type": "command", "command": HookCmd, "timeout": json.Number("10"), "onFailure": "continue"}}
 	entry := &object{keys: []string{"matcher", "hooks"}, vals: map[string]any{
-		"matcher": "^(Bash|PowerShell)$", "hooks": []any{hook}}}
+		"matcher": HookMatcher, "hooks": []any{hook}}}
 	hooks.set("PreToolUse", append(list, entry))
 	return nil
 }
