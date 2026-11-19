@@ -335,10 +335,18 @@ func tools() []any {
 		map[string]any{
 			"name": "daleq_logs",
 			"description": "Read a job's output: tail_lines for the end, offset (+max_bytes) to read incrementally (pass next_offset back to continue), " +
-				"or grep to get only the matching lines, each prefixed with its byte offset (read around one with offset).",
+				"or grep to get only the matching lines, each prefixed with its byte offset (read around one with offset, or pass context). " +
+				"since/until keep any of these to the output written in a time window; the result's window says how it was read.",
 			"inputSchema": obj(map[string]any{"ref": refProp, "offset": num("Byte offset to read (or grep) from"),
 				"max_bytes": num("Default 16384, max 1048576"), "tail_lines": num("Return only the last N lines (each cut at 500 bytes, 8 KiB in all; offset reads full lines)"),
-				"grep": str("Regexp (RE2; (?i) for any case), e.g. \"FAIL|panic|error:\": return only matching lines")}, "ref"),
+				"grep":           str("Regexp (RE2; (?i) for any case), e.g. \"FAIL|panic|error:\": return only matching lines"),
+				"context":        num("With grep: also N lines before and after each match (max 100), as \"OFFSET- line\"; groups that touch are merged, \"--\" separates the others. Counts towards max_bytes"),
+				"context_before": num("With grep: lines before each match only (default: context)"),
+				"context_after":  num("With grep: lines after each match only (default: context)"),
+				"since": str("Only output written at or after this time (to the second): \"2m\" = 2 minutes ago, \"+2m\" = 2 minutes after the job started, " +
+					"\"12:03\" or \"12:03:05\" = that time of day while the job ran (the daemon's zone), or RFC 3339 (\"2026-11-19T12:03:00Z\"). " +
+					"Jobs run by a daleq older than this option have no times: the call fails and says so"),
+				"until": str("Only output written up to this time; same forms as since")}, "ref"),
 		},
 		map[string]any{
 			"name":        "daleq_fetch",
@@ -660,6 +668,11 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		MaxBytes   int64  `json:"max_bytes"`
 		TailLines  int    `json:"tail_lines"`
 		Grep       string `json:"grep"`
+		Since      string `json:"since"`
+		Until      string `json:"until"`
+		Context    int    `json:"context"`
+		CtxBefore  *int   `json:"context_before"`
+		CtxAfter   *int   `json:"context_after"`
 		Pipefail   *bool  `json:"pipefail"`
 		All        bool   `json:"all"`
 		Limit      int    `json:"limit"`
@@ -801,15 +814,31 @@ func call(cl client.Client, leases *held, name string, raw json.RawMessage) (str
 		if a.MaxBytes <= 0 {
 			a.MaxBytes = 16 * 1024
 		}
-		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: a.Ref, Offset: a.Offset, MaxBytes: a.MaxBytes, TailLines: a.TailLines, Grep: a.Grep})
+		req := server.Request{Op: server.OpLogs, Ref: a.Ref, Offset: a.Offset, MaxBytes: a.MaxBytes, TailLines: a.TailLines, Grep: a.Grep,
+			Since: a.Since, Until: a.Until, CtxBefore: a.Context, CtxAfter: a.Context}
+		if a.CtxBefore != nil {
+			req.CtxBefore = *a.CtxBefore
+		}
+		if a.CtxAfter != nil {
+			req.CtxAfter = *a.CtxAfter
+		}
+		res, err := cl.Call(req)
 		if err != nil {
 			return "", err
 		}
+		windowed := a.Since != "" || a.Until != ""
+		older := fmt.Errorf("the daemon is older than since/until and context: restart it (daleq doctor says how)")
 		if a.Grep != "" {
 			if res.Grep == nil {
 				return "", fmt.Errorf("the daemon is older than grep: restart it (daleq doctor says how)")
 			}
+			if (windowed && res.Grep.Window == nil) || (req.CtxBefore+req.CtxAfter > 0 && res.Grep.Before+res.Grep.After == 0) {
+				return "", older
+			}
 			return asText(res.Grep)
+		}
+		if windowed && res.Logs.Window == nil {
+			return "", older
 		}
 		return asText(res.Logs)
 	case "daleq_lease":

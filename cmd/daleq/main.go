@@ -90,7 +90,15 @@ const usage = `daleq — run long commands for agents without blocking them
                                      shows every active job and the --limit (default 10) newest finished ones, also
                                      with --json; --all: every job the daemon keeps (retain_days)
   daleq wait REF [--max-wait SEC] [--until-ready] [--json | -q | -qq] [--summary RE]
-  daleq logs REF [--tail N | --offset N | --grep RE [--offset N]] [--follow [--max-wait SEC]]
+  daleq logs REF [--tail N | --offset N | --grep RE [-C N | -B N | -A N] [--offset N]] [--since WHEN]
+                                     [--until WHEN] [--follow [--max-wait SEC]]
+                                     --grep RE: only the matching lines, as "OFFSET: line". -C, -B, -A N: also N lines
+                                     around, before or after each match (at most 100), as "OFFSET- line"; groups that
+                                     touch are one, "--" stands between the others.
+                                     --since, --until: only the output written in that time, to the second. WHEN is 2m
+                                     (two minutes ago), +2m (two minutes after the job started), 12:03 or 12:03:05 (that
+                                     time of day while the job ran) or a full time (2026-11-19T12:03:00Z; without a zone:
+                                     local). Output written by a daleq older than these two has no times: they refuse it.
   daleq cancel REF
   daleq keep REF                     a job daleq asks about (--check-in) is still needed: it runs on, asked again later
   daleq pools [--json]               resource pools of plugins and the state of each slot
@@ -1040,19 +1048,48 @@ func logs(cl client.Client, args []string, stdout, stderr io.Writer) (int, error
 	fs.BoolVar(follow, "f", false, "")
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
 	grep := fs.String("grep", "", "")
+	since, until := fs.String("since", "", ""), fs.String("until", "", "")
+	before, after, around := fs.Int("B", 0, ""), fs.Int("A", 0, ""), fs.Int("C", 0, "")
+	fs.IntVar(around, "context", 0, "")
 	pos, err := parse(fs, args)
-	if err != nil || len(pos) != 1 || (*grep != "" && (*tail > 0 || *follow)) {
-		return 64, usageError{"usage: daleq logs REF [--tail N | --offset N | --grep RE [--offset N]] [--follow [--max-wait SEC]]"}
+	if err != nil || len(pos) != 1 || (*grep != "" && (*tail > 0 || *follow)) || (*grep == "" && *before+*after+*around != 0) {
+		return 64, usageError{"usage: daleq logs REF [--tail N | --offset N | --grep RE [-C N | -B N | -A N] [--offset N]] " +
+			"[--since WHEN] [--until WHEN] [--follow [--max-wait SEC]]"}
 	}
 	ref := pos[0]
+	if *before == 0 {
+		*before = *around
+	}
+	if *after == 0 {
+		*after = *around
+	}
+	// window checks that the daemon read --since/--until, and keeps them where its first answer put them: "2m" must
+	// not move while the output is read piece by piece.
+	window := func(w *server.LogWindow) error {
+		if *since == "" && *until == "" {
+			return nil
+		}
+		if w == nil {
+			return fmt.Errorf("the daemon is older than --since/--until: restart it (daleq doctor says how)")
+		}
+		*since, *until = w.Since, w.Until
+		return nil
+	}
 	if *grep != "" {
 		for {
-			res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, Offset: *offset, MaxBytes: 1 << 20, Grep: *grep})
+			res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, Offset: *offset, MaxBytes: 1 << 20, Grep: *grep,
+				Since: *since, Until: *until, CtxBefore: *before, CtxAfter: *after})
 			if err != nil {
 				return 4, err
 			}
 			if res.Grep == nil {
 				return 4, fmt.Errorf("the daemon is older than --grep: restart it (daleq doctor says how)")
+			}
+			if *before+*after > 0 && res.Grep.Before+res.Grep.After == 0 {
+				return 4, fmt.Errorf("the daemon is older than -A/-B/-C: restart it (daleq doctor says how)")
+			}
+			if err := window(res.Grep.Window); err != nil {
+				return 4, err
 			}
 			io.WriteString(stdout, res.Grep.Text)
 			if !res.Grep.More {
@@ -1065,8 +1102,11 @@ func logs(cl client.Client, args []string, stdout, stderr io.Writer) (int, error
 		}
 	}
 	if *tail > 0 {
-		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, TailLines: *tail})
+		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, TailLines: *tail, Since: *since, Until: *until})
 		if err != nil {
+			return 4, err
+		}
+		if err := window(res.Logs.Window); err != nil {
 			return 4, err
 		}
 		fmt.Fprintln(stdout, res.Logs.Text)
@@ -1080,11 +1120,14 @@ func logs(cl client.Client, args []string, stdout, stderr io.Writer) (int, error
 		deadline = time.Now().Add(time.Duration(*maxWait) * time.Second)
 	}
 	for {
-		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, Offset: *offset, MaxBytes: 1 << 20})
+		res, err := cl.Call(server.Request{Op: server.OpLogs, Ref: ref, Offset: *offset, MaxBytes: 1 << 20, Since: *since, Until: *until})
 		if err != nil {
 			return 4, err
 		}
 		c := res.Logs
+		if err := window(c.Window); err != nil {
+			return 4, err
+		}
 		io.WriteString(stdout, c.Text)
 		*offset = c.NextOffset
 		if c.EOF || (!*follow && c.NextOffset >= c.Size) {
