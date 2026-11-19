@@ -8,6 +8,7 @@ package hook
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -481,6 +482,8 @@ func checkTool(cmd string, l lang, background bool) string {
 // PreToolUse reads the hook input and exits 2 with a reason (shown to the agent) to block, 0 to allow.
 // DALEQ_HOOK=off disables it. Background runs are left alone unless DALEQ_HOOK=strict: Claude Code bounds them
 // itself, and turning all of them away is more than someone who just installed daleq expects.
+// A dev server or watcher it would block is instead replaced by its `daleq submit` where that is safe (JSON on
+// stdout, exit 0; see rewrite.go), unless DALEQ_HOOK=deny. Modes combine with commas (strict,deny).
 func PreToolUse(in io.Reader, stdout, stderr io.Writer) int {
 	mode := os.Getenv("DALEQ_HOOK")
 	if mode == "off" {
@@ -493,7 +496,8 @@ func PreToolUse(in io.Reader, stdout, stderr io.Writer) int {
 	if b, err := br.Peek(3); err == nil && string(b) == "\xef\xbb\xbf" {
 		br.Discard(3)
 	}
-	if err := json.NewDecoder(br).Decode(&h); err != nil {
+	var raw bytes.Buffer // the input as read, for rewrite
+	if err := json.NewDecoder(io.TeeReader(br, &raw)).Decode(&h); err != nil {
 		return 0
 	}
 	var l lang
@@ -505,13 +509,17 @@ func PreToolUse(in io.Reader, stdout, stderr io.Writer) int {
 	default:
 		return 0
 	}
-	strict := h.ToolInput.RunInBackground && mode == "strict"
+	strict := h.ToolInput.RunInBackground && hookMode("strict")
 	why := checkTool(h.ToolInput.Command, l, strict)
 	if why == "" && strict {
 		// A background run that only calls daleq: still check what it runs directly.
 		why = checkTool(h.ToolInput.Command, l, false)
 	}
 	if why == "" {
+		return 0
+	}
+	if out := rewrite(raw.Bytes(), h.ToolName, h.ToolInput.Command); out != nil {
+		stdout.Write(out)
 		return 0
 	}
 	fmt.Fprint(stderr, Message(why, h.ToolName))

@@ -80,6 +80,17 @@ that means, and what daleq does about it:
 - **You approve daleq itself.** The plugin grants itself no permissions: Claude Code asks before each
   `daleq_submit` and shows the command, until you choose to always allow the tool. If you want to see every job
   before it runs, keep `mcp__daleq__daleq_submit` on "ask" (or out of your allow list).
+- **The hook approves nothing new.** When the PreToolUse hook replaces a dev server command with its
+  `daleq submit` ([README](README.md#troubleshooting)), it tells Claude Code to run the replacement without a
+  prompt only where a prompt would not have come: a Bash allow rule in managed policy, your `settings.json` or the
+  project's `.claude/settings.json` or `settings.local.json` covers that exact `daleq submit` line (with
+  `allowManagedPermissionRulesOnly`, only managed rules count), or the session runs with bypassPermissions.
+  Everywhere else it tells Claude Code to ask you: the prompt shows the `daleq submit` and says that the hook
+  rewrote the command (in dontAsk mode, where nobody is asked, the command is turned away instead). It does not
+  replace a command that a Bash deny or ask rule matches, and the replacement holds the command only as plain
+  words after `--`: a command with anything a shell could expand or split is turned away instead. Claude Code
+  still checks its deny and ask rules against the replacement. This rests on Claude Code applying the hook's
+  `updatedInput`; `DALEQ_HOOK=deny` makes the hook only ever turn commands away.
 - **Bash deny rules still hold.** Before a job is sent to the daemon, daleq reads Claude Code's settings (managed
   policy, `~/.claude/settings.json` and `settings.local.json` or `$CLAUDE_CONFIG_DIR`, and `.claude/settings.json`
   and `settings.local.json` in the job's directory, the submitter's directory and every directory above them) and
