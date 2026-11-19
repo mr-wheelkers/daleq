@@ -62,7 +62,8 @@ func TestWatchReportsAProbeReadyWithItsCheck(t *testing.T) {
 	w := &watch.Watcher{Scope: watch.ScopeFor("s1", ""), Source: watchSource{cl}, Out: &out, Started: time.Now()}
 	ctx, cancel := context.WithCancel(context.Background())
 	ran := make(chan error, 1)
-	go func() { ran <- w.Run(ctx, 40*time.Millisecond) }()
+	// 120 ms between polls: an event is held for one poll, which is the time the wait below has to take it first.
+	go func() { ran <- w.Run(ctx, 120*time.Millisecond) }()
 
 	quiet := submit(model.Request{Cmd: "sleep 30", Label: "quiet server", ReadyTCP: port.Addr().String()})
 	out.about(t, quiet, "(quiet server) ready: ready_tcp connected, still running.")
@@ -89,7 +90,7 @@ func TestWatchReportsAProbeReadyWithItsCheck(t *testing.T) {
 	for _, id := range []string{quiet, byCmd, both, waited} {
 		out.about(t, id, "cancelled")
 	}
-	time.Sleep(300 * time.Millisecond) // a few more polls: nothing late, nothing twice
+	time.Sleep(500 * time.Millisecond) // a few more polls: nothing late, nothing twice
 	cancel()
 	if err := <-ran; err != nil {
 		t.Fatal(err)
