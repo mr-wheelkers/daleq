@@ -125,12 +125,13 @@ Ask the agent in plain words; the skill and the hook steer it to daleq:
   `daleq submit --kind io --here --ready-on '…' --until-ready --max-wait 110 -- <the command>`, so the call returns
   when the server is up, and tells the agent that it has a job to follow and to cancel. A server counts as ready
   when it prints a local URL, `ready in`, `listening on` or `compiled successfully`; a watcher when it prints
-  `Watching for file changes` or `Waiting for file changes`. The hook does this only when all of these hold;
-  otherwise it turns the command away as before:
-  - Claude Code would run a `daleq submit` without asking you anyway: your settings allow it (`Bash(daleq submit:*)`
-    or a wider rule such as `Bash(daleq:*)`, in your `settings.json` or the project's `.claude/settings.json` or
-    `settings.local.json`), or the session runs with bypassPermissions. A replaced call is not shown to you for
-    approval, so the hook approves nothing you have not ([SECURITY.md](SECURITY.md#daleq-and-claude-codes-permissions)).
+  `Watching for file changes` or `Waiting for file changes`. Claude Code runs the replacement without asking only
+  where it would run a `daleq submit` unasked anyway: your settings allow it (`Bash(daleq submit:*)` or a wider
+  rule such as `Bash(daleq:*)`, in your `settings.json` or the project's `.claude/settings.json` or
+  `settings.local.json`), or the session runs with bypassPermissions. Otherwise it asks you, showing the
+  `daleq submit` and that the hook rewrote the command, so the hook approves nothing you have not
+  ([SECURITY.md](SECURITY.md#daleq-and-claude-codes-permissions)); in dontAsk mode the command is turned away.
+  The hook replaces a command only when all of these hold, and turns it away as before otherwise:
   - No Bash deny or ask rule of yours matches the command.
   - The command is plain words: no `&&`, `;`, `&`, pipe or redirect, no variable or other expansion, no `VAR=value`
     or `sudo` in front, no argument that needs quotes.

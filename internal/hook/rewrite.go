@@ -24,10 +24,12 @@ import (
 //     no operators, redirects, pipes, expansions, globs, comments or line breaks, and no argument that needs
 //     quoting, so the rewritten line holds nothing of the agent's that a shell could read as code;
 //   - no Bash deny or ask rule of Claude Code matches the command (a deny rule would be refused again at submit,
-//     an ask rule would be stepped around);
-//   - Claude Code would run the `daleq submit` without asking anyway: the permission mode is bypassPermissions,
-//     or a Bash allow rule covers it. The decision sent with a rewrite is "allow", which skips the prompt, so
-//     without this the hook would approve a command nobody approved.
+//     an ask rule would be stepped around).
+//
+// The decision sent with the rewrite is "allow", which skips Claude Code's prompt, only where Claude Code would
+// run the `daleq submit` without asking anyway: the permission mode is bypassPermissions, or a Bash allow rule
+// covers the line. Otherwise it is "ask": the user is shown the rewritten command and decides, so the hook never
+// approves a command nobody approved. In dontAsk mode, where nobody can be asked, the command is turned away.
 //
 // Everything else is turned away as before. DALEQ_HOOK=deny turns rewriting off.
 
@@ -255,8 +257,18 @@ func rewrite(raw []byte, tool, cmd string) []byte {
 	if back, ok := shWords(line); !ok || strings.Join(back, "\x00") != strings.Join(want, "\x00") {
 		return nil
 	}
+	decision := "allow"
+	reason := "daleq hook: this command " + why + "; it runs as a daleq job instead (a daleq submit is " +
+		"already allowed here)"
 	if !granted(in.PermissionMode, line) {
-		return nil
+		if in.PermissionMode == "dontAsk" {
+			return nil // nobody to ask: the deny message tells the agent more than a refused prompt would
+		}
+		// Shown to the user in the prompt; in a run where nobody can answer, to the agent with the refusal.
+		decision = "ask"
+		reason = "The daleq hook rewrote this command: `" + flat + "` " + why + ", so it would run as a daleq job " +
+			"instead, which hands back when it is ready and keeps running until cancelled (daleq cancel ID). " +
+			"Allow `Bash(daleq submit:*)` to stop being asked; DALEQ_HOOK=deny turns the rewriting off."
 	}
 	// updatedInput replaces the whole input: keep the other fields, and run in the foreground (the job is what
 	// runs on; the call returns when it is ready).
@@ -271,9 +283,7 @@ func rewrite(raw []byte, tool, cmd string) []byte {
 			Context string                     `json:"additionalContext"`
 		} `json:"hookSpecificOutput"`
 	}
-	out.H.Event, out.H.Dec, out.H.Input = "PreToolUse", "allow", in.ToolInput
-	out.H.Reason = "daleq hook: this command " + why + "; it runs as a daleq job instead (a daleq submit is " +
-		"already allowed here)"
+	out.H.Event, out.H.Dec, out.H.Reason, out.H.Input = "PreToolUse", decision, reason, in.ToolInput
 	out.H.Context = RewriteNote(why, line, maxWait)
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)

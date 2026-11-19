@@ -88,7 +88,8 @@ type hookOutput struct {
 	} `json:"hookSpecificOutput"`
 }
 
-// outcome is what the hook did with a call: "pass", "deny", or "rewrite" with the command it put in.
+// outcome is what the hook did with a call: "pass", "deny", or a rewrite with the command it put in: "rewrite"
+// when Claude Code is to run it unasked, "ask" when it is to ask the user first.
 func outcome(t *testing.T, code int, stdout, stderr string) (what, command string, out hookOutput) {
 	t.Helper()
 	switch {
@@ -112,11 +113,14 @@ func outcome(t *testing.T, code int, stdout, stderr string) (what, command strin
 		if rest, _ := dec.Token(); rest != nil || stderr != "" {
 			t.Errorf("more than the JSON was printed: %q %q", stdout, stderr)
 		}
-		if out.H.Event != "PreToolUse" || out.H.Dec != "allow" || out.H.Reason == "" {
+		if out.H.Event != "PreToolUse" || (out.H.Dec != "allow" && out.H.Dec != "ask") || out.H.Reason == "" {
 			t.Errorf("decision: %+v", out.H)
 		}
 		command, _ = out.H.Input["command"].(string)
-		return "rewrite", command, out
+		if !strings.HasPrefix(command, "daleq submit ") || out.H.Context == "" {
+			t.Errorf("a rewrite puts in a daleq submit and tells the agent: %+v", out.H)
+		}
+		return map[string]string{"allow": "rewrite", "ask": "ask"}[out.H.Dec], command, out
 	}
 	t.Fatalf("exit %d", code)
 	return
@@ -298,42 +302,47 @@ func TestRewriteDenyOrPass(t *testing.T) {
 	}
 }
 
-// A rewrite is sent as "allow", which skips Claude Code's prompt. So it is only sent when Claude Code would not
-// have asked about the daleq submit anyway; otherwise the hook would approve what the user never did.
-func TestRewriteOnlyWhereDaleqSubmitIsAlreadyAllowed(t *testing.T) {
+// A rewrite sent as "allow" skips Claude Code's prompt. So it is sent that way only when Claude Code would not
+// have asked about the daleq submit anyway; otherwise it is sent as "ask", and the user decides on the rewritten
+// command: the hook never approves what the user did not.
+func TestRewriteAsksUnlessDaleqSubmitIsAlreadyAllowed(t *testing.T) {
 	for _, c := range []struct {
 		name          string
 		user, project string // settings.json of the user; settings.local.json of the project
 		parent        string // settings.json in the directory above the project
 		managed       string
 		mode          string
-		rewrite       bool
+		want          string // "rewrite" (allow), "ask" or "deny"
 	}{
-		{name: "nothing allowed"},
-		{name: "prefix rule", user: allowSubmit, rewrite: true},
-		{name: "all of daleq", user: `{"permissions":{"allow":["Read","Bash(daleq:*)"]}}`, rewrite: true},
-		{name: "glob", user: `{"permissions":{"allow":["Bash(daleq submit *)"]}}`, rewrite: true},
-		{name: "glob on daleq", user: `{"permissions":{"allow":["Bash(daleq *)"]}}`, rewrite: true},
-		{name: "every Bash command", user: `{"permissions":{"allow":["Bash"]}}`, rewrite: true},
-		{name: "project rule, as Claude Code saves it", project: allowSubmit, rewrite: true},
-		{name: "managed rule", managed: allowSubmit, rewrite: true},
-		{name: "bypassPermissions", mode: "bypassPermissions", rewrite: true},
-		{name: "another daleq command", user: `{"permissions":{"allow":["Bash(daleq status:*)","Bash(daleq logs:*)"]}}`},
-		{name: "another submit", user: `{"permissions":{"allow":["Bash(daleq submit --wait:*)"]}}`},
-		{name: "the dev server itself", user: `{"permissions":{"allow":["Bash(npm run dev)","Bash(npm:*)"]}}`},
-		{name: "the MCP tool", user: `{"permissions":{"allow":["mcp__daleq__daleq_submit"]}}`},
-		{name: "a look-alike", user: `{"permissions":{"allow":["Bash(daleqx:*)","Bash(daleq submitted:*)"]}}`},
-		{name: "a rule above the project", parent: allowSubmit},
-		{name: "acceptEdits", mode: "acceptEdits"},
-		{name: "auto", mode: "auto"},
-		{name: "dontAsk", mode: "dontAsk"},
-		{name: "plan", mode: "plan"},
-		{name: "no mode", mode: "-"},
-		{name: "managed rules only", user: allowSubmit, project: allowSubmit, managed: `{"allowManagedPermissionRulesOnly":true}`},
-		{name: "managed rules only, and one of them", managed: `{"allowManagedPermissionRulesOnly":true,"permissions":{"allow":["Bash(daleq submit:*)"]}}`, rewrite: true},
-		{name: "broken user settings", user: `{"permissions":{"allow":["Bash(daleq submit:*)"]`},
-		{name: "allow is not a list", user: `{"permissions":{"allow":"Bash(daleq submit:*)"}}`},
-		{name: "broken project settings", user: allowSubmit, project: `{`},
+		{name: "nothing allowed", want: "ask"},
+		{name: "prefix rule", user: allowSubmit, want: "rewrite"},
+		{name: "all of daleq", user: `{"permissions":{"allow":["Read","Bash(daleq:*)"]}}`, want: "rewrite"},
+		{name: "glob", user: `{"permissions":{"allow":["Bash(daleq submit *)"]}}`, want: "rewrite"},
+		{name: "glob on daleq", user: `{"permissions":{"allow":["Bash(daleq *)"]}}`, want: "rewrite"},
+		{name: "every Bash command", user: `{"permissions":{"allow":["Bash"]}}`, want: "rewrite"},
+		{name: "project rule, as Claude Code saves it", project: allowSubmit, want: "rewrite"},
+		{name: "managed rule", managed: allowSubmit, want: "rewrite"},
+		{name: "bypassPermissions", mode: "bypassPermissions", want: "rewrite"},
+		{name: "another daleq command", user: `{"permissions":{"allow":["Bash(daleq status:*)","Bash(daleq logs:*)"]}}`, want: "ask"},
+		{name: "another submit", user: `{"permissions":{"allow":["Bash(daleq submit --wait:*)"]}}`, want: "ask"},
+		{name: "the dev server itself", user: `{"permissions":{"allow":["Bash(npm run dev)","Bash(npm:*)"]}}`, want: "ask"},
+		{name: "the MCP tool", user: `{"permissions":{"allow":["mcp__daleq__daleq_submit"]}}`, want: "ask"},
+		{name: "a look-alike", user: `{"permissions":{"allow":["Bash(daleqx:*)","Bash(daleq submitted:*)"]}}`, want: "ask"},
+		{name: "a rule above the project", parent: allowSubmit, want: "ask"},
+		{name: "acceptEdits", mode: "acceptEdits", want: "ask"},
+		{name: "auto", mode: "auto", want: "ask"},
+		{name: "plan", mode: "plan", want: "ask"},
+		{name: "no mode", mode: "-", want: "ask"},
+		{name: "managed rules only", user: allowSubmit, project: allowSubmit, managed: `{"allowManagedPermissionRulesOnly":true}`, want: "ask"},
+		{name: "managed rules only, and one of them", managed: `{"allowManagedPermissionRulesOnly":true,"permissions":{"allow":["Bash(daleq submit:*)"]}}`, want: "rewrite"},
+		// Allow rules that cannot be read grant nothing; asking is still safe.
+		{name: "allow is not a list", user: `{"permissions":{"allow":"Bash(daleq submit:*)"}}`, want: "ask"},
+		// Nobody can be asked in dontAsk mode, so the command is turned away with the usual message.
+		{name: "dontAsk", mode: "dontAsk", want: "deny"},
+		{name: "dontAsk, allowed", user: allowSubmit, mode: "dontAsk", want: "rewrite"},
+		// A settings file that cannot be parsed may hold a deny rule: no rewrite at all.
+		{name: "broken user settings", user: `{"permissions":{"allow":["Bash(daleq submit:*)"]`, want: "deny"},
+		{name: "broken project settings", user: allowSubmit, project: `{`, want: "deny"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			base := t.TempDir()
@@ -360,11 +369,75 @@ func TestRewriteOnlyWhereDaleqSubmitIsAlreadyAllowed(t *testing.T) {
 				top["permission_mode"] = c.mode
 			}
 			code, stdout, stderr := call(t, "Bash", "npm run dev", nil, top)
-			what, command, _ := outcome(t, code, stdout, stderr)
-			if want := map[bool]string{true: "rewrite", false: "deny"}[c.rewrite]; what != want {
-				t.Errorf("%s %s, want %s", what, command, want)
+			what, command, out := outcome(t, code, stdout, stderr)
+			if what != c.want {
+				t.Fatalf("%s %s, want %s", what, command, c.want)
+			}
+			if what == "deny" {
+				return
+			}
+			// Asked or not, it is the same rewritten command, and the same note for the agent.
+			if command != serverFlags+"npm run dev" || !strings.Contains(out.H.Context, "daleq cancel ID") {
+				t.Errorf("%s: %s\n%s", what, command, out.H.Context)
+			}
+			if what == "ask" {
+				// The reason is what the user reads in the prompt: that daleq rewrote the command, and from what.
+				for _, s := range []string{"daleq hook rewrote", "`npm run dev`", "daleq job", "Bash(daleq submit:*)", "DALEQ_HOOK=deny"} {
+					if !strings.Contains(out.H.Reason, s) {
+						t.Errorf("the reason should mention %q: %s", s, out.H.Reason)
+					}
+				}
 			}
 		})
+	}
+}
+
+// Whether Claude Code asks or not changes nothing else: what is not rewritten when a daleq submit is allowed is
+// not rewritten when it is not, and deny and ask rules, modes and the escape hold the same.
+func TestRewriteAskedKeepsTheSameLimits(t *testing.T) {
+	claude(t, "")
+	bg := map[string]any{"run_in_background": true}
+	for _, c := range []struct {
+		mode, tool, cmd string
+		fields          map[string]any
+		want            string
+	}{
+		{"", "Bash", "npm run dev", nil, "ask"},
+		{"", "Bash", "python3 -m http.server 8000", bg, "ask"},
+		{"strict", "Bash", "tsc --watch", bg, "ask"},
+		{"", "Bash", "cd web && npm run dev", nil, "deny"},
+		{"", "Bash", "npm run dev > dev.log 2>&1 &", nil, "deny"},
+		{"", "Bash", "PORT=3000 npm run dev", nil, "deny"},
+		{"", "Bash", "npm run dev -- '$(echo INJECTED)'", nil, "deny"},
+		{"", "Bash", "npm run dev -- 'x'; echo INJECTED", nil, "deny"},
+		{"", "Bash", "sleep 600", nil, "deny"},
+		{"", "Bash", "tail -f build.log", nil, "deny"},
+		{"", "Bash", "while true; do sleep 5; done", nil, "deny"},
+		{"", "PowerShell", "npm run dev", nil, "deny"},
+		{"deny", "Bash", "npm run dev", nil, "deny"},
+		{"strict,deny", "Bash", "npm run dev", bg, "deny"},
+		{"strict", "Bash", "go build ./...", bg, "deny"},
+		{"off", "Bash", "npm run dev", nil, "pass"},
+		{"", "Bash", "npm run dev # daleq:allow", nil, "pass"},
+		{"", "Bash", "npm run build", nil, "pass"},
+	} {
+		t.Setenv("DALEQ_HOOK", c.mode)
+		code, stdout, stderr := call(t, c.tool, c.cmd, c.fields, nil)
+		what, command, out := outcome(t, code, stdout, stderr)
+		if what != c.want {
+			t.Errorf("DALEQ_HOOK=%q %s %q: %s %s, want %s", c.mode, c.tool, c.cmd, what, command, c.want)
+		}
+		if _, bgKept := out.H.Input["run_in_background"]; what == "ask" && (bgKept || out.H.Input["description"] != "what it does") {
+			t.Errorf("%q: updatedInput = %v", c.cmd, out.H.Input)
+		}
+	}
+	// A deny or ask rule on the command itself: turned away, not asked about in its rewritten form.
+	for _, user := range []string{`{"permissions":{"deny":["Bash(npm run:*)"]}}`, `{"permissions":{"ask":["Bash(npm:*)"]}}`} {
+		claude(t, user)
+		code, stdout, stderr := call(t, "Bash", "npm run dev", nil, nil)
+		if what, command, _ := outcome(t, code, stdout, stderr); what != "deny" {
+			t.Errorf("%s: %s %s, want deny", user, what, command)
+		}
 	}
 }
 
