@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -216,8 +217,80 @@ func TestNoPluginAddsTheStopHookToAnOlderSetup(t *testing.T) {
 	if strings.Count(s, "daleq hook pretooluse") != 1 || strings.Count(s, StopHookCmd) != 1 {
 		t.Fatalf("settings: %s", s)
 	}
+	// The older hook ran for the shells only. It now runs for the file tools too, which the test guard reads:
+	// the project ends up with the hooks exactly as the plugin registers them.
+	if !strings.Contains(s, strconv.Quote(HookMatcher)) || strings.Contains(s, strconv.Quote(oldHookMatcher)) {
+		t.Fatalf("the older hook kept its matcher: %s", s)
+	}
+	var written, plugin struct{ Hooks any }
+	if err := json.Unmarshal([]byte(s), &written); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(read(t, filepath.Join("..", "..", "hooks", "hooks.json"))), &plugin); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(written.Hooks, plugin.Hooks) {
+		t.Fatalf("init leaves %v, the plugin has %v", written.Hooks, plugin.Hooks)
+	}
 	if again := run(t, Options{Dir: dir, NoPlugin: true, UserDir: t.TempDir()}); again.Changed() {
 		t.Fatalf("second run: %+v", again.Changes)
+	}
+}
+
+// A setup that has both hooks and the old matcher only gets the matcher; a hook somebody wrote by hand, with a
+// matcher or a command of their own, is left as it is.
+func TestNoPluginWidensOnlyTheHookAnOlderInitWrote(t *testing.T) {
+	dir := gitProject(t)
+	const stop = `"Stop": [{"hooks": [{"type": "command", "command": "daleq hook stop; exit $LASTEXITCODE", "timeout": 300}]}]`
+	writeFile(t, filepath.Join(dir, ".claude", "settings.json"), `{"hooks": {"PreToolUse": [{"matcher": "^(Bash|PowerShell)$", "hooks": [{"type": "command", "command": "daleq hook pretooluse; exit $LASTEXITCODE", "timeout": 10, "onFailure": "continue"}]}], `+stop+`}}`)
+	res := run(t, Options{Dir: dir, NoPlugin: true, UserDir: t.TempDir()})
+	s := read(t, filepath.Join(dir, ".claude", "settings.json"))
+	if actions(res)[".claude/settings.json"] != "updated" || !strings.Contains(s, strconv.Quote(HookMatcher)) ||
+		strings.Count(s, StopHookCmd) != 1 || strings.Count(s, "daleq hook pretooluse") != 1 {
+		t.Fatalf("%+v\n%s", res.Changes, s)
+	}
+	if again := run(t, Options{Dir: dir, NoPlugin: true, UserDir: t.TempDir()}); again.Changed() {
+		t.Fatalf("second run: %+v", again.Changes)
+	}
+
+	for _, own := range []string{
+		`{"matcher": "Bash", "hooks": [{"type": "command", "command": "daleq hook pretooluse"}]}`,
+		`{"matcher": "^(Bash|PowerShell)$", "hooks": [{"type": "command", "command": "DALEQ_HOOK=strict daleq hook pretooluse"}]}`,
+	} {
+		dir := gitProject(t)
+		before := `{"hooks": {"PreToolUse": [` + own + `], ` + stop + `}}`
+		writeFile(t, filepath.Join(dir, ".claude", "settings.json"), before)
+		res := run(t, Options{Dir: dir, NoPlugin: true, UserDir: t.TempDir()})
+		if actions(res)[".claude/settings.json"] != "skipped" || read(t, filepath.Join(dir, ".claude", "settings.json")) != before {
+			t.Fatalf("a hand-written hook was changed: %+v", res.Changes)
+		}
+	}
+}
+
+// The plugin registers each hook once: one PreToolUse group whose matcher covers the shells and the file tools,
+// with one command for both the waiting rules and the test guard, and one Stop hook without a matcher.
+func TestThePluginRegistersEachHookOnce(t *testing.T) {
+	var f struct {
+		Hooks map[string][]struct {
+			Matcher *string `json:"matcher"`
+			Hooks   []struct {
+				Type    string `json:"type"`
+				Command string `json:"command"`
+			} `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal([]byte(read(t, filepath.Join("..", "..", "hooks", "hooks.json"))), &f); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Hooks) != 2 {
+		t.Fatalf("hooks.json has %d events, want PreToolUse and Stop", len(f.Hooks))
+	}
+	pre, stop := f.Hooks["PreToolUse"], f.Hooks["Stop"]
+	if len(pre) != 1 || pre[0].Matcher == nil || *pre[0].Matcher != HookMatcher || len(pre[0].Hooks) != 1 || pre[0].Hooks[0].Command != HookCmd {
+		t.Fatalf("PreToolUse: %+v", pre)
+	}
+	if len(stop) != 1 || stop[0].Matcher != nil || len(stop[0].Hooks) != 1 || stop[0].Hooks[0].Command != StopHookCmd {
+		t.Fatalf("Stop: %+v", stop)
 	}
 }
 

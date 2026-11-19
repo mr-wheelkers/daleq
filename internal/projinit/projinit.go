@@ -36,6 +36,8 @@ const (
 	// HookMatcher is the tools it runs for: the shells, and the file tools the test guard reads ([guard] in
 	// .daleq.toml). MultiEdit is for Claude Code versions that still have it.
 	HookMatcher = "^(Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit)$"
+	// oldHookMatcher is what daleq init wrote before the test guard: the shells only.
+	oldHookMatcher = "^(Bash|PowerShell)$"
 	// StopHookCmd is the plugin's Stop hook, the verify gate: it does nothing until .daleq.toml has [verify] tasks.
 	StopHookCmd = "daleq hook stop; exit $LASTEXITCODE"
 
@@ -367,18 +369,27 @@ func claudeChanges(root string, opt Options, res *Result) error {
 
 	// Without the plugin: the hook, the skill and the MCP server live in the project.
 	edited := false
+	// The hook an older daleq init wrote ran for the shells only: it gets today's matcher.
+	widened := !user.plugin && !proj.plugin && proj.hook && widenHook(settings)
 	switch {
 	case user.plugin || proj.plugin:
 		res.Changes = append(res.Changes, Change{Path: rel, Action: "skipped", What: "the daleq hook",
 			Reason: "the daleq plugin is enabled and brings it"})
-	case proj.hook && !proj.stop && !user.stop:
-		// A project set up by an older daleq init: it has the first hook, not the Stop hook.
-		if err := addStopHook(settings); err != nil {
-			return fmt.Errorf("%s: %v", rel, err)
+	case proj.hook && (widened || (!proj.stop && !user.stop)):
+		// A project set up by an older daleq init: its hook ran for the shells only, or it has the first hook
+		// and not the Stop hook.
+		var what []string
+		if widened {
+			what = append(what, "the daleq hook also for Edit, Write, MultiEdit and NotebookEdit (the test guard reads them)")
+		}
+		if !proj.stop && !user.stop {
+			if err := addStopHook(settings); err != nil {
+				return fmt.Errorf("%s: %v", rel, err)
+			}
+			what = append(what, "the daleq Stop hook (verify gate; off until .daleq.toml has [verify] tasks)")
 		}
 		edited = true
-		res.Changes = append(res.Changes, settingsChange(root, rel, old, settings, edited,
-			"the daleq Stop hook (verify gate; off until .daleq.toml has [verify] tasks)"))
+		res.Changes = append(res.Changes, settingsChange(root, rel, old, settings, edited, strings.Join(what, "; ")))
 	case user.hook || proj.hook:
 		res.Changes = append(res.Changes, Change{Path: rel, Action: "skipped", What: "the daleq hook",
 			Reason: "a daleq hook is already set up (in your user or project settings)"})
@@ -391,7 +402,7 @@ func claudeChanges(root string, opt Options, res *Result) error {
 		}
 		edited = true
 		res.Changes = append(res.Changes, settingsChange(root, rel, old, settings, edited,
-			"the daleq hooks (PreToolUse on Bash and PowerShell; Stop, the verify gate)"))
+			"the daleq hooks (PreToolUse on Bash, PowerShell and the file tools; Stop, the verify gate)"))
 	}
 	const skillRel = ".claude/skills/daleq/SKILL.md"
 	if user.plugin || proj.plugin {
@@ -470,6 +481,34 @@ func addHook(settings *object) error {
 		"matcher": HookMatcher, "hooks": []any{hook}}}
 	hooks.set("PreToolUse", append(list, entry))
 	return nil
+}
+
+// widenHook gives the hook an older daleq init wrote (HookCmd for oldHookMatcher) today's matcher, and reports
+// whether it changed anything. A hook with another matcher or command is somebody's own and stays as it is.
+func widenHook(settings *object) bool {
+	h, ok := settings.get("hooks")
+	hooks, isObj := h.(*object)
+	if !ok || !isObj {
+		return false
+	}
+	pre, _ := hooks.get("PreToolUse")
+	list, _ := pre.([]any)
+	changed := false
+	for _, e := range list {
+		entry, ok := e.(*object)
+		if !ok || entry.vals["matcher"] != oldHookMatcher {
+			continue
+		}
+		cmds, _ := entry.vals["hooks"].([]any)
+		for _, c := range cmds {
+			if cmd, ok := c.(*object); ok && cmd.vals["command"] == HookCmd {
+				entry.set("matcher", HookMatcher)
+				changed = true
+				break
+			}
+		}
+	}
+	return changed
 }
 
 // addStopHook registers the verify gate as hooks/hooks.json does. Stop takes no matcher.
