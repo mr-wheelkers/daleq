@@ -87,6 +87,13 @@ files the command names, even gitignored ones; an input it can't see (read by a 
 named) needs `force`. From the shell, a reused result prints `REUSED: …`. When a submit runs the command again, the
 result's `previous` names the last run and why it was not reused (`the source changed since`, a failure, …).
 
+`reuse_on` (CLI `--reuse-on GLOB`, or `reuse_on` in a task) narrows the fingerprint to the files matching globs
+relative to `cwd`, e.g. `["**/*.go", "go.mod", "go.sum"]`: a README edit or an unrelated commit then reuses the
+result. Pass it only when you know every file the command reads; a fixture or config the globs miss gives a stale
+result. A result's `reuse_on` (or `REUSED: … files matching …`) names the globs its key covered, also when the task
+set them: if your change is outside them, the command did not test it, so submit with `force: true`. A glob that
+matches no file falls back to the whole tree and `reuse_fallback` says why.
+
 ## Project settings
 
 A `.daleq.toml` in the repository root sets `[env]` and `[defaults]` (`kind`, `weight`, `timeout`, `idle_timeout`) for

@@ -359,6 +359,9 @@ func (d *Daemon) normalize(r model.Request) (model.Request, error) {
 			}
 		}
 	}
+	if err := fingerprint.CheckGlobs(r.ReuseOn); err != nil {
+		return r, err
+	}
 	for i := range r.Locks {
 		if r.Locks[i].Name == "" {
 			return r, errors.New("lock without a name")
@@ -455,7 +458,7 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	}
 	fp := r.SourceFingerprint
 	if !r.Prepared {
-		fp = fingerprint.OfCommand(r.Cwd, r.Cmd, r.Outputs) // outside the lock: it runs git
+		fp, r.ReuseFallback = fingerprint.Scoped(r.Cwd, r.Cmd, r.Outputs, r.ReuseOn) // outside the lock: it runs git
 	}
 	var detected map[string]string
 	var present map[string]bool
@@ -550,6 +553,10 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 			v.Attached = true
 			// Joined a run that started from another source tree: it does not test the caller's changes.
 			v.SourceChanged = match.State.Active() && fp != "" && match.Fingerprint != "" && match.Fingerprint != fp
+			if !match.State.Active() {
+				// The key that matched is this submit's: what it covered, and why its reuse_on fell back if it did.
+				v.Request.ReuseOn, v.Request.ReuseFallback = r.ReuseOn, r.ReuseFallback
+			}
 			return v, nil
 		}
 	}
@@ -557,6 +564,9 @@ func (d *Daemon) Submit(r model.Request) (model.View, error) {
 	j := &model.Job{Schema: model.SchemaVersion, ID: newID(now), Seq: d.seq, Key: key, Fingerprint: fp, Request: r,
 		State: model.Queued, SubmittedAt: now.UTC()}
 	j.AddEvent(now, "submitted (%s, weight %d, priority %d)", r.Kind, r.Weight, r.Priority)
+	if r.ReuseFallback != "" {
+		j.AddEvent(now, "%s", r.ReuseFallback)
+	}
 	for name, v := range detected { // what it will run with here, looked up in its own PATH (a remote node replaces them)
 		if v != "" {
 			if j.Tools == nil {

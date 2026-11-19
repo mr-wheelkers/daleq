@@ -53,6 +53,9 @@ const usage = `daleq — run long commands for agents without blocking them
       --weight N          CPU budget units (default 1)          --priority N   higher first
       --key K             idempotency key ("-" = none; default: cmd+cwd+env, plus the source fingerprint)
       --force             rerun even if the key matches a finished success
+      --reuse-on GLOB     reuse a finished success while the files matching GLOB are unchanged, whatever else in
+                          the tree changed (repeatable; relative to the cwd; ** crosses directories). Default:
+                          the whole tree. A GLOB that matches no file: the whole tree again, with a note
       --timeout SEC       wall clock (default 1800)             --idle-timeout SEC  no output → killed (default 600, 0 = off)
       --fail-on RE        output regex that ends the job as failed
       --ok-exit N[,N]     exit codes besides 0 that mean success (e.g. 77 = skipped); repeatable
@@ -504,6 +507,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	fs.Var(&after, "after", "")
 	fs.Var(&inputs, "input", "")
 	fs.Var(&outputs, "output", "")
+	fs.Var((*multi)(&r.ReuseOn), "reuse-on", "")
 	wait := fs.Bool("wait", false, "")
 	untilReady := fs.Bool("until-ready", false, "")
 	maxWait := fs.Int("max-wait", defaultMaxWait(), "")
@@ -667,6 +671,10 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		}
 		fmt.Fprintf(stderr, "daleq: input %s:%s unpacks %s\n", in.Job, in.Name, where)
 	}
+	if len(applied.ReuseOn) > 0 && !*quieter {
+		fmt.Fprintf(stderr, "daleq: task %s: its result is reused while the files matching %s are unchanged "+
+			"(reuse_on); other edits do not run it again\n", applied.Task, strings.Join(applied.ReuseOn, ", "))
+	}
 	if len(applied.Ignored) > 0 {
 		fmt.Fprintln(stderr, "daleq: warning: skipped keys this daleq does not know (a newer daleq, or a typo): "+
 			strings.Join(applied.Ignored, ", "))
@@ -684,6 +692,9 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	v := *res.Job
 	if v.ToolsChanged != "" && !v.Attached {
 		fmt.Fprintf(stderr, "daleq: running again: tools changed since the last success (%s)\n", v.ToolsChanged)
+	}
+	if len(r.ReuseOn) > 0 && v.Request.ReuseFallback != "" {
+		fmt.Fprintf(stderr, "daleq: warning: %s\n", v.Request.ReuseFallback)
 	}
 	if !*wait && !*untilReady {
 		if *asJSON {
@@ -793,8 +804,13 @@ func reusedNote(v model.View) string {
 	if !v.Attached || v.FinishedAt == nil {
 		return ""
 	}
-	return fmt.Sprintf("REUSED: an earlier run of the same command on the same tree, %s %s ago; --force runs it again",
-		v.State, time.Since(*v.FinishedAt).Round(time.Second))
+	on := "on the same tree"
+	if g := v.Request.ReuseOn; len(g) > 0 && v.Request.ReuseFallback == "" {
+		// The key covered less than the tree: name it, so a glob that misses a file the result depends on shows.
+		on = "with the same files matching " + strings.Join(g, ", ") + " (reuse_on: no other file was compared)"
+	}
+	return fmt.Sprintf("REUSED: an earlier run of the same command %s, %s %s ago; --force runs it again",
+		on, v.State, time.Since(*v.FinishedAt).Round(time.Second))
 }
 
 // summaryLine matches the result lines of common test runners, for -qq: go test's ok lines, pytest's

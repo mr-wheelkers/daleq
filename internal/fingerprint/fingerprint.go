@@ -78,7 +78,11 @@ func Of(dir string) string {
 // what the command writes: redirect targets, -o/--output/--out values and the declared outputs. Directories named
 // in cmd are not walked. "" when dir is not in a git work tree, like Of.
 func OfCommand(dir, cmd string, outputs []string) string {
-	base := Of(dir)
+	return withNamed(Of(dir), dir, cmd, outputs)
+}
+
+// withNamed adds the files cmd names to base, a fingerprint of the tree (see OfCommand).
+func withNamed(base, dir, cmd string, outputs []string) string {
 	if base == "" {
 		return ""
 	}

@@ -142,6 +142,11 @@ type Request struct {
 	// cwd's source fingerprint. "-" = never deduplicate.
 	Key   string `json:"key,omitempty"`
 	Force bool   `json:"force,omitempty"` // run even if the key matches a finished success
+	// ReuseOn narrows the source fingerprint to the files matching these globs (relative to the cwd, ** crosses
+	// directories), so an edit elsewhere does not run the job again. Whoever takes the fingerprint sets
+	// ReuseFallback when the globs could not be used: why the key covers the whole tree after all.
+	ReuseOn       []string `json:"reuse_on,omitempty"`
+	ReuseFallback string   `json:"reuse_fallback,omitempty"`
 
 	TimeoutSec     int    `json:"timeout_sec,omitempty"`      // wall clock; default 1800, capped by the daemon
 	IdleTimeoutSec *int   `json:"idle_timeout_sec,omitempty"` // no output for this long = hung; default 600, 0 = off

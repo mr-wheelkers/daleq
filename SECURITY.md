@@ -97,6 +97,10 @@ that means, and what daleq does about it:
   while git does not track it, may set them: it is your file, as trusted as your shell profile, so anything that
   can write it (an agent with file access included) can change your jobs the same way. Submit names every
   variable the project set and which ones replace an inherited value (`project_env`, `project_env_overrides`).
+  The committed file can also narrow what a task's result is keyed on (`reuse_on`: only the files matching its
+  globs), so a careless or hostile glob would pass off an old result as current. It can do so only for its own
+  named tasks, never for other commands; every submit of such a task prints the globs, a reused result names
+  them (`REUSED: … files matching …`, `reuse_on` over MCP), and `--reuse-on '**'` or `--force` overrides them.
 - **Jobs outlive the session.** A job keeps running after the agent's turn or session ends, can wait on others
   (`--after`), and in a cluster can run on another machine you joined. `daleq list` and `daleq top` show what is
   running; `daleq cancel` stops a job's whole process tree.
