@@ -891,10 +891,20 @@ type LogChunk struct {
 	Size       int64       `json:"size"`
 	EOF        bool        `json:"eof"` // the job is finished and everything has been read
 	State      model.State `json:"state"`
+	// With a time window: how the daemon read it. EOF then also means the window has ended and is read through.
+	Window *LogWindow `json:"window,omitempty"`
 }
 
 // Logs reads output: from offset (up to maxBytes), or the last tailLines lines when tailLines > 0.
 func (d *Daemon) Logs(ref string, offset, maxBytes int64, tailLines int) (LogChunk, error) {
+	return d.LogsIn(ref, offset, maxBytes, tailLines, LogOptions{})
+}
+
+// LogsIn is Logs of the output written in a time window.
+func (d *Daemon) LogsIn(ref string, offset, maxBytes int64, tailLines int, o LogOptions) (LogChunk, error) {
+	if o.Before != 0 || o.After != 0 {
+		return LogChunk{}, fmt.Errorf("%w: context is the lines around a grep match: pass grep too", ErrBadRequest)
+	}
 	j, err := d.Resolve(ref)
 	if err != nil {
 		return LogChunk{}, err
@@ -903,13 +913,35 @@ func (d *Daemon) Logs(ref string, offset, maxBytes int64, tailLines int) (LogChu
 	state := j.State
 	d.mu.Unlock()
 	size := d.Paths.LogSize(j.ID)
+	win, err := d.logWindow(j, o, size)
+	if err != nil {
+		return LogChunk{}, err
+	}
+	if maxBytes <= 0 || maxBytes > 1<<20 {
+		maxBytes = 64 * 1024
+	}
+	if win != nil {
+		done := state.Terminal() || win.closed
+		if tailLines > 0 {
+			text := d.Paths.TailLinesIn(j.ID, tailLines, win.From, win.To)
+			return LogChunk{Text: text, Offset: win.To - int64(len(text)), NextOffset: win.To, Size: size,
+				EOF: done, State: state, Window: win}, nil
+		}
+		offset = min(max(offset, win.From), win.To)
+		c := LogChunk{Offset: offset, NextOffset: offset, Size: size, EOF: done, State: state, Window: win}
+		if offset < win.To {
+			data, next, err := d.Paths.ReadLog(j.ID, offset, min(maxBytes, win.To-offset))
+			if err != nil {
+				return LogChunk{}, err
+			}
+			c.Text, c.NextOffset, c.EOF = string(data), next, done && next >= win.To
+		}
+		return c, nil
+	}
 	if tailLines > 0 {
 		text := d.Paths.TailLines(j.ID, tailLines)
 		return LogChunk{Text: text, Offset: size - int64(len(text)), NextOffset: size, Size: size,
 			EOF: state.Terminal(), State: state}, nil
-	}
-	if maxBytes <= 0 || maxBytes > 1<<20 {
-		maxBytes = 64 * 1024
 	}
 	data, next, err := d.Paths.ReadLog(j.ID, offset, maxBytes)
 	if err != nil {

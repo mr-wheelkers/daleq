@@ -47,7 +47,7 @@ long sleeps that Claude asks to run in the background: add `# daleq:allow` to a 
 ## What you get
 
 - **MCP tools** for Claude Code: `daleq_submit`, `daleq_wait` (bounded, at most 120 s per call), `daleq_status`,
-  `daleq_logs` (with grep), `daleq_cancel`, `daleq_list`, `daleq_fetch` (a finished job's kept outputs), plus
+  `daleq_logs` (grep with context lines, time windows), `daleq_cancel`, `daleq_list`, `daleq_fetch` (a finished job's kept outputs), plus
   `daleq_lease`/`daleq_release` for holding a device. A call with an argument the tool does not know, or without a
   required one, is an error that lists the valid names.
 - **Watchdogs**: a wall-clock limit, a no-output limit, a regex that fails a job early, and a regex that marks a
@@ -226,6 +226,20 @@ privately, as described in [SECURITY.md](SECURITY.md).
   the cap is kept. The middle is dropped. Log offsets always count the full output, so `daleq logs --offset` and
   `--follow` keep working, and they print a `[daleq] N bytes of output dropped` line where the gap is. Status
   shows the dropped byte count.
+- **Output times and context.** The output itself is stored as the job wrote it, with no timestamps added. Beside
+  it, `output.idx` notes at which byte each second of output began (one short line per second with output; the
+  step doubles every 16384 entries, so a week of output every second is about 2 MB). `daleq logs --since WHEN
+  --until WHEN` (`since`/`until` in `daleq_logs`) reads only what was written in that time, to the second. A line
+  counts when any part of it was written then. `WHEN` is `2m` (two minutes ago), `+2m` (two minutes after the job
+  started), `12:03` or `12:03:05` (that time of day while the job ran, the daemon's zone), or a full time
+  (`2026-11-19T12:03:00Z`). A window works with `--tail`, `--offset`, `--grep` and `--follow`, under the same
+  size limits, and the MCP result says how it was read (`window`: the times, the byte range, and when the first
+  and last output were written). A job run by a daleq from before the index has no times: a window on it is
+  refused with that reason, and offset, tail and grep read it as before. A node with its own home sends its
+  times with the output, so the coordinator's copy has them too. With `--grep`, `-C N` (or `-B N`, `-A N`;
+  `context`, `context_before`, `context_after` in `daleq_logs`; at most 100) adds the lines around each match as
+  `OFFSET- line`. Groups that touch are printed as one, and `--` stands between the others. Context counts
+  towards `max_bytes`: when a result stops there, it may stop inside the lines after a match.
 - **Scheduling.** There are two pools, as in .NET's CPU-bound vs. async-I/O split:
   - `cpu` jobs share a weight budget (default: core count). A full build might be `weight 4`, lint `1`.
   - `io` jobs (downloads, servers, polling) take one of 32 slots.
@@ -334,6 +348,7 @@ daleq status [REF] [--json]          # REF = id, key, or a unique part of an id
 daleq list [--all] [--limit N] [--label TEXT]   # --label: jobs whose label contains TEXT
 daleq wait REF [--max-wait SEC] [--until-ready] [-q]
 daleq logs REF [--tail N | --offset N] [--follow]   # --grep RE: only matching lines, as OFFSET: line
+    --grep RE -C N                   # with N lines around each match; --since 2m --until 12:05: by time
 daleq cancel REF
 daleq top [--once] [--every SEC] [--recent N]   # live panel: nodes, running/queued jobs, pools, recent outcomes
 daleq lease POOL [--wait SEC]        # take a device for yourself (below); daleq release ID gives it back

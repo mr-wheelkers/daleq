@@ -28,7 +28,12 @@ Bash `run_in_background` for them either. A hook turns most of these away (in Ba
    notes are left out), each as `OFFSET: line`.
    `daleq_logs {"ref": id, "tail_lines": 200}` or `{"offset": N}` (continue from `next_offset`) for more.
    `{"grep": "FAIL|panic|error:"}` returns only the matching lines, each as `OFFSET: line`, to find a failure
-   far above the tail; then read around it with `{"offset": OFFSET}`.
+   far above the tail; then read around it with `{"offset": OFFSET}`, or add `"context": 5` to get the 5 lines
+   before and after each match in the same call (`OFFSET- line`; `--` between groups).
+   `{"since": "2m"}` reads only what was written in the last 2 minutes; `since`/`until` also take `"+90s"`
+   (after the job started), `"12:03"` and RFC 3339 times, and combine with `tail_lines`, `offset` and `grep`.
+   The result's `window` shows the times it used. A job run by an older daleq has no times and says so: read it
+   by offset or grep.
 4. `daleq_cancel {"ref": id}` stops the whole process tree.
 
 States: `queued`, `running`, `ready` (ready_on matched or a ready probe passed, still running; `ready_by` says which), `succeeded`, `failed`, `timed_out`,
@@ -169,7 +174,7 @@ submit prints a note naming exported variables the job won't get. `--ok-exit 77`
 daleq submit --wait -q -- npm test       # foreground; hands back after 9 min max; -q = state + last lines
 daleq submit --wait -qq -- make build    # -qq: the state line (+ the test summary, e.g. "total: 12") on success, the last lines on failure; --summary RE for your own
 daleq wait ID                            # exit 6 = still running: run it again
-daleq logs ID --tail 100
+daleq logs ID --tail 100                 # --grep RE -C 3: matches with context; --since 2m: the last 2 minutes
 daleq cancel ID
 ```
 
