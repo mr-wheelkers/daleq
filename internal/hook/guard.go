@@ -61,7 +61,7 @@ type policy struct {
 // policies returns the guard of every checkout around dir that has it on, nearest first: a checkout inside a
 // guarded one (a submodule, or a directory an agent gave a .git of its own) does not leave the outer guard. With
 // mode "on" (the user's environment) and no project saying so, it is one policy for the nearest checkout, or for
-// no checkout at all.
+// dir itself where there is none.
 func policies(dir, mode string) []*policy {
 	var out []*policy
 	nearest := project.LoadGuard(dir)
@@ -81,7 +81,11 @@ func policies(dir, mode string) []*policy {
 		g = project.LoadGuard(up)
 	}
 	if len(out) == 0 && mode == "on" {
-		out = append(out, &policy{root: nearest.Root, source: GuardEnv + "=on in the user's environment",
+		root := nearest.Root
+		if root == "" {
+			root, _ = filepath.Abs(dir) // no project: the directory itself stands in for one
+		}
+		out = append(out, &policy{root: root, source: GuardEnv + "=on in the user's environment",
 			files: compile(append(append([]fileRule{}, fileRules...), fileRule{"protected file", "", nearest.Protect}))})
 	}
 	return out
@@ -142,7 +146,8 @@ func guardEdit(in *guardInput, mode string) string {
 		targets = append(targets, real) // a link to a test file is that test file
 	}
 	for _, abs := range targets {
-		// The checkouts the file is in decide; a file outside any of them follows the session's.
+		// The checkouts the file is in decide. A file in none of them (a scratch file, Claude Code's own settings)
+		// is nobody's test: the session's guard only looks at whether it is one of its switches.
 		ps := policies(filepath.Dir(abs), mode)
 		if g := project.LoadGuard(filepath.Dir(abs)); g.Root == "" {
 			ps = policies(in.Cwd, mode)
@@ -159,6 +164,13 @@ func guardEdit(in *guardInput, mode string) string {
 // checkEdit says what an Edit, Write, MultiEdit or NotebookEdit of abs would do that the guard does not allow.
 func (p *policy) checkEdit(abs string, in *guardInput) string {
 	rel := p.rel(abs)
+	if !p.inside(abs) {
+		before, after, _ := in.change(abs)
+		if isClaudeSettings(abs) && strings.Count(after, GuardEnv) > strings.Count(before, GuardEnv) {
+			return fmt.Sprintf("writes %s into Claude Code's settings (%s), and that switch is the user's", GuardEnv, abs)
+		}
+		return ""
+	}
 	if kind, pattern := p.classify(abs); kind != "" && p.existing(abs) {
 		verb := "changes"
 		if in.ToolName == "Write" {

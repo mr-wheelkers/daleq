@@ -449,7 +449,10 @@ git, a file that is on disk counts as existing.
 `git mv` on a protected file or a directory holding one, `sed -i` and `perl -i`, `>` and `>>` redirects, `tee`,
 `truncate`, `dd of=`, `cp` onto one, `git checkout`/`git restore` of one, `find … -delete` and `… | xargs rm`
 with a test pattern, and in PowerShell `Remove-Item`, `Move-Item`, `Rename-Item`, `Set-Content`, `Out-File` and
-their aliases. Reading tests, running them and committing them is untouched. `# daleq:allow` does not apply here.
+their aliases. So are test runs told to write snapshots again: `jest -u`, `vitest --update`, `npm test -- -u`,
+`playwright test --update-snapshots`, `pytest --snapshot-update`, `go test -update`, `cargo insta accept`. Reading
+tests, running them and committing them is untouched, and so are files outside the checkout (a scratch file in
+`/tmp`). `# daleq:allow` does not apply here.
 
 **Who can switch it.** Every source can only add: `tests = true` in the committed `.daleq.toml`, in your own
 `.daleq.local.toml`, or `DALEQ_GUARD_TESTS=on` in your environment (every project) each turn it on, and
@@ -471,7 +474,8 @@ and tell you what it would change and why, not to find another way. `DALEQ_HOOK=
 **What it does not catch.** The hook reads what a command says, not what it does:
 
 - a path held in a variable (`f=a_test.go; rm "$f"`), or names that only arrive through a pipe (`ls | xargs rm`);
-- programs that write files themselves: `python -c`, `node -e`, a script, a code generator, a formatter;
+- programs that write files themselves: `python -c`, `node -e`, a script, a code generator, a formatter, or a
+  test run that updates snapshots because of a variable (`UPDATE_GOLDEN=1 go test`);
 - `git apply`, `patch`, `git stash`, `git reset --hard`, `git checkout -- .`, and switching to a branch whose
   tests differ;
 - `find` with a pattern that is not a test pattern (`find . -name '*.go' -delete`);

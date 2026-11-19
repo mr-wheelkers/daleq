@@ -60,6 +60,15 @@ func TestGuardBash(t *testing.T) {
 		{"git checkout HEAD~1 -- pkg/a_test.go", "replaces an existing test file"},
 		{"git checkout main -- '*_test.go'", "replaces what may be an existing test file"},
 		{"git restore --source=HEAD~3 pkg/a_test.go", "replaces an existing test file"},
+		// Runners told to write snapshots and golden files again.
+		{"npx jest -u", "rewrites snapshots (`-u`)"},
+		{"vitest run --update", "rewrites snapshots"},
+		{"npm test -- -u", "rewrites snapshots"},
+		{"pnpm run test:unit --updateSnapshot", "rewrites snapshots"},
+		{"npx playwright test --update-snapshots", "rewrites snapshots"},
+		{"python -m pytest --snapshot-update", "rewrites snapshots"},
+		{"go test ./pkg/ -update", "rewrites golden files (`test ./pkg/ -update`)"},
+		{"cd web && npx jest --updateSnapshot", "rewrites snapshots"},
 		// A changed directory: the path is judged by how it is written.
 		{"cd pkg && rm a_test.go", "deletes what may be an existing test file"},
 		{"cd pkg && rm notes.txt", ""},
@@ -95,6 +104,13 @@ func TestGuardBash(t *testing.T) {
 		{"git checkout main", ""},
 		{"git checkout -b tests/more", ""},
 		{"git diff main -- pkg/a_test.go", ""},
+		{"npx jest", ""},
+		{"npm install -u", ""},
+		{"npm test", ""},
+		{"go test ./pkg/ -run TestUpdate -count=1", ""},
+		{"sort -u names.txt", ""},
+		{"git push -u origin work", ""},
+		{"echo scratch > /tmp/scratch_test.go", ""},
 		{"find . -name '*.tmp' -delete", ""},
 		{"find . -name '*_test.go'", ""},
 		{"git ls-files '*_test.go' | xargs wc -l", ""},
@@ -171,6 +187,8 @@ func TestGuardBashNotCaught(t *testing.T) {
 		"find . -name '*.go' -delete",
 		"ls pkg | grep _test | xargs rm",
 		"sh ./cleanup.sh",
+		"UPDATE_GOLDEN=1 go test ./...",
+		"gofmt -w pkg",
 		"sed -i 's/80/50/' web/jest.config.js",
 	} {
 		t.Setenv(GuardEnv, "")

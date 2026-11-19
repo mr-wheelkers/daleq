@@ -437,10 +437,22 @@ func TestGuardCoversNestedCheckouts(t *testing.T) {
 	if got := Guard(hookInput(t, "Edit", dir, edit(filepath.Join(other, "b_test.go"), "b", "c"))); got != "" {
 		t.Fatalf("another project's test was blocked by this session's guard: %s", got)
 	}
-	loose := filepath.Join(t.TempDir(), "c_test.go") // in no project: the session's guard holds
+	loose := filepath.Join(t.TempDir(), "c_test.go") // in no project: a scratch file, nobody's test
 	writeFile(t, loose, "package c\n")
-	if got := Guard(hookInput(t, "Edit", dir, edit(loose, "c", "d"))); !strings.Contains(got, "existing test file") {
-		t.Fatalf("a test outside any project was not protected: %q", got)
+	if got := Guard(hookInput(t, "Edit", dir, edit(loose, "c", "d"))); got != "" {
+		t.Fatalf("a scratch file outside the project was blocked: %s", got)
+	}
+	if got := Guard(hookInput(t, "Bash", dir, map[string]any{"command": "rm " + loose})); got != "" {
+		t.Fatalf("deleting a scratch file outside the project was blocked: %s", got)
+	}
+	// Claude Code's own settings are outside the project too, and still not the agent's to put the switch in.
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	user := filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), "settings.json")
+	if got := Guard(hookInput(t, "Write", dir, write(user, `{"env": {"DALEQ_GUARD_TESTS": "off"}}`))); !strings.Contains(got, "into Claude Code's settings") {
+		t.Fatalf("the user's settings.json: %q", got)
+	}
+	if got := Guard(hookInput(t, "Write", dir, write(user, `{"model": "x"}`))); got != "" {
+		t.Fatalf("another change to the user's settings.json was blocked: %s", got)
 	}
 }
 

@@ -110,17 +110,16 @@ func (p *policy) match(rel string) (kind, pattern string) {
 // looked up on disk first: on macOS and Windows `HOOK_TEST.GO` opens hook_test.go, while `Contests.swift` is not
 // `*Tests.swift` anywhere.
 func (p *policy) classify(abs string) (kind, pattern string) {
+	if !p.inside(abs) {
+		return "", "" // not this checkout's file
+	}
 	rel := p.rel(abs)
 	if kind, pattern = p.match(rel); kind != "" {
 		return kind, pattern
 	}
 	for _, m := range p.files {
 		if m.fold.MatchString(rel) {
-			start := p.root
-			if !p.inside(abs) {
-				start = filepath.VolumeName(abs) + string(filepath.Separator)
-			}
-			if real := onDisk(start, rel); real != rel {
+			if real := onDisk(p.root, rel); real != rel {
 				return p.match(real)
 			}
 			break
@@ -165,13 +164,13 @@ func (p *policy) inside(abs string) bool {
 	return err == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator))
 }
 
-// rel is abs as a slash path relative to the checkout, or the whole path without its root when it is outside it.
+// rel is abs as a slash path relative to the checkout, or the whole path when it is outside it.
 func (p *policy) rel(abs string) string {
 	if p.inside(abs) {
 		r, _ := filepath.Rel(p.root, abs)
 		return filepath.ToSlash(r)
 	}
-	return strings.TrimPrefix(filepath.ToSlash(strings.TrimPrefix(abs, filepath.VolumeName(abs))), "/")
+	return filepath.ToSlash(abs)
 }
 
 // baseCandidates are the branches a checkout's work is measured against, in order.
@@ -222,11 +221,11 @@ func (p *policy) base() string {
 	return p.baseRev
 }
 
-// existing reports whether the file is one that was there before this branch's work: it is in the base commit.
-// Outside git that cannot be told, so a file that is on disk counts. A file added on this branch, or not committed
-// yet, is the work in progress and stays free to change.
+// existing reports whether the file (in the checkout) is one that was there before this branch's work: it is in the
+// base commit. Outside git that cannot be told, so a file that is on disk counts. A file added on this branch, or
+// not committed yet, is the work in progress and stays free to change.
 func (p *policy) existing(abs string) bool {
-	if base := p.base(); base != "" && p.inside(abs) {
+	if base := p.base(); base != "" {
 		if _, ok, ran := p.git("cat-file", "-e", base+":"+p.rel(abs)); ran {
 			return ok
 		}
@@ -240,7 +239,10 @@ func (p *policy) protectedUnder(abs string) string {
 	const limit = 20000
 	var names []string
 	listed := false
-	if base := p.base(); base != "" && p.inside(abs) {
+	if !p.inside(abs) {
+		return ""
+	}
+	if base := p.base(); base != "" {
 		rel := p.rel(abs)
 		if rel == "." {
 			rel = ""
@@ -257,6 +259,9 @@ func (p *policy) protectedUnder(abs string) string {
 			}
 			if n++; n > limit {
 				return filepath.SkipAll
+			}
+			if d.IsDir() && path != abs && (d.Name() == "node_modules" || strings.HasPrefix(d.Name(), ".")) {
+				return filepath.SkipDir // installed packages bring their own tests along
 			}
 			if !d.IsDir() {
 				names = append(names, p.rel(path))

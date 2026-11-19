@@ -19,6 +19,7 @@ const (
 	lastArg         // the destination: the last one
 	ofArg           // dd's of=FILE
 	pipeArgs        // none of its own: what the rest of the command line names (xargs)
+	noArgs          // none: with its flag, the command itself rewrites protected files (jest -u)
 )
 
 type shellRule struct {
@@ -51,7 +52,15 @@ var shRules = []shellRule{
 	sr(`git checkout|git restore`, "", allArgs, false, "replaces"),
 	sr(`find`, `\s-delete\s|\s-(exec|execdir|ok|okdir)\s+`+changers+`\s`, allArgs, false, "deletes or rewrites"),
 	sr(`xargs`, `\s`+changers+`\s`, pipeArgs, false, "deletes or rewrites"),
+	// Test runners told to write their snapshots or golden files again.
+	sr(`jest|vitest|playwright`, updateFlags, noArgs, false, "rewrites snapshots"),
+	sr(`npm|pnpm|yarn|bun`, `\s\S*test\S*\s(.*\s)?`+updateFlags[2:], noArgs, false, "rewrites snapshots"),
+	sr(`pytest`, `\s(--snapshot-update|--force-regen|--inline-snapshot=\S+)\s`, noArgs, false, "rewrites snapshots"),
+	sr(`go`, `\stest\s(.*\s)?--?(update|golden|update-golden)(=\S*)?\s`, noArgs, false, "rewrites golden files"),
+	sr(`cargo`, `\sinsta\s+(accept|review)\s`, noArgs, false, "rewrites snapshots"),
 }
+
+const updateFlags = `\s(-u|--update-?[sS]napshots?(=\S*)?|--update)\s`
 
 var psRules = []shellRule{
 	sr(`remove-item|ri|rm|del|erase|rd|rmdir|git rm`, "", allArgs, true, "deletes"),
@@ -172,6 +181,9 @@ func (p *policy) checkShell(cmd, cwd string, l lang, known bool, depth int) stri
 			}
 			// git and find expand the patterns they are given themselves, at any depth; xargs gets names from
 			// elsewhere on the line. Those words are judged as written.
+			if r.args == noArgs {
+				return fmt.Sprintf("%s (`%s`)", r.what, strings.TrimSpace(r.flag.FindString(joined)))
+			}
 			spec := strings.HasPrefix(name, "git ") || name == "find" || r.args == pipeArgs
 			for _, w := range r.targets(args, segs, quoted) {
 				if hit := p.shellTarget(w, cwd, l, here && r.args != pipeArgs, r.tree, spec); hit != "" {
@@ -298,6 +310,9 @@ func (p *policy) onPath(abs string, tree bool) string {
 	if isSwitch(abs) {
 		return fmt.Sprintf("the guard's own settings (%s) from the shell, where the guard cannot read the change; "+
 			"use the Edit tool for it", p.rel(abs))
+	}
+	if !p.inside(abs) {
+		return "" // a scratch file or another project: not this checkout's tests
 	}
 	if kind, _ := p.classify(abs); kind != "" {
 		if p.existing(abs) {
