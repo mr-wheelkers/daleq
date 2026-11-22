@@ -8,7 +8,9 @@ import (
 
 func TestGuardBash(t *testing.T) {
 	dir := guardRepo(t)
-	abs := filepath.Join(dir, "pkg", "a_test.go")
+	// Forward slashes: unquoted backslashes in a Windows path are escapes to bash (C:\a\b is C:ab),
+	// and Git Bash takes C:/a/b as the same file.
+	abs := filepath.ToSlash(filepath.Join(dir, "pkg", "a_test.go"))
 	cases := []struct {
 		cmd  string
 		want string // part of the reason, "" when the command goes ahead
