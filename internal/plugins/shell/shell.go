@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"runtime"
 	"sort"
 	"time"
 
@@ -107,11 +106,7 @@ func (Plugin) Heal(ctx context.Context, env plugin.Env, s plugin.Slot) error {
 		timeout = 10 * time.Minute
 	}
 	env.Phase("healing " + id)
-	argv := []string{"/bin/sh", "-c", p.Heal}
-	if runtime.GOOS == "windows" {
-		argv = []string{"cmd", "/C", p.Heal}
-	}
-	r := env.Exec(ctx, argv, plugin.ExecOptions{Timeout: timeout,
+	r := env.Exec(ctx, []string{p.Heal}, plugin.ExecOptions{Shell: true, Timeout: timeout,
 		Env: map[string]string{"DALEQ_POOL": s.Pool, "DALEQ_SLOT": id}})
 	switch {
 	case r.OK():

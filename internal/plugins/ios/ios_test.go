@@ -1,3 +1,4 @@
+// The iOS plugin is not built on Windows (ios.go), so neither are its tests.
 //go:build !windows
 
 package ios_test

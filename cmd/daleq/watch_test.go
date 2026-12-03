@@ -1,5 +1,3 @@
-//go:build !windows
-
 package main
 
 import (
@@ -17,6 +15,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/server"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
+	"github.com/mr-wheelkers/daleq/internal/suptest"
 	"github.com/mr-wheelkers/daleq/internal/watch"
 )
 
@@ -57,9 +56,10 @@ func (l *lines) about(t *testing.T, id, what string) string {
 
 func watchTestDaemon(t *testing.T, p store.Paths) (*server.Daemon, func()) {
 	t.Helper()
+	suptest.Attach(t)
 	d, err := server.New(p, server.Config{PollMillis: 30}, func(paths store.Paths, id string) (int, error) {
 		go func() { // supervisors as goroutines: they outlive the daemon, as real ones do
-			_ = supervisor.Run(paths, id, supervisor.Options{Tick: 20 * time.Millisecond, KillGrace: 300 * time.Millisecond,
+			_ = suptest.Run(paths, id, supervisor.Options{Tick: 20 * time.Millisecond, KillGrace: 300 * time.Millisecond,
 				StatusEvery: 50 * time.Millisecond, DrainTimeout: time.Second})
 		}()
 		return os.Getpid(), nil

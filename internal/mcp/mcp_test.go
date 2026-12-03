@@ -1,5 +1,3 @@
-//go:build !windows
-
 package mcp
 
 import (
@@ -19,6 +17,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/server"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
+	"github.com/mr-wheelkers/daleq/internal/suptest"
 )
 
 func startDaemon(t *testing.T) client.Client {
@@ -28,6 +27,7 @@ func startDaemon(t *testing.T) client.Client {
 
 func startDaemonWith(t *testing.T, cfg server.Config) client.Client {
 	t.Helper()
+	suptest.Attach(t)
 	root, err := os.MkdirTemp("", "tm")
 	if err != nil {
 		t.Fatal(err)
@@ -36,7 +36,7 @@ func startDaemonWith(t *testing.T, cfg server.Config) client.Client {
 	t.Setenv("DALEQ_SOCKET", filepath.Join(root, "s.sock"))
 	p := store.Paths{Root: root}
 	d, err := server.New(p, cfg, func(p store.Paths, id string) (int, error) {
-		go supervisor.Run(p, id, supervisor.Options{Tick: 20 * time.Millisecond, KillGrace: 200 * time.Millisecond, StatusEvery: 50 * time.Millisecond, DrainTimeout: time.Second})
+		go suptest.Run(p, id, supervisor.Options{Tick: 20 * time.Millisecond, KillGrace: 200 * time.Millisecond, StatusEvery: 50 * time.Millisecond, DrainTimeout: time.Second})
 		return os.Getpid(), nil
 	})
 	if err != nil {
@@ -113,7 +113,7 @@ func TestAsTextKeepsShellCharacters(t *testing.T) {
 }
 
 func TestPipelinesFailWithPipefail(t *testing.T) {
-	if proc.PipefailShell() == "" {
+	if proc.PipefailShell() == "" && suptest.Shell() == "" { // on Windows the jobs of these tests run under sh
 		t.Skip("no shell here supports pipefail (neither /bin/sh nor bash)")
 	}
 	cl := startDaemon(t)
@@ -247,7 +247,7 @@ func TestMCPFlow(t *testing.T) {
 
 func TestMCPLeaseIsRenewedByCallsAndReleasedWhenTheSessionEnds(t *testing.T) {
 	healed := filepath.Join(t.TempDir(), "healed")
-	pools, _ := json.Marshal(map[string]any{"phones": map[string]any{"slots": []string{"p-a"}, "heal": "echo $DALEQ_SLOT >> " + healed}})
+	pools, _ := json.Marshal(map[string]any{"phones": map[string]any{"slots": []string{"p-a"}, "heal": suptest.HostEcho("$DALEQ_SLOT", healed)}})
 	cl := startDaemonWith(t, server.Config{PollMillis: 30, Plugins: map[string]json.RawMessage{"shell": pools}})
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
 	t.Setenv("CLAUDE_SESSION_ID", "sess-42") // the older name still works

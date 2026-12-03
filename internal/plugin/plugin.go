@@ -131,6 +131,10 @@ type ExecOptions struct {
 	FailOn      string
 	Capture     bool // also return the output
 	Quiet       bool // keep the output out of output.log (e.g. machine-readable output that is parsed)
+	// Shell says argv is one element, a command line for the platform's own shell (/bin/sh, cmd.exe on Windows),
+	// which gets it as written. As an argument of cmd.exe it would have its double quotes escaped, and cmd.exe
+	// does not read that escaping: `echo x >> "C:\some dir\f"` would fail.
+	Shell bool
 	// OnLine, if set, sees each line of output (without its newline) as it arrives, e.g. to count finished tests
 	// for Env.Progress. It runs on the step's output reader, so it must be quick and must not call Exec.
 	OnLine func(line string)
@@ -154,7 +158,8 @@ func (r ExecResult) OK() bool {
 
 // Env is the plugin's handle on its supervisor.
 type Env interface {
-	// Exec runs a command (argv, no shell) as one watched step. Output goes to the job's output.log.
+	// Exec runs a command (argv, no shell; with ExecOptions.Shell, one command line for the platform's shell) as
+	// one watched step. Output goes to the job's output.log.
 	Exec(ctx context.Context, argv []string, opt ExecOptions) ExecResult
 	// Phase records what the job is doing now ("building", "testing"); it shows in status and counts as
 	// activity for the idle watchdog.

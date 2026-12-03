@@ -11,6 +11,7 @@ import (
 
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/plugin"
+	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/store"
 )
 
@@ -49,6 +50,9 @@ func (e *pluginEnv) Exec(ctx context.Context, argv []string, opt plugin.ExecOpti
 		w.FailOn = re
 	}
 	cmd := exec.Command(argv[0], argv[1:]...) // hidden by NewGroup in session.exec, like job commands
+	if opt.Shell {
+		cmd = proc.Shell(argv[0])
+	}
 	cmd.Dir = e.spec.Cwd
 	if opt.Dir != "" {
 		cmd.Dir = opt.Dir

@@ -329,8 +329,9 @@ privately, as described in [SECURITY.md](SECURITY.md).
   (macOS, dash 0.5.11+, busybox), else under `bash -o pipefail` (Debian and Ubuntu's dash has no pipefail; bash
   is then the shell, so bash syntax works there), so `go test ./... 2>&1 | tail -30` fails when go test does; agents write `| tail`
   all the time. A reader that quits early (`| head`, `| grep -q`) can then fail the job with exit 141 (SIGPIPE).
-  `pipefail: false` (`--no-pipefail`, or `DALEQ_PIPEFAIL=0` in the job's env) restores plain sh. On Windows,
-  cmd.exe has no pipefail. When a job succeeds but its tail has a failure line (`--- FAIL`, `panic:`, `npm ERR!`,
+  `pipefail: false` (`--no-pipefail`, or `DALEQ_PIPEFAIL=0` in the job's env) restores plain sh. A job
+  that names its shell gets the same under `--shell sh` and `--shell bash` (when that shell takes `-o pipefail`), on
+  every OS. On Windows, cmd.exe has no pipefail. When a job succeeds but its tail has a failure line (`--- FAIL`, `panic:`, `npm ERR!`,
   `error:`), the MCP result carries a `warning`; when one fails, it carries `highlights`, the first such lines above
   the tail (up to 10, as `OFFSET: line`), so the first error shows even under a long stack trace. Error lines are
   picked before bare compiler locations (`file.go:12:3:`), and compiler warnings and notes are left out. A tail

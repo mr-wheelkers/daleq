@@ -1,5 +1,3 @@
-//go:build !windows
-
 package server
 
 import (
@@ -15,13 +13,14 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
+	"github.com/mr-wheelkers/daleq/internal/suptest"
 )
 
 // inProcess runs supervisors as goroutines; the "supervisor pid" is ours, so it always looks alive.
 func inProcess(paths store.Paths, id string) (int, error) {
 	go func() {
 		opt := supervisor.Options{Tick: 20 * time.Millisecond, KillGrace: 300 * time.Millisecond, StatusEvery: 50 * time.Millisecond, DrainTimeout: time.Second}
-		_ = supervisor.Run(paths, id, opt)
+		_ = suptest.Run(paths, id, opt)
 	}()
 	return os.Getpid(), nil
 }
@@ -34,6 +33,7 @@ func newDaemon(t *testing.T, cfg Config) *Daemon {
 // newDaemonWith is newDaemon with a chance to set the daemon up before it starts.
 func newDaemonWith(t *testing.T, cfg Config, setup func(*Daemon)) *Daemon {
 	t.Helper()
+	suptest.Attach(t)
 	if cfg.PollMillis == 0 {
 		cfg.PollMillis = 30
 	}
@@ -322,7 +322,7 @@ func TestNotifyRunsOnceWithJobEnvironmentAndRetries(t *testing.T) {
 	d := newDaemon(t, Config{})
 	out := t.TempDir() + "/notified"
 	v, _ := d.Submit(model.Request{Cmd: "exit 3", Cwd: t.TempDir(), Key: "-", Label: "lbl",
-		Notify: `echo "$DALEQ_ID $DALEQ_STATE $DALEQ_EXIT $DALEQ_LABEL" >> ` + out})
+		Notify: suptest.HostEcho("$DALEQ_ID $DALEQ_STATE $DALEQ_EXIT $DALEQ_LABEL", out)})
 	waitDone(t, d, v.ID)
 	var data []byte
 	for i := 0; i < 100 && len(data) == 0; i++ {

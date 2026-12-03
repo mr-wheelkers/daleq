@@ -1,5 +1,3 @@
-//go:build !windows
-
 package client_test
 
 import (
@@ -12,6 +10,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/server"
 	"github.com/mr-wheelkers/daleq/internal/store"
+	"github.com/mr-wheelkers/daleq/internal/suptest"
 )
 
 // A wait in progress outlives the daemon going away for a moment (a restart for an update): it reconnects and
@@ -36,7 +35,7 @@ func TestWaitSurvivesTheDaemonGoingAway(t *testing.T) {
 	d.Start()
 	defer d.Stop()
 	cl := client.Client{Paths: p}
-	res, err := cl.Call(server.Request{Op: server.OpSubmit, Job: &model.Request{Cmd: "sleep 1.5; echo done", Cwd: root, Key: "-", Kind: model.IO}})
+	res, err := cl.Call(server.Request{Op: server.OpSubmit, Job: &model.Request{Shell: suptest.Shell(), Cmd: "sleep 1.5; echo done", Cwd: root, Key: "-", Kind: model.IO}})
 	if err != nil {
 		t.Fatal(err)
 	}
