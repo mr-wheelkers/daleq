@@ -76,7 +76,7 @@ fi
 
 scope=""
 case "${TESTS_IN_SCOPE:-}" in 1 | true | yes | on) scope="TESTS_IN_SCOPE is set" ;; esac
-if printf '%s\n' "${PR_LABELS:-}" | tr ',' '\n' | sed 's/^[ \t]*//; s/[ \t]*$//' | grep -Fxq -- "$label"; then
+if printf '%s\n' "${PR_LABELS:-}" | tr ',' '\n' | sed 's/^[[:blank:]]*//; s/[[:blank:]]*$//' | grep -Fxq -- "$label"; then
 	scope="the pull request has the label \"$label\""
 fi
 

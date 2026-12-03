@@ -66,8 +66,8 @@ daleq job itself. Add `# daleq:allow` to a command to run it natively, or set `D
   stop while one of those tasks fails ([Use](#use), Verify gate).
 - **A CLI** (`daleq submit --wait -- go test ./...`) and a live panel (`daleq top`) for people.
 
-Supported: macOS and Linux. Windows is experimental: the process handling and the daemon are tested on Windows 11
-(see [Windows](#windows) for how cmd.exe and PowerShell behave differently).
+Supported: macOS, Linux and Windows (tested on Windows 11; see [Windows](#windows) for how cmd.exe and PowerShell
+behave differently).
 
 ## Install
 
@@ -783,7 +783,7 @@ certificate authority), placement, snapshots of the source, Windows nodes and mo
 
 ## Windows
 
-Experimental. daleq runs commands as the Windows shells run them and does not try to make them behave like sh.
+daleq runs commands as the Windows shells run them and does not try to make them behave like sh.
 [docs/windows.md](docs/windows.md) says what that means for anyone (or any agent) submitting jobs on Windows: shells,
 pipefail, text encoding, stopping, CRLF, paths, the hook without Git Bash, and daleq's home and the Claude desktop
 app. Updating `daleq.exe` is under [Install](#install).
