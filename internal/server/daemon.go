@@ -283,6 +283,13 @@ func (d *Daemon) Start() {
 func (d *Daemon) Stop() {
 	close(d.stop)
 	d.releaseAwake()
+	// The log mirrors of jobs still running on other nodes: left open, their files could not be removed on Windows.
+	// A sync that arrives after this opens the one it needs again.
+	d.mu.Lock()
+	for id := range d.mirrors {
+		d.closeMirrorLocked(id)
+	}
+	d.mu.Unlock()
 }
 
 func (d *Daemon) notifyLocked() {

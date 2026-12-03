@@ -1,5 +1,3 @@
-//go:build !windows
-
 package server_test
 
 import (
@@ -13,6 +11,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/server"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
+	"github.com/mr-wheelkers/daleq/internal/suptest"
 )
 
 func TestOverTheSocket(t *testing.T) {
@@ -24,7 +23,7 @@ func TestOverTheSocket(t *testing.T) {
 	p := store.Paths{Root: root}
 	t.Setenv("DALEQ_SOCKET", filepath.Join(root, "s.sock"))
 	d, err := server.New(p, server.Config{PollMillis: 30}, func(p store.Paths, id string) (int, error) {
-		go supervisor.Run(p, id, supervisor.Options{Tick: 20 * time.Millisecond, KillGrace: 200 * time.Millisecond, StatusEvery: 50 * time.Millisecond, DrainTimeout: time.Second})
+		go suptest.Run(p, id, supervisor.Options{Tick: 20 * time.Millisecond, KillGrace: 200 * time.Millisecond, StatusEvery: 50 * time.Millisecond, DrainTimeout: time.Second})
 		return os.Getpid(), nil
 	})
 	if err != nil {

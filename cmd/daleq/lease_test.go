@@ -1,5 +1,3 @@
-//go:build !windows
-
 package main
 
 import (
@@ -8,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -15,11 +14,13 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/server"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
+	"github.com/mr-wheelkers/daleq/internal/suptest"
 )
 
 // cliDaemon serves a daemon with a shell pool "phones" (slots p-a, p-b) for run() to talk to.
 func cliDaemon(t *testing.T) {
 	t.Helper()
+	suptest.Attach(t)
 	root, err := os.MkdirTemp("", "tc")
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +34,7 @@ func cliDaemon(t *testing.T) {
 	p := store.Paths{Root: root}
 	d, err := server.New(p, server.Config{PollMillis: 30, Plugins: map[string]json.RawMessage{"shell": pools}},
 		func(p store.Paths, id string) (int, error) {
-			go supervisor.Run(p, id, supervisor.Options{Tick: 20 * time.Millisecond, KillGrace: 200 * time.Millisecond, StatusEvery: 50 * time.Millisecond, DrainTimeout: time.Second})
+			go suptest.Run(p, id, supervisor.Options{Tick: 20 * time.Millisecond, KillGrace: 200 * time.Millisecond, StatusEvery: 50 * time.Millisecond, DrainTimeout: time.Second})
 			return os.Getpid(), nil
 		})
 	if err != nil {
@@ -120,7 +121,12 @@ func TestLeaseCLI(t *testing.T) {
 func TestSubmitPassesDashArgumentsAndQuiet(t *testing.T) {
 	cliDaemon(t)
 	dir := t.TempDir()
-	code, out, errOut := runCLI(t, "submit", "--cwd", dir, "--key", "-", "--wait", "-q", "--", "printf", "[%s]", "-n", "a b", "-warnaserror")
+	args := []string{"submit", "--cwd", dir, "--key", "-", "--wait", "-q"}
+	if runtime.GOOS == "windows" {
+		// The arguments are a program's, quoted for the job's shell: cmd.exe has no printf and cannot be given a %.
+		args = append(args, "--shell", "sh")
+	}
+	code, out, errOut := runCLI(t, append(args, "--", "printf", "[%s]", "-n", "a b", "-warnaserror")...)
 	if code != 0 || !strings.HasSuffix(out, "\n[-n][a b][-warnaserror]\n") || strings.Count(out, "\n") != 2 || errOut != "" {
 		t.Fatalf("code %d, out %q, stderr %q", code, out, errOut)
 	}

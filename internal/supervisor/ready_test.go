@@ -1,5 +1,3 @@
-//go:build !windows
-
 package supervisor
 
 import (
@@ -9,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -69,7 +68,7 @@ func TestReadyHTTPMarksReadyAndStopsProbing(t *testing.T) {
 	defer srv.Close()
 	var seen atomic.Pointer[model.Status]
 	// The output never matches ready_on: with both set, either makes the job ready.
-	st, log, _ := run(t, Spec{Cmd: "echo booting; sleep 2.5", ReadyOn: "never printed", ReadyHTTP: srv.URL + "/health"}, whenReady(&seen))
+	st, log, _ := run(t, Spec{Shell: testShell, Cmd: "echo booting; sleep 2.5", ReadyOn: "never printed", ReadyHTTP: srv.URL + "/health"}, whenReady(&seen))
 	s := seen.Load()
 	if s == nil || s.ReadyBy != model.ByReadyHTTP || s.ReadyAt == nil {
 		t.Fatalf("while running: %+v", s)
@@ -89,7 +88,7 @@ func TestReadyTCPWaitsForTheListener(t *testing.T) {
 	addr := closedPort(t)
 	var seen atomic.Pointer[model.Status]
 	var early atomic.Bool
-	st, _, _ := run(t, Spec{Cmd: "sleep 2.5", ReadyTCP: addr}, func(p store.Paths) {
+	st, _, _ := run(t, Spec{Shell: testShell, Cmd: "sleep 2.5", ReadyTCP: addr}, func(p store.Paths) {
 		time.Sleep(600 * time.Millisecond)
 		if s, ok, _ := p.ReadStatus("j"); ok && s.State == model.Ready {
 			early.Store(true)
@@ -113,7 +112,7 @@ func TestReadyCmdRunsLikeTheJob(t *testing.T) {
 	cwd := t.TempDir()
 	var seen atomic.Pointer[model.Status]
 	// The probe sees the job's directory and environment, and a failing pipeline is a failure as in the job.
-	st, log, _ := run(t, Spec{Cmd: "sleep 0.6; touch up; sleep 2", Cwd: cwd, Env: map[string]string{"PROBE_WANTS": "up"},
+	st, log, _ := run(t, Spec{Shell: testShell, Cmd: "sleep 0.6; touch up; sleep 2", Cwd: cwd, Env: map[string]string{"PROBE_WANTS": "up"},
 		ReadyCmd: `echo probe-$((1+1))-output; test -f "$PROBE_WANTS" | cat`}, whenReady(&seen))
 	s := seen.Load()
 	if s == nil || s.ReadyBy != model.ByReadyCmd || st.State != model.Succeeded || st.ReadyBy != model.ByReadyCmd {
@@ -136,7 +135,7 @@ func TestReadyOnFirstStopsTheProbes(t *testing.T) {
 	defer srv.Close()
 	var seen atomic.Pointer[model.Status]
 	var atReady atomic.Int32
-	st, log, _ := run(t, Spec{Cmd: "echo listening; sleep 2.5", ReadyOn: "listening", ReadyHTTP: srv.URL}, func(p store.Paths) {
+	st, log, _ := run(t, Spec{Shell: testShell, Cmd: "echo listening; sleep 2.5", ReadyOn: "listening", ReadyHTTP: srv.URL}, func(p store.Paths) {
 		whenReady(&seen)(p)
 		time.Sleep(300 * time.Millisecond) // an attempt under way when the job became ready may still land
 		atReady.Store(hits.Load())
@@ -155,7 +154,7 @@ func TestReadyOnFirstStopsTheProbes(t *testing.T) {
 // A probe that never passes must not keep a finished job alive, nor leave its own command behind.
 func TestNeverReadyProbeDoesNotOutliveTheJob(t *testing.T) {
 	cwd := t.TempDir()
-	st, log, d := run(t, Spec{Cmd: "sleep 0.8; echo done", Cwd: cwd, ReadyTCP: closedPort(t),
+	st, log, d := run(t, Spec{Shell: testShell, Cmd: "sleep 0.8; echo done", Cwd: cwd, ReadyTCP: closedPort(t),
 		ReadyCmd: "echo $$ > probe.pid; sleep 60 & echo $! > child.pid; wait"}, nil)
 	if st.State != model.Succeeded || st.ReadyAt != nil || st.ReadyBy != "" {
 		t.Fatalf("%+v", st)
@@ -176,20 +175,25 @@ func TestNeverReadyProbeDoesNotOutliveTheJob(t *testing.T) {
 			t.Errorf("the probe's process %d (%s) outlived the job", pid, f)
 		}
 	}
-	if !strings.Contains(log, "ready_tcp (") || !strings.Contains(log, "was never ready: connection refused") {
+	// The reason is the system's own words: "connection refused", and a longer sentence on Windows.
+	why := "was never ready: connection refused"
+	if runtime.GOOS == "windows" {
+		why = "was never ready: No connection could be made"
+	}
+	if !strings.Contains(log, "ready_tcp (") || !strings.Contains(log, why) {
 		t.Fatalf("log does not say why it was never ready:\n%s", log)
 	}
 }
 
 func TestNeverReadyJobStillEndsAtItsTimeout(t *testing.T) {
-	st, _, d := run(t, Spec{Cmd: "sleep 60", TimeoutSec: 1, ReadyTCP: closedPort(t), ReadyCmd: "sleep 60"}, nil)
+	st, _, d := run(t, Spec{Shell: testShell, Cmd: "sleep 60", TimeoutSec: 1, ReadyTCP: closedPort(t), ReadyCmd: "sleep 60"}, nil)
 	if st.State != model.TimedOut || st.ReadyAt != nil || d > 6*time.Second {
 		t.Fatalf("%+v after %s", st, d)
 	}
 }
 
 func TestNeverReadyJobIsStillIdleKilled(t *testing.T) {
-	st, _, d := run(t, Spec{Cmd: "sleep 60", IdleTimeoutSec: 1, ReadyCmd: "false"}, nil)
+	st, _, d := run(t, Spec{Shell: testShell, Cmd: "sleep 60", IdleTimeoutSec: 1, ReadyCmd: "false"}, nil)
 	if st.State != model.IdleKilled || d > 6*time.Second {
 		t.Fatalf("%+v after %s", st, d)
 	}
@@ -197,7 +201,7 @@ func TestNeverReadyJobIsStillIdleKilled(t *testing.T) {
 
 func TestReadyCmdAttemptEndsWithItsContext(t *testing.T) {
 	cwd := t.TempDir()
-	c := cmdProbe(Spec{Cwd: cwd, ReadyCmd: "echo $$ > pid; exec sleep 60"})
+	c := cmdProbe(Spec{Shell: testShell, Cwd: cwd, ReadyCmd: "echo $$ > pid; exec sleep 60"})
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	began := time.Now()
@@ -209,7 +213,7 @@ func TestReadyCmdAttemptEndsWithItsContext(t *testing.T) {
 	if pid, _ := strconv.Atoi(strings.TrimSpace(string(raw))); pid <= 0 || running(pid) {
 		t.Fatalf("the attempt's process %q is still there", raw)
 	}
-	if err := cmdProbe(Spec{Cwd: cwd, ReadyCmd: "exit 3"}).Try(context.Background()); err == nil || err.Error() != "exit 3" {
+	if err := cmdProbe(Spec{Shell: testShell, Cwd: cwd, ReadyCmd: "exit 3"}).Try(context.Background()); err == nil || err.Error() != "exit 3" {
 		t.Fatalf("%v", err)
 	}
 }

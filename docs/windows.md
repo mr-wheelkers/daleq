@@ -52,5 +52,6 @@ for anyone (or any agent) submitting jobs on Windows:
   app's virtualized storage. `daleq service install` keeps its launcher in `%USERPROFILE%\.daleq` too; run it
   again after upgrading so the scheduled task picks that one up.
 
-Tests: `go test ./...` runs on Windows as on unix; the daemon, MCP and CLI suites are written for sh and stay unix
-only (they also pass on Windows with sh routed to Git Bash, apart from cmd-only behaviour above).
+Tests: `go test ./...` runs the same tests on Windows as on unix, and needs Git for Windows. The daemon, MCP and CLI
+suites are written for sh, so on Windows their jobs run under Git Bash's sh (`internal/suptest`); what cmd.exe does
+differently has tests of its own. The iOS plugin is not built on Windows, and its tests are not either.

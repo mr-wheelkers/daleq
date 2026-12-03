@@ -1,5 +1,3 @@
-//go:build !windows
-
 package server_test
 
 import (
@@ -13,6 +11,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/server"
 	"github.com/mr-wheelkers/daleq/internal/store"
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
+	"github.com/mr-wheelkers/daleq/internal/suptest"
 )
 
 // A node in its own "process" (here a goroutine with its own client) runs jobs for a coordinator over the socket.
@@ -25,7 +24,7 @@ func TestNodeOverTheSocket(t *testing.T) {
 	p := store.Paths{Root: root}
 	t.Setenv("DALEQ_SOCKET", filepath.Join(root, "s.sock"))
 	launch := func(p store.Paths, id string) (int, error) {
-		go supervisor.Run(p, id, supervisor.Options{Tick: 20 * time.Millisecond, KillGrace: 200 * time.Millisecond, StatusEvery: 50 * time.Millisecond, DrainTimeout: time.Second})
+		go suptest.Run(p, id, supervisor.Options{Tick: 20 * time.Millisecond, KillGrace: 200 * time.Millisecond, StatusEvery: 50 * time.Millisecond, DrainTimeout: time.Second})
 		return os.Getpid(), nil
 	}
 	d, err := server.New(p, server.Config{PollMillis: 30, NoLocalNode: true}, nil)

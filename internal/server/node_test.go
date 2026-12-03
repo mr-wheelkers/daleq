@@ -1,5 +1,3 @@
-//go:build !windows
-
 package server
 
 import (
@@ -230,7 +228,8 @@ func TestHealsRunInTheNodesHome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(spec), a.Paths.Root) {
+	root, _ := json.Marshal(a.Paths.Root) // as the spec writes it: a Windows path has its backslashes escaped
+	if !strings.Contains(string(spec), strings.Trim(string(root), `"`)) {
 		t.Fatalf("heal spec does not run in the node's home: %s", spec)
 	}
 }

@@ -1,5 +1,3 @@
-//go:build !windows
-
 package server
 
 import (
@@ -14,6 +12,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/plugin"
 	_ "github.com/mr-wheelkers/daleq/internal/plugins/shell"
+	"github.com/mr-wheelkers/daleq/internal/suptest"
 )
 
 // Retries of failed heals wait HealBackoff × failures; tests shorten it.
@@ -109,7 +108,7 @@ func TestBrokenPoolFailsQueuedJobsAndResetRecoversIt(t *testing.T) {
 func shellConfig(t *testing.T, marker string) Config {
 	t.Helper()
 	cfg, _ := json.Marshal(map[string]any{"phones": map[string]any{
-		"slots": []string{"p-a", "p-b"}, "heal": `echo "$DALEQ_POOL/$DALEQ_SLOT" >> ` + marker}})
+		"slots": []string{"p-a", "p-b"}, "heal": suptest.HostEcho("$DALEQ_POOL/$DALEQ_SLOT", marker)}})
 	return Config{CPUBudget: 4, Plugins: map[string]json.RawMessage{"shell": cfg}}
 }
 
@@ -120,7 +119,7 @@ func TestShellPoolGivesCommandsTheirSlotIDsAndHealsWithItsCommand(t *testing.T) 
 	if p := d.Pools()["phones"]; p.Plugin != "shell" || strings.Join(p.IDs, ",") != "p-a,p-b" {
 		t.Fatalf("%+v", p)
 	}
-	r := req(t, `echo "$DALEQ_SLOT_PHONES" > `+filepath.Join(dir, "got"))
+	r := req(t, `echo "$DALEQ_SLOT_PHONES" > `+suptest.Path(filepath.Join(dir, "got")))
 	r.Resources = map[string]int{"phones": 2}
 	v, err := d.Submit(r)
 	if err != nil {
@@ -140,7 +139,10 @@ func TestShellPoolGivesCommandsTheirSlotIDsAndHealsWithItsCommand(t *testing.T) 
 	if c = waitDone(t, d, c.ID); c.State != model.TimedOut {
 		t.Fatal(c.State)
 	}
-	waitFor(t, "heal of p-a", func() bool { b, _ := os.ReadFile(marker); return string(b) == "phones/p-a\n" })
+	waitFor(t, "heal of p-a", func() bool {
+		b, _ := os.ReadFile(marker)
+		return strings.ReplaceAll(string(b), "\r", "") == "phones/p-a\n"
+	})
 	waitSlot(t, d, "phones", 1, plugin.SlotReady)
 
 	// Reset by id works too.
