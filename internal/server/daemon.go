@@ -114,6 +114,7 @@ type Daemon struct {
 	changed chan struct{} // closed and replaced on every change, to wake waiters
 	live    map[string]*liveInfo
 	stop    chan struct{}
+	loops   sync.WaitGroup // the goroutines of Start, which Stop waits for
 
 	notifying   map[string]bool // callbacks in flight
 	releaseLock func()          // the daemon lock, once serving
@@ -257,9 +258,15 @@ func (d *Daemon) Start() {
 				defer d.mu.Unlock()
 				return d.changed
 			}}
-		go agent.Run(d.stop)
+		d.loops.Add(1)
+		go func() {
+			defer d.loops.Done()
+			agent.Run(d.stop)
+		}()
 	}
+	d.loops.Add(1)
 	go func() {
+		defer d.loops.Done()
 		t := time.NewTicker(time.Duration(d.Config.PollMillis) * time.Millisecond)
 		defer t.Stop()
 		lastPrune := time.Time{}
@@ -282,6 +289,15 @@ func (d *Daemon) Start() {
 // Stop ends the background loop (running supervisors are not touched) and lets the machine sleep again.
 func (d *Daemon) Stop() {
 	close(d.stop)
+	// A round that was under way finishes first: it may still save a job, and after Stop nothing writes to the
+	// home. Not for ever: a sync held up by a dead network must not hold the shutdown.
+	ended := make(chan struct{})
+	go func() { d.loops.Wait(); close(ended) }()
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		d.Logf("stop: a round was still under way after 5s")
+	}
 	d.releaseAwake()
 	// The log mirrors of jobs still running on other nodes: left open, their files could not be removed on Windows.
 	// A sync that arrives after this opens the one it needs again.
