@@ -226,7 +226,8 @@ func (p *policy) base() string {
 // not committed yet, is the work in progress and stays free to change.
 func (p *policy) existing(abs string) bool {
 	if base := p.base(); base != "" {
-		if _, ok, ran := p.git("cat-file", "-e", base+":"+p.rel(abs)); ran {
+		// git's paths are case-sensitive even where the disk is not: ask for the file as the disk spells it.
+		if _, ok, ran := p.git("cat-file", "-e", base+":"+onDisk(p.root, p.rel(abs))); ran {
 			return ok
 		}
 	}
