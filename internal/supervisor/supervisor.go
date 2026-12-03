@@ -511,12 +511,9 @@ func Run(paths store.Paths, id string, opt Options) error {
 	}
 
 	// Pipelines fail when any command in them fails (pipefail), unless the job's env sets DALEQ_PIPEFAIL=0.
-	cmd, err := proc.ShellNamed(spec.Shell, spec.Cmd)
+	cmd, err := proc.ShellNamed(spec.Shell, spec.Cmd, spec.Env["DALEQ_PIPEFAIL"] != "0")
 	if err != nil {
 		return fail(err)
-	}
-	if spec.Shell == "" && spec.Env["DALEQ_PIPEFAIL"] == "0" {
-		cmd = proc.Shell(spec.Cmd)
 	}
 	cmd.Dir = spec.Cwd
 	cmd.Env = buildEnv(spec.Path, spec.Env)

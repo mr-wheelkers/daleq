@@ -113,7 +113,7 @@ func TestAsTextKeepsShellCharacters(t *testing.T) {
 }
 
 func TestPipelinesFailWithPipefail(t *testing.T) {
-	if proc.PipefailShell() == "" {
+	if proc.PipefailShell() == "" && suptest.Shell() == "" { // on Windows the jobs of these tests run under sh
 		t.Skip("no shell here supports pipefail (neither /bin/sh nor bash)")
 	}
 	cl := startDaemon(t)

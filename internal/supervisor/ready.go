@@ -39,14 +39,7 @@ func readyProbes(spec Spec) ([]probe.Check, error) {
 
 // probeShell is ready_cmd under the shell that runs the job's own command, pipefail included.
 func probeShell(spec Spec) (*exec.Cmd, error) {
-	cmd, err := proc.ShellNamed(spec.Shell, spec.ReadyCmd)
-	if err != nil {
-		return nil, err
-	}
-	if spec.Shell == "" && spec.Env["DALEQ_PIPEFAIL"] == "0" {
-		cmd = proc.Shell(spec.ReadyCmd)
-	}
-	return cmd, nil
+	return proc.ShellNamed(spec.Shell, spec.ReadyCmd, spec.Env["DALEQ_PIPEFAIL"] != "0")
 }
 
 // cmdProbe is the probe for ready_cmd: the command runs like the job's (same shell, directory and environment),

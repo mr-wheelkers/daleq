@@ -1,18 +1,25 @@
 package proc
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"runtime"
+	"sync"
 )
 
 // Shells a job may ask for. "" is the platform's: sh with pipefail, or cmd.exe on Windows.
 var Shells = []string{"sh", "bash", "cmd", "powershell", "pwsh"}
 
-// ShellNamed runs cmd under a named shell ("" = the default, with pipefail where the shell has it).
-func ShellNamed(name, cmd string) (*exec.Cmd, error) {
+// ShellNamed runs cmd under a named shell ("" = the default). With pipefail, a pipeline fails when any command
+// in it fails, under the shells that can do that: the default one (not cmd.exe), and sh and bash when the one
+// found takes -o pipefail (Debian and Ubuntu's sh does not). powershell, pwsh and cmd have no such setting.
+func ShellNamed(name, cmd string, pipefail bool) (*exec.Cmd, error) {
 	switch name {
 	case "":
+		if !pipefail {
+			return Shell(cmd), nil
+		}
 		return ShellPipefail(cmd), nil
 	case "cmd":
 		if runtime.GOOS != "windows" {
@@ -28,6 +35,9 @@ func ShellNamed(name, cmd string) (*exec.Cmd, error) {
 				return nil, fmt.Errorf("shell %s: no Git Bash found (install Git for Windows, or set DALEQ_BASH to a bash.exe; the WSL launcher is not used)", name)
 			}
 			return nil, fmt.Errorf("shell %s: not found on PATH", name)
+		}
+		if pipefail && takesPipefail(bin) {
+			return exec.Command(bin, "-o", "pipefail", "-c", cmd), nil
 		}
 		return exec.Command(bin, "-c", cmd), nil
 	}
@@ -66,4 +76,32 @@ func SyntaxFamily(cmd string) string {
 		}
 	}
 	return ""
+}
+
+var pipefailShells sync.Map // shell path → whether it takes -o pipefail
+
+// takesPipefail is pipefailWorks, probed once per shell.
+func takesPipefail(sh string) bool {
+	if v, ok := pipefailShells.Load(sh); ok {
+		return v.(bool)
+	}
+	v := pipefailWorks(sh)
+	pipefailShells.Store(sh, v)
+	return v
+}
+
+// pipefailWorks reports whether sh takes -o pipefail: a shell without the option rejects it, so true|true fails too.
+func pipefailWorks(sh string) bool {
+	code := func(script string) int {
+		err := exec.Command(sh, "-o", "pipefail", "-c", script).Run()
+		var ee *exec.ExitError
+		switch {
+		case err == nil:
+			return 0
+		case errors.As(err, &ee):
+			return ee.ExitCode()
+		}
+		return -1
+	}
+	return code("true | true") == 0 && code("false | true") == 1
 }

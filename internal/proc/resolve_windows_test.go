@@ -21,7 +21,7 @@ func TestResolveBashSkipsTheWSLLauncher(t *testing.T) {
 		t.Skip("no Git Bash on this machine")
 	}
 	t.Logf("bash = %s", got)
-	c, err := ShellNamed("bash", `echo "$OSTYPE"`)
+	c, err := ShellNamed("bash", `echo "$OSTYPE"`, true)
 	if err != nil {
 		t.Fatal(err)
 	}

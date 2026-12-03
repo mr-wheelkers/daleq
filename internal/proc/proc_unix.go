@@ -41,22 +41,6 @@ var PipefailShell = sync.OnceValue(func() string {
 	return ""
 })
 
-// pipefailWorks reports whether sh takes -o pipefail: a shell without the option rejects it, so true|true fails too.
-func pipefailWorks(sh string) bool {
-	code := func(script string) int {
-		err := exec.Command(sh, "-o", "pipefail", "-c", script).Run()
-		var ee *exec.ExitError
-		switch {
-		case err == nil:
-			return 0
-		case errors.As(err, &ee):
-			return ee.ExitCode()
-		}
-		return -1
-	}
-	return code("true | true") == 0 && code("false | true") == 1
-}
-
 // NewGroup makes c the leader of a new process group, so the whole tree can be signalled at once.
 func NewGroup(c *exec.Cmd) {
 	if c.SysProcAttr == nil {

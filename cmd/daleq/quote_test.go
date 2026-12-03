@@ -145,7 +145,7 @@ func TestQuotedArgumentsArriveAsTyped(t *testing.T) {
 				}
 				continue
 			}
-			c, err := proc.ShellNamed(sh, line)
+			c, err := proc.ShellNamed(sh, line, true)
 			if err != nil {
 				t.Fatal(err)
 			}
