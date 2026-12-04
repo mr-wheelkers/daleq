@@ -137,3 +137,48 @@ func TestWindowsInstallStatusUninstall(t *testing.T) {
 		t.Fatal("launcher left behind")
 	}
 }
+
+// The launchd agent serves the home its plist names in DALEQ_HOME, else the default macOS home; daleq starts it
+// (instead of a daemon of its own) only for that home.
+func TestDarwinServesHome(t *testing.T) {
+	f := &fakeRun{}
+	m := Manager{GOOS: "darwin", HomeDir: t.TempDir(), UID: 501, Run: f.run}
+	def := filepath.Join(m.HomeDir, "Library", "Application Support", "daleq")
+	if m.ServesHome(def) {
+		t.Fatal("serves a home before install")
+	}
+	if _, err := m.Install(Spec{Exe: "/bin/daleq"}); err != nil {
+		t.Fatal(err)
+	}
+	if !m.ServesHome(def) || !m.ServesHome(def+"/") || m.ServesHome("/tmp/other") {
+		t.Fatal("default home")
+	}
+	if _, err := m.Install(spec); err != nil { // DALEQ_HOME=/x/a&b
+		t.Fatal(err)
+	}
+	if !m.ServesHome("/x/a&b") || m.ServesHome(def) {
+		t.Fatal("DALEQ_HOME from the plist")
+	}
+	for _, goos := range []string{"linux", "windows"} {
+		if (Manager{GOOS: goos, HomeDir: m.HomeDir, Run: f.run}).ServesHome(def) {
+			t.Fatal(goos)
+		}
+	}
+}
+
+func TestDarwinKickstartAndPID(t *testing.T) {
+	f := &fakeRun{}
+	m := Manager{GOOS: "darwin", HomeDir: t.TempDir(), UID: 501, Run: f.run}
+	if err := m.Kickstart(); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.calls[len(f.calls)-1]; got != "launchctl kickstart gui/501/"+Label {
+		t.Fatal(got)
+	}
+	if pid := m.PID(); pid != 4242 {
+		t.Fatal(pid)
+	}
+	if pid := (Manager{GOOS: "linux", Run: f.run}).PID(); pid != 0 {
+		t.Fatal(pid)
+	}
+}

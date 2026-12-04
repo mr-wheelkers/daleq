@@ -536,8 +536,14 @@ func (a *NodeAgent) Run(stop <-chan struct{}) {
 	if a.Logf == nil {
 		a.Logf = func(string, ...any) {}
 	}
+	failures := 0
 	for {
 		started := a.SyncOnce()
+		if a.failingSince.IsZero() {
+			failures = 0
+		} else {
+			failures++
+		}
 		if started || a.more { // tell the coordinator about launches, and ship pending output, right away
 			continue
 		}
@@ -545,7 +551,7 @@ func (a *NodeAgent) Run(stop <-chan struct{}) {
 		if a.Wake != nil {
 			wake = a.Wake()
 		}
-		every := a.Every
+		every := syncPause(a.Every, failures, SyncBackoffMax)
 		if a.removed {
 			every = time.Minute // a removed node only checks now and then whether it was let back in
 		}
@@ -556,6 +562,23 @@ func (a *NodeAgent) Run(stop <-chan struct{}) {
 		case <-wake:
 		}
 	}
+}
+
+// SyncBackoffMax is the longest pause between syncs while they fail (the coordinator restarting, a network
+// down): short enough that a node is back well within its lease once the coordinator answers again.
+var SyncBackoffMax = 10 * time.Second
+
+// syncPause is the pause before the next sync after failures syncs in a row have failed: the poll interval
+// every, doubled for each failure after the first, up to max. A poll interval longer than max is kept.
+func syncPause(every time.Duration, failures int, max time.Duration) time.Duration {
+	d := every
+	for i := 1; i < failures && d < max; i++ {
+		d *= 2
+	}
+	if d > max && every <= max {
+		d = max
+	}
+	return d
 }
 
 // SyncOnce reports, syncs and acts on the answer; it says whether it started any job.

@@ -27,6 +27,7 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/pack"
 	"github.com/mr-wheelkers/daleq/internal/proc"
 	"github.com/mr-wheelkers/daleq/internal/server"
+	"github.com/mr-wheelkers/daleq/internal/service"
 	"github.com/mr-wheelkers/daleq/internal/snapshot"
 	"github.com/mr-wheelkers/daleq/internal/store"
 )
@@ -431,8 +432,21 @@ func (c Client) sendUnix(req server.Request) (server.Response, error) {
 	return res, nil
 }
 
-// startDaemon runs `daleq serve` detached and waits for it to answer.
+// startService starts the per-user service when it serves the daleq home root, and says whether it did. On
+// macOS a daemon spawned here would be the calling app's for Local Network access (the terminal, the Claude Code
+// session running this command) and lose the local network once that process ends; started by launchd, it is
+// its own. Tests replace it.
+var startService = func(root string) bool {
+	m := service.Default()
+	return m.ServesHome(root) && m.Kickstart() == nil
+}
+
+// startDaemon starts the daemon, through the service when one serves this home, else as `daleq serve` detached,
+// and waits for it to answer.
 func (c Client) startDaemon() error {
+	if startService(c.Paths.Root) && c.awaitDaemon(5*time.Second) {
+		return nil
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -453,14 +467,20 @@ func (c Client) startDaemon() error {
 		return err
 	}
 	go cmd.Wait() //nolint:errcheck // reap it if it exits while we are still here
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := c.sendUnix(server.Request{Schema: model.SchemaVersion, Op: server.OpPing}); err == nil {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
+	if c.awaitDaemon(5 * time.Second) {
+		return nil
 	}
 	return fmt.Errorf("daemon did not come up; see %s", c.Paths.DaemonLog())
+}
+
+// awaitDaemon waits up to wait for the local daemon to answer.
+func (c Client) awaitDaemon(wait time.Duration) bool {
+	for deadline := time.Now().Add(wait); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if _, err := c.sendUnix(server.Request{Schema: model.SchemaVersion, Op: server.OpPing}); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // ReconnectFor is how long a wait keeps trying to reach the daemon after losing it (a restart for an update, a

@@ -97,3 +97,43 @@ func TestStopDaemonFromPIDFile(t *testing.T) {
 		t.Fatal("the daemon still holds its lock")
 	}
 }
+
+// daleq service install on macOS stops a daemon started on demand, so the launchd agent takes over: a daemon
+// started from an app's process (a terminal, a Claude Code session) loses the local network when that process
+// ends, because macOS grants Local Network access to the app responsible for it.
+func TestServiceHandOverStopsTheOnDemandDaemon(t *testing.T) {
+	t.Setenv("DALEQ_SOCKET", filepath.Join(t.TempDir(), "none.sock"))
+	paths := store.Paths{Root: t.TempDir()}
+	d := fakeDaemon(t, paths, true)
+	writePID(t, paths, d.Process.Pid, 0)
+	pid, err := handOver(paths, d.Process.Pid+100000)
+	if err != nil || pid != d.Process.Pid {
+		t.Fatalf("handed over from %d, %v", pid, err)
+	}
+	if proc.LockHeld(paths.DaemonLock()) {
+		t.Fatal("the on-demand daemon still holds its lock")
+	}
+}
+
+// The service's own daemon is left alone: it is the one that should run.
+func TestServiceHandOverKeepsTheServiceDaemon(t *testing.T) {
+	t.Setenv("DALEQ_SOCKET", filepath.Join(t.TempDir(), "none.sock"))
+	paths := store.Paths{Root: t.TempDir()}
+	d := fakeDaemon(t, paths, true)
+	writePID(t, paths, d.Process.Pid, 0)
+	if pid, err := handOver(paths, d.Process.Pid); pid != 0 || err != nil {
+		t.Fatalf("handed over from %d, %v", pid, err)
+	}
+	if !proc.LockHeld(paths.DaemonLock()) {
+		t.Fatal("the service's daemon was stopped")
+	}
+}
+
+// With no daemon running there is nothing to hand over.
+func TestServiceHandOverWithoutADaemon(t *testing.T) {
+	t.Setenv("DALEQ_SOCKET", filepath.Join(t.TempDir(), "none.sock"))
+	paths := store.Paths{Root: t.TempDir()}
+	if pid, err := handOver(paths, 0); pid != 0 || err != nil {
+		t.Fatalf("handed over from %d, %v", pid, err)
+	}
+}

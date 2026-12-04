@@ -8,6 +8,7 @@ package service
 import (
 	"errors"
 	"fmt"
+	"html"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -250,6 +251,54 @@ func (m Manager) Status() (installed bool, line string, err error) {
 		out, _ := m.Run("systemctl", "--user", "is-active", Unit)
 		return true, "systemd user unit " + Unit + ": " + orDash(out), nil
 	}
+}
+
+// ServesHome reports whether an installed launchd agent serves the daleq home root: the DALEQ_HOME its plist sets,
+// else the default macOS home. It is false on other systems.
+func (m Manager) ServesHome(root string) bool {
+	if m.GOOS != "darwin" || root == "" {
+		return false
+	}
+	file, err := m.File()
+	if err != nil {
+		return false
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return false
+	}
+	home := filepath.Join(m.HomeDir, "Library", "Application Support", "daleq")
+	const key = "<key>DALEQ_HOME</key><string>"
+	if _, rest, ok := strings.Cut(string(data), key); ok {
+		if v, _, ok := strings.Cut(rest, "</string>"); ok {
+			home = html.UnescapeString(v)
+		}
+	}
+	return filepath.Clean(home) == filepath.Clean(root)
+}
+
+// Kickstart asks launchd to start the agent now (a no-op while it runs). macOS only.
+func (m Manager) Kickstart() error {
+	if m.GOOS != "darwin" {
+		return ErrUnsupported
+	}
+	if out, err := m.Run("launchctl", "kickstart", m.target()); err != nil {
+		return fmt.Errorf("launchctl kickstart: %v: %s", err, out)
+	}
+	return nil
+}
+
+// PID is the pid of the launchd agent's process, or 0 when it is not running, not loaded, or not on macOS.
+func (m Manager) PID() int {
+	if m.GOOS != "darwin" {
+		return 0
+	}
+	out, err := m.Run("launchctl", "print", m.target())
+	if err != nil {
+		return 0
+	}
+	pid, _ := strconv.Atoi(field(out, "pid"))
+	return pid
 }
 
 func (m Manager) domain() string { return "gui/" + strconv.Itoa(m.UID) }
