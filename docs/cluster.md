@@ -1,7 +1,9 @@
-# Several machines (experimental)
+# Several machines
 
-> **Experimental.** Cluster mode is the newest and least used part of daleq. Its commands, the protocol between
-> machines and this page may change between releases. Everything else in daleq works on one machine without it.
+> Cluster mode is the newest part of daleq, still experimental and growing fast. Its commands, the protocol between
+> machines and this page may change between releases, outside the [versioning](versioning.md) promise, so every
+> machine of a cluster should run the same daleq release.
+> Everything else in daleq works on one machine without it.
 
 One queue can span several machines (a Mac, a Linux box, a Windows PC), connected over any network where they can
 reach each other: a LAN, Tailscale or WireGuard. One machine coordinates; every machine, the coordinator included,

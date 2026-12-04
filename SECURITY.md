@@ -81,7 +81,7 @@ that means, and what daleq does about it:
   `daleq_submit` and shows the command, until you choose to always allow the tool. If you want to see every job
   before it runs, keep `mcp__daleq__daleq_submit` on "ask" (or out of your allow list).
 - **The hook approves nothing new.** When the PreToolUse hook replaces a dev server command with its
-  `daleq submit` ([README](README.md#troubleshooting)), it tells Claude Code to run the replacement without a
+  `daleq submit` ([Troubleshooting](docs/troubleshooting.md)), it tells Claude Code to run the replacement without a
   prompt only where a prompt would not have come: a Bash allow rule in managed policy, your `settings.json` or the
   project's `.claude/settings.json` or `settings.local.json` covers that exact `daleq submit` line (with
   `allowManagedPermissionRulesOnly`, only managed rules count), or the session runs with bypassPermissions.
@@ -92,10 +92,10 @@ that means, and what daleq does about it:
   still checks its deny and ask rules against the replacement. This rests on Claude Code applying the hook's
   `updatedInput`; `DALEQ_HOOK=deny` makes the hook only ever turn commands away.
 - **The test guard is a guard rail, not a boundary.** With `[guard] tests = true` the same hook turns away edits
-  and shell commands that change the tests a branch started with ([README](README.md#test-guard)). It reads the
+  and shell commands that change the tests a branch started with ([Test guard](docs/test-guard.md)). It reads the
   tool call (the file path, the text of an Edit or Write, the command line) on this machine and keeps nothing. It
   judges what a call says, not what it does: a script, a program that writes files, or a command handed to daleq
-  gets past it, and the README lists what else does. What holds is the order of trust: a repository can switch
+  gets past it, and [docs/test-guard.md](docs/test-guard.md#what-it-does-not-catch) lists what else does. What holds is the order of trust: a repository can switch
   the guard on and never off, only `DALEQ_GUARD_TESTS=off` in the environment you start Claude Code with puts
   tests in scope, and the guard turns away the edits and commands that would set that switch. For a check that
   cannot be stepped around, run `scripts/check-test-integrity.sh` in CI. The guard comes before everything else
@@ -116,7 +116,7 @@ that means, and what daleq does about it:
   variables and tool paths (`TOOL_BIN = "{{main}}/.tools/…"`, which a command then names), but not those that
   change which code runs: `PATH` and the other program-lookup variables, `LD_*` and `DYLD_*`, shell, git and
   editor hooks (`BASH_ENV`, all `GIT_*`, `PAGER`, …), configuration directories (`HOME`, `XDG_CONFIG_HOME`, …),
-  and runtime options and load paths (`*_OPTIONS`, `*_OPTS`, `PYTHONPATH`, `DOTNET_STARTUP_HOOKS`, …; the README
+  and runtime options and load paths (`*_OPTIONS`, `*_OPTS`, `PYTHONPATH`, `DOTNET_STARTUP_HOOKS`, …; [docs/projects.md](docs/projects.md#project-settings)
   lists them all). Such a name stops the submit. `.daleq.local.toml`, read only from the main checkout and only
   while git does not track it, may set them: it is your file, as trusted as your shell profile, so anything that
   can write it (an agent with file access included) can change your jobs the same way. Submit names every

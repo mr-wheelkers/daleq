@@ -11,7 +11,7 @@ import (
 
 // The shell side of the test guard: commands that write to, move or delete a protected file. It reads a command the
 // way the rest of the hook does (scrub, segments), so it sees what is written, not what runs: a path held in a
-// variable, built by a program or named inside a script is out of its sight. The README lists what is not caught.
+// variable, built by a program or named inside a script is out of its sight. docs/test-guard.md lists what is not caught.
 
 // Which arguments of a command name the files it changes.
 const (
