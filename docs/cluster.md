@@ -52,6 +52,14 @@ daleq cluster backup-ca DIR                     # keep the CA key safe (needed t
   result with the outcome; the coordinator keeps a copy under the same log cap, so `logs`, `wait` and `status`
   work from any machine. A node that goes quiet past `lease_sec` loses its running jobs (`orphaned`), exactly as
   on one machine.
+- **A node cut off from its coordinator.** Its jobs already running keep running. It retries the sync with a
+  growing pause, from `poll_millis` up to a quarter of `lease_sec` while its lease may still be saved and up to
+  30s after it lapsed, logs `sync failed: …` in its `daemon.log` once (again when the error
+  changes, and every 10 minutes while it lasts), and `sync works again` when it is back. A node learns of jobs
+  only through syncs, so a job that can only run there (`--here`, `--node`, files only there) waits meanwhile,
+  even when submitted from that same machine: its client may still reach the coordinator while its daemon cannot
+  (on macOS, Local Network access is granted per program). Its `waiting` names the node, when it last synced and
+  that its daemon cannot reach the coordinator or is down; it starts once the node syncs again.
 
 **Windows nodes.** A Windows machine joins like any other (`daleq.exe cluster join …`). Jobs run under `cmd.exe` by
 default; `--shell powershell|pwsh|bash|sh|cmd` picks another and sends the job to a node that has it. Each command
