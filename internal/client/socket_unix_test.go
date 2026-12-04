@@ -70,3 +70,47 @@ func TestClientRefusesOpenFallbackSocketDir(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// When the per-user service serves this home, a call that finds no daemon starts it through the service (on
+// macOS, launchd: a daemon this process spawned would be the calling app's for Local Network access, and lose
+// the network when that app's process ends) rather than spawning one of its own.
+func TestAutoStartUsesTheService(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "dq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Setenv("DALEQ_SOCKET", filepath.Join(dir, "d.sock"))
+	p := store.Paths{Root: t.TempDir()}
+	var asked string
+	old := startService
+	t.Cleanup(func() { startService = old })
+	startService = func(root string) bool {
+		asked = root
+		l, err := net.Listen("unix", p.Socket())
+		if err != nil {
+			t.Error(err)
+			return false
+		}
+		t.Cleanup(func() { l.Close() })
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				buf := make([]byte, 4096)
+				_, _ = c.Read(buf)
+				_, _ = c.Write([]byte(`{"ok":true}` + "\n"))
+				c.Close()
+			}
+		}()
+		return true
+	}
+	if _, err := (Client{Paths: p, AutoStart: true}).Call(server.Request{Op: server.OpPing}); err != nil {
+		t.Fatal(err)
+	}
+	if asked != p.Root {
+		t.Fatalf("the service was asked for %q, want %q", asked, p.Root)
+	}
+}

@@ -39,6 +39,19 @@ func stopCmd(paths store.Paths, args []string, stdout io.Writer) (int, error) {
 // older daemon that does not say, from daemon.pid, but only while a daemon holds the daemon lock and only if that
 // process is older than the file it wrote.
 func stopDaemon(paths store.Paths, grace time.Duration) (int, error) {
+	return stopDaemonExcept(paths, grace, 0)
+}
+
+// handOver stops a daemon started on demand so that the service, whose process is servicePID, takes over; it
+// leaves the service's own daemon alone. On macOS this matters beyond tidiness: a daemon started from an app's
+// process (a terminal, a Claude Code session) is that app's for Local Network access, and loses the local network
+// (connect: no route to host) when that process ends. Started by launchd, it is nobody's but its own.
+func handOver(paths store.Paths, servicePID int) (int, error) {
+	return stopDaemonExcept(paths, 10*time.Second, servicePID)
+}
+
+// stopDaemonExcept is stopDaemon, but it stops nothing when the daemon is process except (0: no exception).
+func stopDaemonExcept(paths store.Paths, grace time.Duration, except int) (int, error) {
 	if !proc.LockHeld(paths.DaemonLock()) {
 		return 0, nil
 	}
@@ -51,6 +64,9 @@ func stopDaemon(paths store.Paths, grace time.Duration) (int, error) {
 		if pid, err = pidFromFile(paths); err != nil {
 			return 0, fmt.Errorf("a daemon holds %s but its pid is unknown (%v); stop it yourself", paths.DaemonLock(), err)
 		}
+	}
+	if except != 0 && pid == except {
+		return 0, nil
 	}
 	if pid == os.Getpid() {
 		return 0, fmt.Errorf("refusing to stop pid %d: that is this process", pid)
