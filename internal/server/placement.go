@@ -30,6 +30,7 @@ type nodeLoad struct {
 	id          string
 	info        NodeInfo
 	live        bool
+	lastSync    time.Time // when it last synced (zero for the coordinator's own node)
 	cpu, io     int
 	mem         int
 	cpuReserved bool
@@ -72,7 +73,7 @@ func (d *Daemon) nodesLocked() []*nodeLoad {
 			continue
 		}
 		n := d.nodes[id]
-		out = append(out, &nodeLoad{id: id, info: n.info, live: !n.lost})
+		out = append(out, &nodeLoad{id: id, info: n.info, live: !n.lost, lastSync: n.lastSync})
 	}
 	return out
 }
@@ -265,6 +266,26 @@ func (d *Daemon) unfit(nodes []*nodeLoad, r model.Request) (reason string, wait 
 	return "waiting for the machine its files are on (" + r.OriginHost + ") to run a node", true
 }
 
+// notReporting says why a job waits for a node whose lease lapsed. A node whose daemon cannot reach the coordinator
+// looks the same from here as one that is off: both are named, since the node's own machine may well still reach the
+// coordinator (a submit from there got through), which tells its user nothing about the daemon. A job pinned there
+// (--here, --node, files only there) waits until the node syncs again: the node learns of jobs only through syncs.
+func notReporting(n *nodeLoad, r model.Request, now time.Time) string {
+	why := n.id + " is not reporting"
+	if !n.lastSync.IsZero() {
+		since := n.lastSync.Local().Format("15:04")
+		if now.Sub(n.lastSync) >= 20*time.Hour {
+			since = n.lastSync.Local().Format("Jan 2 15:04")
+		}
+		why += fmt.Sprintf(" (no sync since %s, %s ago)", since, now.Sub(n.lastSync).Round(time.Minute))
+	}
+	why += ": its daemon cannot reach the coordinator, or is not running (\"sync failed\" lines in daemon.log on " + n.id + " say which)"
+	if r.Here || r.Node == n.id {
+		why += "; the job is pinned there and starts once it syncs again"
+	}
+	return why
+}
+
 // usageByNode sums what running jobs hold per node, and the locks (keyed per scope).
 func (d *Daemon) usageByNode(nodes []*nodeLoad) (map[string]*nodeLoad, map[string]*lockState) {
 	byID := map[string]*nodeLoad{}
@@ -342,7 +363,7 @@ func (d *Daemon) scheduleLocked() {
 		why := ""
 		for _, n := range candidates {
 			if !n.live {
-				why = n.id + " is not reporting"
+				why = notReporting(n, r, time.Now())
 				continue
 			}
 			w := min(max(r.Weight, 1), n.budget(d.Config.CPUBudget))
