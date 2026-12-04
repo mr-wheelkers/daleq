@@ -473,6 +473,9 @@ type NodeAgent struct {
 	Signal func(pid int)
 	Coord  Coordinator
 	Every  time.Duration
+	// MaxBackoff caps the wait between syncs while they fail: it starts at Every and doubles (0 = 30s). While the
+	// node's lease may still be saved, it stays under a quarter of it.
+	MaxBackoff time.Duration
 	// Wake, if set, returns a channel closed when the coordinator has news (in-process only).
 	Wake func() <-chan struct{}
 	Logf func(format string, args ...any)
@@ -503,7 +506,11 @@ type NodeAgent struct {
 	cancelReq     map[string]bool // jobs the coordinator cancelled: a start still under way keeps their cancel file
 
 	failingSince  time.Time
-	removed       bool // the coordinator refused this node's certificate: it was removed from the cluster
+	lease         time.Duration // the coordinator's lease_sec, from its last answer
+	failures      int           // syncs failed in a row
+	failKey       string        // the last failure logged, digits left out (ports, addresses)
+	failLogged    time.Time     // when a failure was last logged
+	removed       bool          // the coordinator refused this node's certificate: it was removed from the cluster
 	lastInventory time.Time
 	lastState     string
 
@@ -536,25 +543,16 @@ func (a *NodeAgent) Run(stop <-chan struct{}) {
 	if a.Logf == nil {
 		a.Logf = func(string, ...any) {}
 	}
-	failures := 0
 	for {
 		started := a.SyncOnce()
-		if a.failingSince.IsZero() {
-			failures = 0
-		} else {
-			failures++
-		}
-		if started || a.more { // tell the coordinator about launches, and ship pending output, right away
+		if a.failures == 0 && (started || a.more) { // tell the coordinator about launches, and ship pending output, right away
 			continue
 		}
 		var wake <-chan struct{}
 		if a.Wake != nil {
 			wake = a.Wake()
 		}
-		every := syncPause(a.Every, failures, SyncBackoffMax)
-		if a.removed {
-			every = time.Minute // a removed node only checks now and then whether it was let back in
-		}
+		every := a.wait()
 		select {
 		case <-stop:
 			return
@@ -564,21 +562,69 @@ func (a *NodeAgent) Run(stop <-chan struct{}) {
 	}
 }
 
-// SyncBackoffMax is the longest pause between syncs while they fail (the coordinator restarting, a network
-// down): short enough that a node is back well within its lease once the coordinator answers again.
-var SyncBackoffMax = 10 * time.Second
+// syncLogEvery is how often a sync that keeps failing the same way is logged again.
+const syncLogEvery = 10 * time.Minute
 
-// syncPause is the pause before the next sync after failures syncs in a row have failed: the poll interval
-// every, doubled for each failure after the first, up to max. A poll interval longer than max is kept.
-func syncPause(every time.Duration, failures int, max time.Duration) time.Duration {
-	d := every
-	for i := 1; i < failures && d < max; i++ {
-		d *= 2
+// wait is how long Run waits before the next sync: Every while syncs work, then doubling with each failure in a
+// row up to MaxBackoff, so a coordinator out of reach is not hammered (nor the log filled) twice a second. Until
+// the lease has lapsed the pause stays under a quarter of it: a short blip must not cost the running jobs.
+func (a *NodeAgent) wait() time.Duration {
+	if a.removed {
+		return time.Minute // a removed node only checks now and then whether it was let back in
 	}
-	if d > max && every <= max {
-		d = max
+	every := a.Every
+	if a.failures == 0 {
+		return every
 	}
-	return d
+	limit := a.MaxBackoff
+	if limit <= 0 {
+		limit = 30 * time.Second
+	}
+	lease := a.lease
+	if lease <= 0 {
+		lease = 30 * time.Second // lease_sec's default
+	}
+	if time.Since(a.failingSince) < lease {
+		limit = min(limit, lease/4)
+	}
+	if every <= 0 || every >= limit {
+		return max(every, limit)
+	}
+	for i := 1; i < a.failures && every < limit; i++ {
+		every *= 2
+	}
+	return min(every, limit)
+}
+
+// noteSyncFailure logs a failed sync: the first one, one that fails differently, and then every syncLogEvery.
+func (a *NodeAgent) noteSyncFailure(err error) {
+	a.failures++
+	key := strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' {
+			return -1
+		}
+		return r
+	}, err.Error())
+	now := time.Now()
+	switch {
+	case key != a.failKey:
+		a.Logf("node %s: sync failed: %v", a.Info.ID, err)
+	case now.Sub(a.failLogged) >= syncLogEvery:
+		a.Logf("node %s: sync failed: %v (still, after %d attempts since %s; retrying every %s)", a.Info.ID, err,
+			a.failures, a.failingSince.Local().Format("Jan 2 15:04:05"), a.wait())
+	default:
+		return
+	}
+	a.failKey, a.failLogged = key, now
+}
+
+// noteSyncWorks logs the first sync that works after failures.
+func (a *NodeAgent) noteSyncWorks() {
+	if a.failures > 0 && !a.failingSince.IsZero() {
+		a.Logf("node %s: sync works again, after %d failed attempts over %s", a.Info.ID, a.failures,
+			time.Since(a.failingSince).Round(time.Second))
+	}
+	a.failures, a.failKey, a.failLogged = 0, "", time.Time{}
 }
 
 // SyncOnce reports, syncs and acts on the answer; it says whether it started any job.
@@ -622,7 +668,7 @@ func (a *NodeAgent) SyncOnce() bool {
 			}
 			return false
 		}
-		a.Logf("node %s: sync failed: %v", a.Info.ID, err)
+		a.noteSyncFailure(err)
 		for _, r := range reports {
 			if r.Launch != nil {
 				a.pending = append(a.pending, r) // keep the launch news for the next try
@@ -630,6 +676,10 @@ func (a *NodeAgent) SyncOnce() bool {
 			delete(a.reported, r.ID)
 		}
 		return false
+	}
+	a.noteSyncWorks()
+	if res.LeaseSec > 0 {
+		a.lease = time.Duration(res.LeaseSec) * time.Second
 	}
 	a.failingSince = time.Time{}
 	a.removed = false
