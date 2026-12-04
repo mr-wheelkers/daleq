@@ -3,7 +3,7 @@
 # plugin lints and the build. The test suite runs locally (it is long and mostly exercises process trees, which
 # would burn CI minutes for little gain); the docs check is the one test run here, and it starts no process.
 # Released binaries carry GitHub build provenance attestations, which scripts/install-release.sh verifies with
-# `gh attestation verify`.
+# `gh attestation verify`. After a release it asks the docs site (mr-wheelkers.github.io) to rebuild.
 name: build
 
 on:
@@ -73,3 +73,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+
+      # The docs site (mr-wheelkers/mr-wheelkers.github.io) renders daleq's docs from its latest release; tell it to
+      # rebuild. This lives here, not in a `release: published` workflow, because a release created with the default
+      # token starts no other workflow. The default token cannot dispatch to another repository either, so this uses
+      # DOCS_SITE_DISPATCH_TOKEN: a fine-grained token with Contents: read and write on that repository only. Without
+      # it the step is skipped with a notice and the site picks up the release on its next scheduled build.
+      - name: Rebuild the docs site
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.DOCS_SITE_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice title=Docs site not rebuilt::DOCS_SITE_DISPATCH_TOKEN is not set; the docs site will pick up $GITHUB_REF_NAME on its next scheduled build."
+            exit 0
+          fi
+          gh api repos/mr-wheelkers/mr-wheelkers.github.io/dispatches -f event_type=release-published -f "client_payload[repository]=$GITHUB_REPOSITORY" -f "client_payload[tag]=$GITHUB_REF_NAME"
