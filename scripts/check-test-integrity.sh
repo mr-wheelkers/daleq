@@ -1,6 +1,6 @@
 #!/bin/sh
 # Fails when a branch changes tests that were already on its base branch, unless the change says tests were in
-# scope. This is the CI half of daleq's test guard (README, "Test guard"): the hook stops an agent while it works,
+# scope. This is the CI half of daleq's test guard (docs/test-guard.md): the hook stops an agent while it works,
 # and this catches what got past the hook, whoever made the change. It needs git and a POSIX shell, nothing of
 # daleq, so it can be copied into any repository.
 #

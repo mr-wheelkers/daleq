@@ -28,7 +28,7 @@ func poolsCmd(cl client.Client, args []string, stdout io.Writer) (int, error) {
 		return 0, printJSON(stdout, res.Pools)
 	}
 	if len(res.Pools) == 0 {
-		fmt.Fprintln(stdout, "no resource pools (plugins provide them; for your own devices see plugins.shell in the README)")
+		fmt.Fprintln(stdout, "no resource pools (plugins provide them; for your own devices see plugins.shell in docs/plugins.md)")
 		return 0, nil
 	}
 	names := make([]string, 0, len(res.Pools))

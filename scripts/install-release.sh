@@ -24,7 +24,7 @@ TAG="${1:-}"
 case "$(uname -s)" in
   Darwin) os=darwin ;;
   Linux) os=linux ;;
-  *) echo "daleq: no prebuilt binary for $(uname -s) from this script; on Windows download daleq_windows_<arch>.exe from https://github.com/$REPO/releases and put it on PATH (see the README for updating)" >&2; exit 1 ;;
+  *) echo "daleq: no prebuilt binary for $(uname -s) from this script; on Windows download daleq_windows_<arch>.exe from https://github.com/$REPO/releases and put it on PATH (see docs/install.md for updating)" >&2; exit 1 ;;
 esac
 case "$(uname -m)" in
   x86_64 | amd64) arch=amd64 ;;

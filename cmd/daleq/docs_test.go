@@ -1000,8 +1000,8 @@ func TestDocs(t *testing.T) {
 		}
 		c.links(p, string(data))
 	}
-	// The other way round: what the program has, the documents name. A new command is in the README or docs/, a new
-	// MCP tool in the README and in the skill, which is all an agent reads.
+	// The other way round: what the program has, the documents name. A new command or MCP tool is in the README or
+	// docs/ (the manual, which the docs site renders), and a new MCP tool in the skill too, which is all an agent reads.
 	text := func(match func(file string) bool) string {
 		var b strings.Builder
 		for _, d := range docs {
@@ -1019,7 +1019,7 @@ func TestDocs(t *testing.T) {
 		}
 	}
 	for tool := range c.f.tools {
-		for name, body := range map[string]string{"README.md": text(func(f string) bool { return f == "README.md" }), "the skill": skill} {
+		for name, body := range map[string]string{"README.md and docs/": manual, "the skill": skill} {
 			if !regexp.MustCompile(`\b` + tool + `\b`).MatchString(body) {
 				c.fails = append(c.fails, fmt.Sprintf("%s never names the MCP tool %s, which `daleq mcp` lists", name, tool))
 			}
@@ -1074,7 +1074,7 @@ func TestDocsCheckFindsMistakes(t *testing.T) {
 		"Its keys are `cmd`, `dir`, `fail_onn` and `kind`.",
 		"Every key is optional: `cpu_budget`, `io_slotz`, `retain_days`.",
 		"",
-		"[good](README.md#install) [bad anchor](README.md#no-such-heading) [bad file](nofile.md)",
+		"[good](README.md#quick-start) [good doc](docs/install.md#updating-on-windows) [bad anchor](README.md#no-such-heading) [bad file](nofile.md)",
 		"",
 		fence + "toml",
 		"[tasks.t]",

@@ -11,7 +11,7 @@ agents yet. If you try one, please say what happened in a
 ## The same for every agent
 
 1. **Install the binary** and put it on PATH: `scripts/install-release.sh` on macOS and Linux, or a download from
-   the [releases](https://github.com/mr-wheelkers/daleq/releases) ([Install](../README.md#install)). The plugin and
+   the [releases](https://github.com/mr-wheelkers/daleq/releases) ([Install](install.md)). The plugin and
    `/daleq-setup` are Claude Code's.
 2. **Register the MCP server.** The command is `daleq` with the one argument `mcp`. It needs no environment
    variables, and it starts the daemon when needed.
@@ -47,10 +47,10 @@ section where the instruction file has room. What it says about Claude Code's Ba
   through. Each section below says how close that agent's hooks are.
 - **The hook's rewrite.** For a plain dev server command the hook does not exit 2: it prints Claude Code's JSON
   answer (`hookSpecificOutput` with `updatedInput`, the command replaced by a `daleq submit`) and exits 0
-  ([README](../README.md#troubleshooting)). An agent that does not apply that answer runs the original command.
+  ([Troubleshooting](troubleshooting.md)). An agent that does not apply that answer runs the original command.
   So under another agent set `DALEQ_HOOK=deny`, as the examples below do: the hook then only ever turns commands
   away.
-- **The test guard** ([README](../README.md#test-guard)) reads Claude Code's file tools by name (`Edit`, `Write`,
+- **The test guard** ([Test guard](test-guard.md)) reads Claude Code's file tools by name (`Edit`, `Write`,
   `MultiEdit`, `NotebookEdit`, with `file_path`, `content`, `old_string` and `new_string`) and shell commands as
   above. Under an agent whose file tool has another name or other fields it sees the shell commands at most.
   `scripts/check-test-integrity.sh` in CI does not depend on the agent.
