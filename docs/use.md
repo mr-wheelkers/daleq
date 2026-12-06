@@ -52,7 +52,8 @@ Configuration lives in `config.json` in daleq's home. Every key is optional: `cp
 logs are pruned after this), `poll_millis`, `orphan_grace_sec`, `lease_sec` (30), `no_local_node`, `max_log_mb` (200 per
 job, keeping head and tail; `-1` = no cap), `lease_ttl_sec` (120), `lease_lapse_sec` (900), `lease_max_sec` (7200)
 (agent leases, [plugins.md](plugins.md)), `plugins` (per-plugin settings, [plugins.md](plugins.md)), `ready_hosts` (hosts besides this machine that ready
-probes may reach; none), `updates` (`"off"`: as a node, refuse the updates its coordinator offers; see
+probes may reach; none), `discovery` (`"off"`: do not ask or answer on the local network where a cluster's coordinator is; see
+[cluster.md](cluster.md)), `updates` (`"off"`: as a node, refuse the updates its coordinator offers; see
 [cluster.md](cluster.md)), and for a [cluster](cluster.md)'s coordinator `state_every_sec` (300)
 and `max_blob_mb` (4096, the largest blob a member may upload).
 

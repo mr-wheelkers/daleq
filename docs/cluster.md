@@ -62,6 +62,17 @@ daleq cluster backup-ca DIR                     # keep the CA key safe (needed t
   even when submitted from that same machine: its client may still reach the coordinator while its daemon cannot
   (on macOS, Local Network access is granted per program). Its `waiting` names the node, when it last synced and
   that its daemon cannot reach the coordinator or is down; it starts once the node syncs again.
+- **A coordinator whose address changed.** A node knows its coordinator by the cluster's certificate authority; an
+  address is only where it was last found. When no address it knows answers for two leases (a router gave the
+  coordinator's machine another IP, say), the node asks the local network "who coordinates the cluster with this
+  CA?" with a UDP broadcast on the cluster's port, every 30 s. The coordinator answers a question that names its
+  CA, and the node connects to where the answer came from. It goes on only if that machine proves itself with a
+  certificate of the cluster's CA, as on every connection, so a forged answer costs one failed connection. The node
+  then keeps the new address (`found the coordinator on the local network at …` in its `daemon.log`). Connections
+  still go one way only: nodes dial the coordinator, and nothing dials a node. A broadcast reaches one local
+  network, not a VPN or another subnet: there, give the coordinator a name that stays (`cluster init --advertise
+  NAME`). `"discovery": "off"` in `config.json` stops a coordinator from answering and a node from asking; a
+  coordinator that listens on this machine only (`--listen 127.0.0.1:…`) never answers.
 
 **Windows nodes.** A Windows machine joins like any other (`daleq.exe cluster join …`). Jobs run under `cmd.exe` by
 default; `--shell powershell|pwsh|bash|sh|cmd` picks another and sends the job to a node that has it. Each command
