@@ -39,6 +39,8 @@ import (
 const usage = `daleq — run long commands for agents without blocking them
 
   daleq submit [flags] -- CMD...    queue a command; prints its id (or waits with --wait)
+  daleq wait ID                     wait for a submitted job: exit 6 = still running, run it again. Use this, not a
+                                     loop over daleq status
   daleq run TASK [flags] [-- ARGS]  run a task of the project's .daleq.toml and wait for it (submit --wait --task;
                                      ARGS are appended to its command)
   daleq tasks [--json]              list the project's tasks
@@ -96,11 +98,16 @@ const usage = `daleq — run long commands for agents without blocking them
                           failure) and the test runner's summary line when it printed one (go, pytest, dotnet,
                           cargo, jest, vitest, gtest, ctest, mocha, rspec); the last lines too when it did not succeed
       --summary RE        with -q/-qq: the last run of output lines matching RE (RE2) instead of the built-in ones
-  daleq status [REF] [--json]       one job (REF = id, key, or a unique part of an id); without REF: list
+  daleq status [REF] [--json | --state]   one job (REF = id, key, or a unique part of an id), with the end of its
+                                     output; without REF: list. --state: only the state, one word (queued, running,
+                                     ready, succeeded, failed, timed_out, idle_killed, cancelled, orphaned), and the
+                                     exit code of daleq wait (0 succeeded … 6 still running)
   daleq list [--all] [--limit N] [--label TEXT] [--json]   labels show in full; --label: only those containing TEXT
                                      shows every active job and the --limit (default 10) newest finished ones, also
                                      with --json; --all: every job the daemon keeps (retain_days)
   daleq wait REF [--max-wait SEC] [--until-ready] [--json | -q | -qq] [--summary RE]
+                                     hands back when the job ends, or after --max-wait with exit 6; for a longer
+                                     job run it again
   daleq logs REF [--tail N | --offset N | --grep RE [-C N | -B N | -A N] [--offset N]] [--since WHEN]
                                      [--until WHEN] [--follow [--max-wait SEC]]
                                      --grep RE: only the matching lines, as "OFFSET: line". -C, -B, -A N: also N lines
@@ -752,6 +759,9 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 		} else {
 			fmt.Fprintf(stderr, "daleq: %s %s\n", v.ID, describeState(v))
 		}
+		if v.State.Active() {
+			fmt.Fprintf(stderr, "daleq: to wait for it: daleq wait %s (not a loop over daleq status)\n", v.ID)
+		}
 		if v.SourceChanged {
 			fmt.Fprintf(stderr, "daleq: %s\n", staleAttachNote(v.ID))
 		}
@@ -1032,16 +1042,25 @@ func waitCmd(cl client.Client, args []string, stdout, stderr io.Writer) (int, er
 func status(cl client.Client, args []string, stdout io.Writer) (int, error) {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "")
+	onlyState := fs.Bool("state", false, "")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return 64, err
 	}
 	if len(pos) == 0 {
+		if *onlyState {
+			return 64, usageError{"usage: daleq status REF --state"}
+		}
 		return list(cl, args, stdout)
 	}
 	res, err := cl.Call(server.Request{Op: server.OpStatus, Ref: pos[0]})
 	if err != nil {
 		return 4, err
+	}
+	if *onlyState {
+		// For scripts: the state and nothing of the job's output, in which a grep finds "running" or "failed" too.
+		fmt.Fprintln(stdout, res.Job.State)
+		return res.Job.State.ExitCode(), nil
 	}
 	if *asJSON {
 		return 0, printJSON(stdout, *res.Job)
@@ -1067,12 +1086,19 @@ func list(cl client.Client, args []string, stdout io.Writer) (int, error) {
 	if err != nil {
 		return 4, err
 	}
+	left := res.Total - len(res.Jobs) // finished jobs older than the ones listed
 	if *label != "" {
 		want := strings.ToLower(*label)
 		var kept []model.View
+		left = 0
 		for _, v := range res.Jobs {
-			if strings.Contains(strings.ToLower(v.Request.Label), want) && (*all || len(kept) < *limit || v.State.Active()) {
+			if !strings.Contains(strings.ToLower(v.Request.Label), want) {
+				continue
+			}
+			if *all || len(kept) < *limit || v.State.Active() {
 				kept = append(kept, v)
+			} else {
+				left++
 			}
 		}
 		res.Jobs = kept
@@ -1089,6 +1115,14 @@ func list(cl client.Client, args []string, stdout io.Writer) (int, error) {
 			what = "[" + v.Request.Label + "] " + short(v.Request.Cmd, 40)
 		}
 		fmt.Fprintf(stdout, "%s  %-30s  %s\n", v.ID, describeState(v), what)
+	}
+	if left > 0 && !*all {
+		// Said aloud: a job that is not listed is not a job that is gone, and a grep of this list cannot tell.
+		jobs := "jobs"
+		if left == 1 {
+			jobs = "job"
+		}
+		fmt.Fprintf(stdout, "(%d older finished %s not shown: daleq list --all, or daleq status ID for one job)\n", left, jobs)
 	}
 	return 0, nil
 }

@@ -391,6 +391,7 @@ var (
 	foreverPs  = regexp.MustCompile(`(?i)(^|[\s;{}])(while\s*\(\s*\$true\s*\)|for\s*\(\s*;\s*;\s*\))`)
 	doneRe     = regexp.MustCompile(`^done(\s|$)`)
 	daleqRe    = regexp.MustCompile(`(?i)^daleq(\.exe)?(\s|$)`)
+	daleqAsk   = regexp.MustCompile(`(?i)(^|[\s;|&(){}!])daleq(\.exe)?\s+(status|list|ls|logs)(\s|$|[;|&)])`)
 	maxNesting = 4
 )
 
@@ -429,7 +430,7 @@ func check(cmd string, l lang, depth int) string {
 			if l == sh {
 				for _, reads := range loops {
 					if !reads {
-						return "is a polling loop"
+						return pollingLoop(code)
 					}
 				}
 			}
@@ -451,9 +452,21 @@ func check(cmd string, l lang, depth int) string {
 		}
 	}
 	if l == pwsh && anyLoop && anySleep {
-		return "is a polling loop"
+		return pollingLoop(code)
 	}
 	return ""
+}
+
+// pollsDaleq is why a loop that asks daleq about a job between sleeps is turned away. It has an answer of its own:
+// such a loop is a wait, which daleq has, and often one that never ends (`daleq status ID | grep running` also
+// finds "running 11 tests" in the job's output, and a finished job leaves the short list).
+const pollsDaleq = "polls daleq in a loop"
+
+func pollingLoop(code string) string {
+	if daleqAsk.MatchString(code) {
+		return pollsDaleq
+	}
+	return "is a polling loop"
 }
 
 // Check returns why a Bash command should go through daleq, or "".
@@ -528,6 +541,16 @@ func PreToolUse(in io.Reader, stdout, stderr io.Writer) int {
 
 // Message is what the agent reads when a command is turned away.
 func Message(why, tool string) string {
+	if why == pollsDaleq {
+		return "Blocked by the daleq hook: this command " + why + ". Wait for the job with `daleq wait ID` instead " +
+			"(or the daleq_wait MCP tool, ≤120s per call): it hands back when the job ends, and its exit code is the " +
+			"outcome (0 succeeded, 1 failed, 3 timed out, 5 cancelled, 6 still running: run it again). In the " +
+			"foreground give it a " + tool + " timeout of 600000 ms, or add `--max-wait 110`. A loop over `daleq status` " +
+			"or `daleq list` can run for ever: status prints the end of the job's output, where a grep finds " +
+			"\"running\" or \"failed\" too, and the list leaves out older finished jobs. For the state alone: " +
+			"`daleq status ID --state`. If this really must run directly, append `# daleq:allow`. " +
+			"The user can turn this hook off with DALEQ_HOOK=off.\n"
+	}
 	s := fmt.Sprintf("Blocked by the daleq hook: this command %s. Submit it to daleq instead, which runs it under "+
 		"watchdogs and never blocks you: the daleq_submit MCP tool (then daleq_wait, ≤120s per call), or "+
 		"`daleq submit --wait -- <cmd>` in the foreground with a %s timeout of 600000 ms (it hands back after 9 min "+

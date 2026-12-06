@@ -852,6 +852,13 @@ func (d *Daemon) List(limit int, all bool) []model.View {
 	return out
 }
 
+// Count is how many jobs the daemon keeps, finished ones included.
+func (d *Daemon) Count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.jobs)
+}
+
 // Cancel stops a job: a queued one at once, a running one through its supervisor.
 func (d *Daemon) Cancel(ref string) (model.View, error) {
 	d.mu.Lock()

@@ -213,6 +213,7 @@ submit prints a note naming exported variables the job won't get. `--ok-exit 77`
 daleq submit --wait -q -- npm test       # foreground; hands back after 9 min max; -q = state + last lines
 daleq submit --wait -qq -- make build    # -qq: the state line (+ the test summary, e.g. "total: 12") on success, the last lines on failure; --summary RE for your own
 daleq wait ID                            # exit 6 = still running: run it again
+daleq status ID --state                  # one word (running, succeeded, failed, …), exit code as wait
 daleq logs ID --tail 100                 # --grep RE -C 3: matches with context; --since 2m: the last 2 minutes
 daleq cancel ID
 ```
@@ -226,3 +227,8 @@ calls use a shorter timeout (a command that outlives it is moved to the backgrou
 `--max-wait 110`, or `DALEQ_MAX_WAIT=110` in the environment. Exit codes: 0 succeeded, 1 failed, 3 timed out /
 idle-killed, 4 orphaned or daemon unreachable, 5 cancelled, 6 still running (`daleq wait ID` again). A wait
 rides out a daemon restart (an update): it reconnects for 30 s before giving up.
+
+Never wait with a loop of your own (`until daleq status ID | grep …; do sleep 20; done`): `daleq status ID` also
+prints the end of the job's output, where a grep finds "running" or "failed", and `daleq list` leaves out older
+finished jobs, so such a loop can run for ever. `daleq wait ID` is the wait. A subagent that submits a job and
+cannot wait for it hands the job id back to its parent instead.
