@@ -62,6 +62,9 @@ daleq cluster backup-ca DIR                     # keep the CA key safe (needed t
   even when submitted from that same machine: its client may still reach the coordinator while its daemon cannot
   (on macOS, Local Network access is granted per program). Its `waiting` names the node, when it last synced and
   that its daemon cannot reach the coordinator or is down; it starts once the node syncs again.
+- **A job for a node that is not there.** `--node NODE` (or `--here`) while that node is not reporting waits until
+  it syncs again; submit warns at once and the job's state says why. With `--if-node-up` the job fails at once
+  instead.
 - **A coordinator whose address changed.** A node knows its coordinator by the cluster's certificate authority; an
   address is only where it was last found. When no address it knows answers for two leases (a router gave the
   coordinator's machine another IP, say), the node asks the local network "who coordinates the cluster with this
