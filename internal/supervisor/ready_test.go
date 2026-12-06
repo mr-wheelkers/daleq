@@ -202,16 +202,27 @@ func TestNeverReadyJobIsStillIdleKilled(t *testing.T) {
 func TestReadyCmdAttemptEndsWithItsContext(t *testing.T) {
 	cwd := t.TempDir()
 	c := cmdProbe(Spec{Shell: testShell, Cwd: cwd, ReadyCmd: "echo $$ > pid; exec sleep 60"})
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	began := time.Now()
-	err := c.Try(ctx)
-	if err == nil || !strings.Contains(err.Error(), "still running") || time.Since(began) > 3*time.Second {
-		t.Fatalf("%v after %s", err, time.Since(began))
-	}
-	raw, _ := os.ReadFile(filepath.Join(cwd, "pid"))
-	if pid, _ := strconv.Atoi(strings.TrimSpace(string(raw))); pid <= 0 || running(pid) {
-		t.Fatalf("the attempt's process %q is still there", raw)
+	// The deadline must come after the shell has written its pid, and how long a shell takes to start is not known:
+	// Git for Windows' sh has taken over a second on a busy machine. So an attempt that ended before the pid was
+	// written says nothing and is repeated with twice the time.
+	for limit := 300 * time.Millisecond; ; limit *= 2 {
+		_ = os.Remove(filepath.Join(cwd, "pid"))
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		began := time.Now()
+		err := c.Try(ctx)
+		cancel()
+		if err == nil || !strings.Contains(err.Error(), "still running") || time.Since(began) > limit+3*time.Second {
+			t.Fatalf("%v after %s (limit %s)", err, time.Since(began), limit)
+		}
+		raw, _ := os.ReadFile(filepath.Join(cwd, "pid"))
+		pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if pid <= 0 && limit < 10*time.Second {
+			continue
+		}
+		if pid <= 0 || running(pid) {
+			t.Fatalf("the attempt's process %q is still there (limit %s)", raw, limit)
+		}
+		break
 	}
 	if err := cmdProbe(Spec{Shell: testShell, Cwd: cwd, ReadyCmd: "exit 3"}).Try(context.Background()); err == nil || err.Error() != "exit 3" {
 		t.Fatalf("%v", err)

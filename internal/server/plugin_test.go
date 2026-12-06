@@ -159,10 +159,22 @@ func TestSlotsLimitConcurrency(t *testing.T) {
 	d := newDaemon(t, Config{CPUBudget: 8})
 	var ids []string
 	for i := 0; i < 3; i++ {
-		v, _ := d.Submit(pluginReq(t, `{"mode":"pass","sleep":"0.5"}`))
+		v, _ := d.Submit(pluginReq(t, `{"mode":"pass","sleep":"1.5"}`))
 		ids = append(ids, v.ID)
 	}
-	time.Sleep(200 * time.Millisecond)
+	// Once the pool's two slots are taken, the third job waits. Not a fixed pause: on a busy machine the first
+	// jobs may take longer than one to start, or have ended before it is over.
+	for n := 0; ; n++ {
+		a, _ := d.Status(ids[0])
+		b, _ := d.Status(ids[1])
+		if a.State == model.Running && b.State == model.Running {
+			break
+		}
+		if n == 400 || a.State.Terminal() || b.State.Terminal() {
+			t.Fatalf("the first two jobs should run together: %s, %s", a.State, b.State)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	if s, _ := d.Status(ids[2]); s.State != model.Queued {
 		t.Fatalf("third job should wait for a slot: %s", s.State)
 	}
