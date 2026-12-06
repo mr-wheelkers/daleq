@@ -125,10 +125,12 @@ type Request struct {
 	After   []string `json:"after,omitempty"`
 
 	// Placement (PLAN phase 4). Plugins add their own in Prepare (iOS: darwin + ios-sim).
-	OS       string   `json:"os,omitempty"`        // e.g. darwin, linux, windows
-	Arch     string   `json:"arch,omitempty"`      // e.g. arm64, amd64
-	Tags     []string `json:"tags,omitempty"`      // node tags it needs (from the node's config)
-	Node     string   `json:"node,omitempty"`      // run only on this node
+	OS   string   `json:"os,omitempty"`   // e.g. darwin, linux, windows
+	Arch string   `json:"arch,omitempty"` // e.g. arm64, amd64
+	Tags []string `json:"tags,omitempty"` // node tags it needs (from the node's config)
+	Node string   `json:"node,omitempty"` // run only on this node
+	// IfNodeUp fails the job at once when every node that could run it is not reporting, instead of waiting.
+	IfNodeUp bool     `json:"if_node_up,omitempty"`
 	Needs    []string `json:"needs,omitempty"`     // capabilities, e.g. "go>=1.23", "xcode"
 	MemoryMB int      `json:"memory_mb,omitempty"` // memory it needs; nodes are not overbooked
 	Shell    string   `json:"shell,omitempty"`     // "" (sh, cmd.exe on Windows), sh, bash, cmd, powershell, pwsh
