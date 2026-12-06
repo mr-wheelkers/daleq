@@ -75,6 +75,7 @@ type Response struct {
 	Code    string          `json:"code,omitempty"` // with Error: not_found, bad_request or internal
 	Job     *model.View     `json:"job,omitempty"`
 	Jobs    []model.View    `json:"jobs,omitempty"`
+	Total   int             `json:"total,omitempty"` // list: every job the daemon keeps, of which Jobs may be a part
 	Logs    *LogChunk       `json:"logs,omitempty"`
 	Grep    *GrepChunk      `json:"grep,omitempty"`
 	Pruned  []string        `json:"pruned,omitempty"`
@@ -155,6 +156,7 @@ func (d *Daemon) Handle(req Request) Response {
 			limit = 10
 		}
 		res.Jobs = d.List(limit, req.All)
+		res.Total = d.Count()
 		return res
 	case OpLogs:
 		opt := LogOptions{Since: req.Since, Until: req.Until, Before: req.CtxBefore, After: req.CtxAfter}

@@ -155,7 +155,7 @@ func TestReadyOnFirstStopsTheProbes(t *testing.T) {
 func TestNeverReadyProbeDoesNotOutliveTheJob(t *testing.T) {
 	cwd := t.TempDir()
 	st, log, d := run(t, Spec{Shell: testShell, Cmd: "sleep 0.8; echo done", Cwd: cwd, ReadyTCP: closedPort(t),
-		ReadyCmd: "echo $$ > probe.pid; sleep 60 & echo $! > child.pid; wait"}, nil)
+		ReadyCmd: selfPid + " > probe.pid; sleep 60 & " + lastPid + " > child.pid; wait"}, nil)
 	if st.State != model.Succeeded || st.ReadyAt != nil || st.ReadyBy != "" {
 		t.Fatalf("%+v", st)
 	}
@@ -201,7 +201,7 @@ func TestNeverReadyJobIsStillIdleKilled(t *testing.T) {
 
 func TestReadyCmdAttemptEndsWithItsContext(t *testing.T) {
 	cwd := t.TempDir()
-	c := cmdProbe(Spec{Shell: testShell, Cwd: cwd, ReadyCmd: "echo $$ > pid; exec sleep 60"})
+	c := cmdProbe(Spec{Shell: testShell, Cwd: cwd, ReadyCmd: selfPid + " > pid; " + execSleep})
 	// The deadline must come after the shell has written its pid, and how long a shell takes to start is not known:
 	// Git for Windows' sh has taken over a second on a busy machine. So an attempt that ended before the pid was
 	// written says nothing and is repeated with twice the time.

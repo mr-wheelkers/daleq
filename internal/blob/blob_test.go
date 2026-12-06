@@ -19,6 +19,7 @@ func TestPutOpenGC(t *testing.T) {
 		t.Fatalf("mismatch: %v", err)
 	}
 	other, _, _ := s.Put(strings.NewReader("other"), "")
+	time.Sleep(50 * time.Millisecond) // a file's time is as coarse as the system's clock tick: let "now" get past it
 	if got := s.GC(map[string]bool{sha: true}, time.Hour); got != 0 {
 		t.Fatalf("young blobs collected: %d", got)
 	}

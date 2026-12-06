@@ -18,9 +18,10 @@ daleq submit [flags] -- CMD...      # prints the id; --wait / --until-ready to b
     --timeout SEC  --idle-timeout SEC  --fail-on RE  --ready-on RE
     --ready-http URL  --ready-tcp HOST:PORT  --ready-cmd CMD    # ready probes, polled; with --ready-on: whichever passes first
     --lock NAME[:shared]  --resource POOL[:N]  --env K=V  --cwd DIR  --label TEXT  --max-wait SEC  --json
-daleq status [REF] [--json]          # REF = id, key, or a unique part of an id
-daleq list [--all] [--limit N] [--label TEXT]   # --label: jobs whose label contains TEXT
-daleq wait REF [--max-wait SEC] [--until-ready] [-q]
+daleq status [REF] [--json]          # REF = id, key, or a unique part of an id; shows the end of the output too
+daleq status REF --state             # only the state, one word; exit code as daleq wait (0 succeeded … 6 still running)
+daleq list [--all] [--limit N] [--label TEXT]   # active jobs and the 10 newest finished; says how many it leaves out
+daleq wait REF [--max-wait SEC] [--until-ready] [-q]   # the way to wait; exit 6 = still running: run it again
 daleq logs REF [--tail N | --offset N] [--follow]   # --grep RE: only matching lines, as OFFSET: line
     --grep RE -C N                   # with N lines around each match; --since 2m --until 12:05: by time
 daleq cancel REF
