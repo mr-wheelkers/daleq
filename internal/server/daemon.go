@@ -67,6 +67,10 @@ type Config struct {
 	// Updates: "off" makes this machine, as a node, refuse the updates its cluster's coordinator offers
 	// (daleq cluster update). Default: it installs them. Nothing updates unless the user asked on the coordinator.
 	Updates string `json:"updates,omitempty"`
+	// Discovery: "off" keeps a cluster's coordinator from answering, and a node from asking, "where is this
+	// cluster's coordinator?" on the local network. Default: a coordinator answers, and a node that lost its
+	// coordinator asks.
+	Discovery string `json:"discovery,omitempty"`
 }
 
 func (c Config) withDefaults() Config {

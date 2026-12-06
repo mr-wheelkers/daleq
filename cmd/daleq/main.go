@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -441,6 +442,14 @@ func serveCoordinator(paths store.Paths, cfg server.Config, ccfg cluster.Config,
 			return false, 4, fmt.Errorf("cluster listener %s: %w", ccfg.Listen, err)
 		}
 		d.Logf("coordinating cluster on %s (advertised as %s)", ccfg.Listen, ccfg.Coordinator)
+		if cfg.Discovery != "off" {
+			// Nodes find this coordinator again by the cluster's CA when its address changes (cluster/discover.go).
+			found := make(chan struct{})
+			defer close(found)
+			if err := cluster.ServeDiscovery(ccfg.Listen, ccfg.CAFingerprint, ccfg.NodeID, server.Version, found, d.Logf); err != nil {
+				d.Logf("discovery: not answering on the local network: %v", err)
+			}
+		}
 	}
 	_ = store.WriteFileAtomic(paths.PIDFile(), []byte(strconv.Itoa(os.Getpid())+"\n"))
 	d.Start()
@@ -1496,6 +1505,7 @@ func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <
 		}
 	}
 	var lastSearch time.Time
+	askedInVain := false
 	agent.OnSyncFailing = func(since time.Duration) {
 		if since < 2*time.Duration(cfg.LeaseSec)*time.Second || time.Since(lastSearch) < 30*time.Second {
 			return
@@ -1518,6 +1528,29 @@ func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <
 				agent.Retarget()
 				return
 			}
+		}
+		// No address it knows answers: the coordinator's machine may have another one now. Ask the local network
+		// who coordinates this cluster. Whoever answers must still prove itself with the cluster's certificate.
+		if cfg.Discovery == "off" {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		found := cluster.Discover(ctx, ccfg.CAFingerprint, cluster.Port(remote.Addr()), 2*time.Second)
+		cancel()
+		if len(found) == 0 && !askedInVain {
+			askedInVain = true // once per daemon: this repeats every 30 s while the coordinator is away
+			logf("node %s: no address it knows reaches the coordinator, and nobody on the local network answered for this cluster", ccfg.NodeID)
+		}
+		for _, addr := range found {
+			probe := client.Client{Paths: paths, Remote: client.NewRemote(addr, tlsCfg)}
+			if _, err := probe.Call(server.Request{Op: server.OpPing}); err != nil {
+				logf("node %s: %s says it coordinates this cluster but did not prove it: %v", ccfg.NodeID, addr, err)
+				continue
+			}
+			logf("node %s: found the coordinator on the local network at %s (it was at %s)", ccfg.NodeID, addr, remote.Addr())
+			follow(addr)
+			agent.Retarget()
+			return
 		}
 	}
 	agent.OnPromote = func(p server.Promote) error {

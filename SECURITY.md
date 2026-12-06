@@ -42,6 +42,12 @@ To check by hand: `gh attestation verify <file> --repo mr-wheelkers/daleq`.
 The machines of a cluster are one trust domain. Join only machines, and users on them, that you would let run
 commands as you on every other member.
 
+**Finding the coordinator.** A coordinator answers one question on the local network, by UDP on the cluster's port:
+"who coordinates the cluster with this CA fingerprint?". It answers only a question that names its own CA, with its
+port, node id and version, to the sender. That tells someone who already knows the fingerprint that the coordinator
+is there, and nothing else. A node that asks trusts no answer: it connects over TLS and continues only with a
+machine that holds a certificate of the cluster's CA. `"discovery": "off"` in `config.json` turns both off.
+
 **Updates.** `daleq cluster update` makes the coordinator tell nodes to install a release, which is no more than
 the coordinator can do anyway: it already runs commands on every node. The coordinator downloads the release's
 binaries, checks them against the release's `SHA256SUMS` and, where `gh` is signed in, against their build
