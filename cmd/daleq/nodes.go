@@ -59,7 +59,7 @@ func nodesCmd(cl client.Client, args []string, stdout io.Writer) (int, error) {
 		if n.Lost {
 			state = "LOST (lease expired " + time.Since(n.LastSync).Round(time.Second).String() + " ago)"
 		}
-		fmt.Fprintf(stdout, "%-20s %s/%s  cpu %d  running %d  %s\n", n.ID, n.OS, n.Arch, n.CPUBudget, n.Running, state)
+		fmt.Fprintf(stdout, "%-20s %s/%s  daleq %s  cpu %d  running %d  %s\n", n.ID, n.OS, n.Arch, n.Version, n.CPUBudget, n.Running, state)
 		if len(n.Caps) > 0 {
 			fmt.Fprintf(stdout, "%-20s has %s\n", "", strings.Join(capability.Sorted(n.Caps), ", "))
 		}

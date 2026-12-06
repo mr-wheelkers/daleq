@@ -111,6 +111,8 @@ type SyncRequest struct {
 	// Running lists the jobs this node runs, from its own job directories: a coordinator that has just taken
 	// over (or rebuilt its state) adopts them.
 	Running []RunningJob `json:"running,omitempty"`
+	// Update is the node's news about the last update order it got (update.go).
+	Update *UpdateReport `json:"update,omitempty"`
 }
 
 // RunningJob is a job a node runs, as it knows it.
@@ -163,6 +165,8 @@ type SyncResponse struct {
 	// Inventory asks the node to list the jobs it runs (SyncRequest.Running) in its next sync: it is new to
 	// this coordinator or came back after its lease lapsed.
 	Inventory bool `json:"inventory,omitempty"`
+	// Update tells the node to install a release (the user agreed to it on the coordinator: update.go).
+	Update *UpdateOrder `json:"update,omitempty"`
 }
 
 // NodeView is a node as `daleq nodes` shows it.
@@ -171,12 +175,15 @@ type NodeView struct {
 	LastSync time.Time `json:"last_sync"`
 	Running  int       `json:"running"`
 	Lost     bool      `json:"lost,omitempty"` // its lease lapsed
+	// Update is the node's last news about an update order.
+	Update *UpdateReport `json:"update,omitempty"`
 }
 
 type nodeState struct {
 	info     NodeInfo
 	lastSync time.Time
 	lost     bool
+	update   *UpdateReport
 }
 
 // LocalNodeID names this machine's node.
@@ -222,6 +229,9 @@ func (d *Daemon) Sync(req SyncRequest) SyncResponse {
 	}
 	// Leases run on the wall clock: they measure whether a node is still there, not scheduling time.
 	n.info, n.lastSync, n.lost = req.Node, time.Now(), false
+	if req.Update != nil {
+		n.update = req.Update
+	}
 	if req.Node.Pools != nil {
 		d.syncNodePoolsLocked(id, req.Node.Pools)
 	}
@@ -256,6 +266,7 @@ func (d *Daemon) Sync(req SyncRequest) SyncResponse {
 	if d.move != nil && d.move.target == id && d.move.blob != "" {
 		res.Promote = &Promote{Blob: d.move.blob, Advertise: d.move.advertise}
 	}
+	res.Update = d.updateForLocked(req.Node)
 	res.Cancel = append(res.Cancel, stop...)
 	res.Inventory = back && len(req.Running) == 0
 	for jid, o := range d.starts {
@@ -418,7 +429,7 @@ func (d *Daemon) Nodes() []NodeView {
 	defer d.mu.Unlock()
 	var out []NodeView
 	for id, n := range d.nodes {
-		v := NodeView{NodeInfo: n.info, LastSync: n.lastSync, Lost: n.lost}
+		v := NodeView{NodeInfo: n.info, LastSync: n.lastSync, Lost: n.lost, Update: n.update}
 		for _, j := range d.jobs {
 			if j.Node == id && j.State.Active() && j.State != model.Queued {
 				v.Running++
@@ -493,6 +504,10 @@ type NodeAgent struct {
 	OnState       func(sha string)
 	OnPeers       func(addrs []string)
 	OnSyncFailing func(since time.Duration)
+	// Update is handed an update order from the coordinator (a node on a machine of its own; nil: orders are
+	// ignored), and UpdateReport gives the news about the last one for the next sync.
+	Update       func(o UpdateOrder)
+	UpdateReport func() *UpdateReport
 	// Promoted is closed when this node became the coordinator.
 	Promoted chan struct{}
 	// Awake holds this machine awake while the node runs jobs that count (nil = never: the coordinator's own node,
@@ -645,6 +660,9 @@ func (a *NodeAgent) SyncOnce() bool {
 	reports := append(a.pending, a.observe()...)
 	a.pending = nil
 	req := SyncRequest{Node: a.Info, Reports: reports}
+	if a.UpdateReport != nil {
+		req.Update = a.UpdateReport()
+	}
 	if time.Since(a.lastInventory) > 30*time.Second {
 		a.lastInventory = time.Now()
 		req.Running = a.inventory()
@@ -715,6 +733,9 @@ func (a *NodeAgent) SyncOnce() bool {
 	}
 	if len(res.Peers) > 0 && a.OnPeers != nil {
 		a.OnPeers(res.Peers)
+	}
+	if res.Update != nil && a.Update != nil {
+		a.Update(*res.Update)
 	}
 	a.held = res.Held
 	a.keepAwake()

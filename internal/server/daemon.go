@@ -64,6 +64,9 @@ type Config struct {
 	// ReadyHosts are the hosts besides this machine that jobs' ready_http and ready_tcp probes may reach ("*" = any).
 	// Default none: a job description must not make daleq probe the network.
 	ReadyHosts []string `json:"ready_hosts,omitempty"`
+	// Updates: "off" makes this machine, as a node, refuse the updates its cluster's coordinator offers
+	// (daleq cluster update). Default: it installs them. Nothing updates unless the user asked on the coordinator.
+	Updates string `json:"updates,omitempty"`
 }
 
 func (c Config) withDefaults() Config {
@@ -139,6 +142,7 @@ type Daemon struct {
 	leaseWaits  map[string]int    // pool key → agent leases waiting for a slot of it (demand for group-limited pools)
 	waiting     map[string]string // queued job → why it has not started (from the last scheduling pass)
 	move        *moveState        // handing the coordinator role to another node
+	update      *UpdateOffer      // the update nodes are offered (daleq cluster update), or nil
 	stateBlob   string            // the latest state snapshot (for nodes to keep)
 	stateAt     time.Time
 	peerAddrs   map[string]string           // node → the address its calls come from

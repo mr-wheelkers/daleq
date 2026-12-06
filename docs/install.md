@@ -63,9 +63,33 @@ What `scripts/install-release.sh` checks before it installs:
 
 On Windows, check a download the same way: `gh attestation verify daleq_windows_amd64.exe --repo mr-wheelkers/daleq`.
 
+## Updating
+
+`daleq update` installs the newest release on this machine (`daleq update v1.2.3` for a certain one):
+
+```bash
+daleq update --dry-run    # only says what it would do: daleq 1.0.0 -> 1.1.0
+daleq update              # asks, then downloads, checks and installs
+```
+
+It downloads the binary for this machine from the release, makes the checks `scripts/install-release.sh` makes
+(the checksum in `SHA256SUMS` always, the build provenance when `gh` is signed in), runs the new binary once to see
+that it starts and is that version, and only then puts it in the place of the one that runs. The daemon is restarted
+on it; running jobs keep going under their supervisors. Restart Claude Code afterwards, so that its MCP server runs
+the new binary too.
+
+- **Nothing updates by itself.** daleq never looks for releases. An update happens when you run this command, and
+  it asks before it changes anything. Without a terminal there is nobody to ask, so it refuses unless you pass
+  `--yes`: an agent has to show you that flag in a command you allow.
+- **It replaces the file it runs from.** If daleq cannot write there (a system folder, a package manager's
+  folder), it says so and changes nothing: update it the way it was installed.
+- **On Windows** the running `daleq.exe` cannot be overwritten, so it is renamed to `daleq.old-TIME.exe` beside the
+  new one. The next update deletes it, once no job from before runs it.
+- A cluster is updated from its coordinator with `daleq cluster update` ([cluster.md](cluster.md)).
+
 ## Updating on Windows
 
-A running `daleq.exe` cannot be overwritten, and the daemon, Claude Code's MCP server
+`daleq update` does this for you. By hand: a running `daleq.exe` cannot be overwritten, and the daemon, Claude Code's MCP server
 (`daleq mcp`) and each running job's supervisor all run it. Windows does let you rename it, so:
 
 1. Rename the old one: `ren daleq.exe daleq.old.exe` in its folder.

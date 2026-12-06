@@ -78,6 +78,31 @@ A node checks a snapshot before git sees it: the commit must be a full hex id, a
 `ssh`, `git` or `file` URL, an scp-like `host:path` or an absolute path; its git may only use those transports
 (`GIT_ALLOW_PROTOCOL`), so remote helpers such as `ext::` are refused.
 
+**Updating the cluster.** `daleq cluster update` (on the coordinator) installs the newest release on every machine;
+`daleq cluster update v1.2.3` a certain one, `--node NODE` (repeatable) only the machines named, `--dry-run` only
+the plan. It prints what each machine runs and would run, and asks before anything changes; without a terminal it
+needs `--yes`.
+
+```
+mac                  darwin/arm64    1.0.0 -> 1.1.0
+fedora               linux/amd64     1.0.0 -> 1.1.0
+pc                   windows/amd64   1.0.0 -> 1.1.0   (this machine, last)
+Update 3 machines to daleq 1.1.0? Each downloads its binary from https://github.com/mr-wheelkers/daleq/releases. [y/N]
+```
+
+The coordinator first downloads the binary for every platform a node has and checks it (its checksum in the
+release's `SHA256SUMS`, and its build provenance when `gh` is signed in there). Each node is then told, with its next
+sync, the release and the checksum of its binary. It downloads that binary from the release itself, refuses one
+with another checksum, and installs it as `daleq update` does ([install.md](install.md#updating)): the daemon
+restarts on the new binary and running jobs keep going. The command prints one line per node as it comes back with
+the new version, or says why it did not, and exits 1 if a machine was not updated. The coordinator updates itself
+last: an older node can talk to a newer coordinator, but a daemon refuses requests from a newer one.
+
+Nothing in a cluster updates by itself: nodes are told to update only while this command runs, and only the nodes
+it names. A node that is offline then stays as it is; run the command again when it is back. A machine can refuse
+with `"updates": "off"` in its `config.json`; the command then says that it refused. `daleq cluster status` shows
+the version every machine runs.
+
 **Moving the coordinator.** `daleq cluster move-coordinator NODE` (on the coordinator) hands the role to another
 machine while jobs keep running: the new coordinator takes the whole state, every node follows it, and the old
 coordinator becomes one of its nodes. If the coordinator is gone for good, run `daleq cluster move-coordinator NODE

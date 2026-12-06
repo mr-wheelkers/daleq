@@ -162,6 +162,11 @@ const usage = `daleq — run long commands for agents without blocking them
                                      waits for a running daemon to exit instead of failing
   daleq stop                         stop the daemon (after an update; the next call starts one on the new
                                      binary). Running jobs keep going under their supervisors
+  daleq update [TAG] [--yes] [--dry-run] [--force]
+                                     install a release on this machine (the newest, or TAG): downloads its binary,
+                                     checks it (checksum; build provenance where gh is signed in), replaces this
+                                     one and restarts the daemon. Asks first; without a terminal it needs --yes.
+                                     daleq cluster update does this for every machine of a cluster
   daleq service install|uninstall|status
                                      keep the daemon always on as a launchd agent (macOS) or systemd user unit
                                      (Linux); optional, since any call starts the daemon anyway
@@ -218,6 +223,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		code, err = serviceCmd(paths, args[1:], stdout)
 	case "stop":
 		code, err = stopCmd(paths, args[1:], stdout)
+	case "update":
+		code, err = updateCmd(paths, args[1:], stdout, stderr)
 	case "supervise":
 		if len(args) != 2 {
 			return 64
@@ -1442,6 +1449,9 @@ func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <
 			logf("save cluster.json: %v", err)
 		}
 	}
+	// Updates the user agreed to on the coordinator (daleq cluster update).
+	upd := &nodeUpdater{paths: paths, off: cfg.Updates == "off", logf: logf}
+	agent.Update, agent.UpdateReport = upd.order, upd.report
 	agent.OnRedirect = follow
 	agent.OnPeers = func(addrs []string) { _ = cluster.SavePeers(paths, addrs) }
 	agent.OnState = func(sha string) {

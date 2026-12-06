@@ -16,7 +16,7 @@ the newest one.
    instead with `sh "${CLAUDE_PLUGIN_ROOT}/scripts/install.sh"`. Without Go, show the user the download error and stop.
 3. On Windows, tell the user to download `daleq_windows_amd64.exe` or `daleq_windows_arm64.exe` from
    https://github.com/mr-wheelkers/daleq/releases, rename it to `daleq.exe` and put it on PATH. To update an
-   existing `daleq.exe`, point them to "Updating on Windows" in docs/install.md (a running `daleq.exe` cannot be
+   existing `daleq.exe`, point them to `daleq update`, or to "Updating on Windows" in docs/install.md for doing it by hand (a running `daleq.exe` cannot be
    overwritten). Then stop.
 4. Run `daleq version` and `daleq doctor` (this starts the daemon) and report the result in a few lines.
 5. If `~/.local/bin` is not on PATH, tell the user to add it, since the MCP server and the hook call `daleq` by name.
