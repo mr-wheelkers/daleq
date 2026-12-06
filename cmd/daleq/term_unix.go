@@ -28,3 +28,6 @@ func termWidth(f *os.File) int {
 	}
 	return int(ws.Col)
 }
+
+// isConsole says whether f is a terminal someone can type an answer into.
+func isConsole(f *os.File) bool { return isTerminal(f) }

@@ -31,9 +31,10 @@ const (
 	OpKeep   Op = "keep" // a job with check-ins is still needed: answer the open question, reset the clock
 	OpPrune  Op = "prune"
 	OpPools  Op = "pools"
-	OpReset  Op = "pool_reset" // Ref = POOL/N or POOL/ID: heal the slot again (after fixing a broken one)
-	OpSync   Op = "node_sync"  // a node reports on its jobs and gets its orders (Sync)
-	OpNodes  Op = "nodes"      // the nodes that have synced
+	OpReset  Op = "pool_reset"   // Ref = POOL/N or POOL/ID: heal the slot again (after fixing a broken one)
+	OpSync   Op = "node_sync"    // a node reports on its jobs and gets its orders (Sync)
+	OpNodes  Op = "nodes"        // the nodes that have synced
+	OpUpdate Op = "update_nodes" // Update: offer the nodes it names a release; without a tag: withdraw the offer
 	OpMove   Op = "move_coordinator"
 
 	// Agent-held pool leases. Any request may also carry lease ids in Leases, which renews them.
@@ -65,6 +66,7 @@ type Request struct {
 	LeaseReq   *LeaseRequest  `json:"lease_request,omitempty"`
 	Leases     []string       `json:"leases,omitempty"` // lease ids the caller holds: renewed by this call
 	Move       *MoveRequest   `json:"move,omitempty"`
+	Update     *UpdateOffer   `json:"update,omitempty"`
 }
 
 // Response is the JSON line the daemon answers with.
@@ -189,6 +191,14 @@ func (d *Daemon) Handle(req Request) Response {
 		return res
 	case OpNodes:
 		res.Nodes = d.Nodes()
+		return res
+	case OpUpdate:
+		if d.ClusterPort == "" {
+			return fail(fmt.Errorf("%w: this daemon does not coordinate a cluster", ErrBadRequest))
+		}
+		if err := d.SetUpdate(req.Update); err != nil {
+			return fail(err)
+		}
 		return res
 	case OpMove:
 		if req.Move == nil || req.Move.Node == "" {

@@ -26,6 +26,11 @@ const clusterUsage = `usage:
   daleq cluster status [--json]                        role, coordinator, nodes
   daleq cluster remove NODE                            revoke a node's certificates (coordinator)
   daleq cluster leave                                  forget this machine's membership (node)
+  daleq cluster update [TAG] [--node NODE]... [--yes] [--dry-run] [--timeout SEC]
+                                                       install a release (the newest, or TAG) on every machine, or
+                                                       the nodes named: the coordinator downloads and checks the
+                                                       binaries, each node takes its own from it and restarts its
+                                                       daemon; the coordinator goes last. Asks first (coordinator)
   daleq cluster backup-ca DIR                          copy the CA key out, for move-coordinator --force
   daleq cluster move-coordinator NODE [--advertise HOST:PORT]   hand the coordinator role to a node (on the coordinator)
   daleq cluster move-coordinator NODE --force --ca-key FILE     take the role over here from the last state,
@@ -160,6 +165,8 @@ func clusterCmd(paths store.Paths, args []string, stdout, stderr io.Writer) (int
 		}
 		fmt.Fprintf(stdout, "handing the coordinator role to %s: it takes the state with its next sync; nodes follow it, and this machine becomes one of its nodes. Running jobs keep running.\n", pos[0])
 		return 0, nil
+	case "update":
+		return clusterUpdate(paths, args[1:], stdout, stderr)
 	case "backup-ca":
 		if len(args) != 2 {
 			return 64, usageError{"usage: daleq cluster backup-ca DIR"}

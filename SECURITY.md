@@ -42,6 +42,13 @@ To check by hand: `gh attestation verify <file> --repo mr-wheelkers/daleq`.
 The machines of a cluster are one trust domain. Join only machines, and users on them, that you would let run
 commands as you on every other member.
 
+**Updates.** `daleq cluster update` makes the coordinator tell nodes to install a release, which is no more than
+the coordinator can do anyway: it already runs commands on every node. The coordinator downloads the release's
+binaries, checks them against the release's `SHA256SUMS` and, where `gh` is signed in, against their build
+provenance, and hands them to the nodes over the cluster's mutual TLS. A node trusts its coordinator for the binary,
+as it does for every job: it checks only that what arrived has the checksum it was told, and that it runs as the
+version named. A node with `"updates": "off"` in its `config.json` ignores such orders.
+
 **What any member can do.** A node certificate is accepted for every call over `/v1/rpc`, not only for its own
 node's work. Any member (and anyone who can use daleq as its user on that machine) can submit jobs, which may run on
 any node, the coordinator's machine included; cancel any job; and read any job's status and output, including its
