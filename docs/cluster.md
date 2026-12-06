@@ -62,6 +62,9 @@ daleq cluster backup-ca DIR                     # keep the CA key safe (needed t
   even when submitted from that same machine: its client may still reach the coordinator while its daemon cannot
   (on macOS, Local Network access is granted per program). Its `waiting` names the node, when it last synced and
   that its daemon cannot reach the coordinator or is down; it starts once the node syncs again.
+- **A job for a node that is not there.** `--node NODE` (or `--here`) while that node is not reporting waits until
+  it syncs again; submit warns at once and the job's state says why. With `--if-node-up` the job fails at once
+  instead.
 
 **Windows nodes.** A Windows machine joins like any other (`daleq.exe cluster join …`). Jobs run under `cmd.exe` by
 default; `--shell powershell|pwsh|bash|sh|cmd` picks another and sends the job to a node that has it. Each command

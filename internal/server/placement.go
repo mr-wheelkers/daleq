@@ -34,6 +34,7 @@ type nodeLoad struct {
 	cpu, io     int
 	mem         int
 	cpuReserved bool
+	reservedFor string // the job the node's CPU is held for
 }
 
 func (n *nodeLoad) budget(def int) int {
@@ -361,11 +362,13 @@ func (d *Daemon) scheduleLocked() {
 		var best *nodeLoad
 		bestScore := 0.0
 		why := ""
+		anyLive := false
 		for _, n := range candidates {
 			if !n.live {
 				why = notReporting(n, r, time.Now())
 				continue
 			}
+			anyLive = true
 			w := min(max(r.Weight, 1), n.budget(d.Config.CPUBudget))
 			if free, byRes := locksFreeOn(n.id, r.Locks, held, reservedLocks); !free {
 				why = "waiting for a lock"
@@ -418,13 +421,13 @@ func (d *Daemon) scheduleLocked() {
 			} else {
 				budget := n.budget(d.Config.CPUBudget)
 				if n.cpuReserved {
-					why = "cpu held for a job that waited longer on " + n.id
+					why = "cpu held for " + n.reservedFor + ", which waited longer, on " + n.id
 					continue
 				}
 				if n.cpu+w > budget {
-					why = fmt.Sprintf("cpu %d/%d on %s", n.cpu, budget, n.id)
+					why = fmt.Sprintf("cpu %d/%d on %s%s", n.cpu, budget, n.id, d.cpuHoldersLocked(n.id, now))
 					if starving(j) {
-						n.cpuReserved = true // let it drain for this one
+						n.cpuReserved, n.reservedFor = true, j.ID // let it drain for this one
 					}
 					continue
 				}
@@ -435,6 +438,10 @@ func (d *Daemon) scheduleLocked() {
 			}
 		}
 		if best == nil {
+			if r.IfNodeUp && !anyLive {
+				d.finishLocked(j, now, model.Failed, nil, "cannot run: "+why+" (submitted with --if-node-up)")
+				continue
+			}
 			waiting[j.ID] = why
 			continue
 		}
@@ -456,6 +463,39 @@ func (d *Daemon) scheduleLocked() {
 		takeLocksOn(best.id, r.Locks, held)
 	}
 	d.waiting = waiting
+}
+
+// cpuHoldersLocked says which jobs hold a node's CPU budget, for a job that waits for it: the heaviest first,
+// each with its weight and how long it has run, so the wait can be judged ("taken by 94ef (8, 12m), …").
+func (d *Daemon) cpuHoldersLocked(node string, now time.Time) string {
+	var held []*model.Job
+	for _, j := range d.jobs {
+		if j.Node == node && (j.State == model.Running || j.State == model.Ready) && j.Request.Kind != model.IO {
+			held = append(held, j)
+		}
+	}
+	if len(held) == 0 {
+		return ""
+	}
+	sort.Slice(held, func(a, b int) bool {
+		if wa, wb := held[a].Request.Weight, held[b].Request.Weight; wa != wb {
+			return wa > wb
+		}
+		return held[a].Seq < held[b].Seq
+	})
+	var parts []string
+	for i, j := range held {
+		if i == 3 {
+			parts = append(parts, fmt.Sprintf("%d more", len(held)-3))
+			break
+		}
+		p := fmt.Sprintf("%s (%d", j.ID[len(j.ID)-4:], max(j.Request.Weight, 1))
+		if j.StartedAt != nil {
+			p += ", " + now.Sub(*j.StartedAt).Round(time.Minute).String()
+		}
+		parts = append(parts, p+")")
+	}
+	return ": taken by " + strings.Join(parts, ", ")
 }
 
 func poolNames(res map[string]int) string {

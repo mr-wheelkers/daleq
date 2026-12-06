@@ -82,6 +82,8 @@ const usage = `daleq — run long commands for agents without blocking them
       --needs CAP[>=VER]  capability on the machine, repeatable (e.g. go>=1.23, docker, xcode)
       --os OS  --arch ARCH  --node NODE  --tag TAG  --memory MB    where it may run
       --here              run on this machine only (no snapshot of the source for another machine)
+      --if-node-up        fail at once when every node that could run the job is not reporting (--node N while N
+                          is off), instead of waiting for it to come back
       --keep-awake / --no-keep-awake   hold the machine awake while the job is active, or never (default: builds
                           and tests do, servers and io jobs without outputs don't; keep_awake in config.json)
       --shell SH          sh, bash, cmd, powershell or pwsh (default: sh, cmd.exe on Windows); places it on a node that has it
@@ -502,7 +504,9 @@ func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 	for {
 		if err := fs.Parse(args); err != nil {
 			msg := err.Error()
-			if strings.HasPrefix(msg, "flag provided but not defined") && len(pos) > 0 {
+			if hint := flagHint(fs, msg); hint != "" {
+				msg += " (did you mean --" + hint + "?)"
+			} else if strings.HasPrefix(msg, "flag provided but not defined") && len(pos) > 0 {
 				msg += " (if it is the command's, put the command after --: daleq " + fs.Name() + " [flags] -- CMD...)"
 			}
 			return nil, usageError{msg}
@@ -518,6 +522,22 @@ func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 		pos = append(pos, rest[0])
 		args = rest[1:]
 	}
+}
+
+// flagAliases are names people and agents try for a flag daleq calls otherwise.
+var flagAliases = map[string]string{"name": "label", "title": "label", "dir": "cwd", "workdir": "cwd",
+	"max-time": "timeout", "host": "node", "machine": "node"}
+
+// flagHint is the flag meant by an unknown one, when fs has it.
+func flagHint(fs *flag.FlagSet, msg string) string {
+	name, ok := strings.CutPrefix(msg, "flag provided but not defined: -")
+	if !ok {
+		return ""
+	}
+	if to := flagAliases[strings.TrimLeft(name, "-")]; to != "" && fs.Lookup(to) != nil {
+		return to
+	}
+	return ""
 }
 
 func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, error) {
@@ -555,6 +575,7 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	fs.StringVar(&r.Node, "node", "", "")
 	fs.IntVar(&r.MemoryMB, "memory", 0, "")
 	fs.BoolVar(&r.Here, "here", false, "")
+	fs.BoolVar(&r.IfNodeUp, "if-node-up", false, "")
 	keepAwake := fs.Bool("keep-awake", false, "")
 	noKeepAwake := fs.Bool("no-keep-awake", false, "")
 	fs.StringVar(&r.Shell, "shell", "", "")
@@ -753,6 +774,10 @@ func submit(cl client.Client, args []string, stdout, stderr io.Writer) (int, err
 	}
 	if len(r.ReuseOn) > 0 && v.Request.ReuseFallback != "" {
 		fmt.Fprintf(stderr, "daleq: warning: %s\n", v.Request.ReuseFallback)
+	}
+	if v.State == model.Queued && strings.Contains(v.Waiting, "is not reporting") {
+		// Said at once: with --wait nothing else would be heard until the wait runs out.
+		fmt.Fprintf(stderr, "daleq: warning: %s waits for a node that is not there: %s (--if-node-up fails such a job at once; daleq cancel %s takes it back)\n", v.ID, v.Waiting, v.ID)
 	}
 	if !*wait && !*untilReady {
 		if *asJSON {
@@ -1345,6 +1370,11 @@ func describeState(v model.View) string {
 	}
 	if v.DurationSec != nil {
 		s += " in " + dur(*v.DurationSec)
+	}
+	// Why, where the state and the exit code do not say it: a job whose command exited 0 fails when an output it
+	// declared is missing, and "failed (exit 0)" alone reads as a contradiction.
+	if v.KillReason != "" && (v.State == model.Failed || v.State == model.Orphaned) {
+		s += ": " + short(v.KillReason, 120)
 	}
 	return s
 }
