@@ -6,20 +6,22 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/selfupdate"
 )
 
-// Updating the nodes of a cluster (`daleq cluster update`). The coordinator holds the offer the user agreed to and
-// hands each named node, with its sync answer, the release tag and the checksum of the binary for its platform.
-// The node downloads that binary from the public release itself, checks it and replaces its own; its next syncs
-// carry the new version. Nothing here starts by itself: without an offer no node is ever told to update.
+// Updating the nodes of a cluster (`daleq cluster update`). The coordinator downloads the release's binary for
+// every platform a node has, checks it and keeps it in its blob store. It holds the offer the user agreed to and
+// hands each named node, with its sync answer, the release tag and the checksum of its binary, which is also the
+// blob's name. The node takes that blob from the coordinator (it needs neither GitHub nor gh), checks it and
+// replaces its own binary; its next syncs carry the new version. Nothing here starts by itself: without an offer
+// no node is ever told to update.
 
 // UpdateOffer is the update the user agreed to on the coordinator, for the nodes it names.
 type UpdateOffer struct {
 	ID    string            `json:"id"`              // one per `daleq cluster update`: a node tries an offer once
 	Tag   string            `json:"tag"`             // the release (v1.2.3)
-	Sums  map[string]string `json:"sums,omitempty"`  // the release's SHA256SUMS: asset → checksum
+	Sums  map[string]string `json:"sums,omitempty"`  // asset → checksum, of the binaries in the coordinator's blob store
 	Nodes []string          `json:"nodes,omitempty"` // the nodes to update
 }
 
-// UpdateOrder is what a node is told: install this release, whose binary for you has this checksum.
+// UpdateOrder is what a node is told: install this release; its binary for you is the coordinator's blob SHA256.
 type UpdateOrder struct {
 	ID     string `json:"id"`
 	Tag    string `json:"tag"`

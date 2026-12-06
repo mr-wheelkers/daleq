@@ -1,9 +1,10 @@
 // Package selfupdate replaces the daleq binary of this machine with one from a published release. Nothing here
 // decides to update: `daleq update` and `daleq cluster update` call it after the user agreed.
 //
-// A release is public (github.com/mr-wheelkers/daleq/releases), so every machine downloads its own binary. What is
-// downloaded is checked before it replaces anything: against the release's SHA256SUMS, against the checksum the
-// cluster's coordinator named (a node), against GitHub's build provenance when `gh` is there, and by running it.
+// A release is public (github.com/mr-wheelkers/daleq/releases). The machine the user asks on downloads from it
+// and checks what it got: against the release's SHA256SUMS, against GitHub's build provenance when `gh` is there,
+// and by running it. A cluster's nodes need neither GitHub nor gh: the coordinator downloads and checks the binary
+// for each of them, and they take it from the coordinator.
 package selfupdate
 
 import (
@@ -131,16 +132,25 @@ func Download(ctx context.Context, tag, asset, dir string) (path, sum string, er
 	if res.StatusCode != http.StatusOK {
 		return "", "", fmt.Errorf("%s: %s", url, res.Status)
 	}
+	if path, sum, err = Save(res.Body, dir, strings.HasSuffix(asset, ".exe")); err != nil {
+		return "", "", fmt.Errorf("downloading %s: %w", url, err)
+	}
+	return path, sum, nil
+}
+
+// Save writes a binary read from r into dir under a temporary name, executable, and returns the file and its
+// checksum. exe: the file gets the .exe Windows runs a file by.
+func Save(r io.Reader, dir string, exe bool) (path, sum string, err error) {
 	pattern := ".daleq-update-*"
-	if strings.HasSuffix(asset, ".exe") {
-		pattern += ".exe" // Windows runs a file by its extension
+	if exe {
+		pattern += ".exe"
 	}
 	f, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return "", "", fmt.Errorf("%w (daleq cannot write next to its own binary: update it the way it was installed)", err)
 	}
 	h := sha256.New()
-	_, err = io.Copy(io.MultiWriter(f, h), io.LimitReader(res.Body, 1<<30))
+	_, err = io.Copy(io.MultiWriter(f, h), io.LimitReader(r, 1<<30))
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -149,7 +159,7 @@ func Download(ctx context.Context, tag, asset, dir string) (path, sum string, er
 	}
 	if err != nil {
 		os.Remove(f.Name())
-		return "", "", fmt.Errorf("downloading %s: %w", url, err)
+		return "", "", err
 	}
 	return f.Name(), hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -243,8 +253,8 @@ type Checked struct {
 }
 
 // Fetch downloads tag's asset into dir and checks it: against the release's SHA256SUMS (sums; read here when
-// nil), against want when the coordinator named a checksum, and against its build provenance where gh can.
-func Fetch(ctx context.Context, tag, asset, dir string, sums map[string]string, want string) (Checked, error) {
+// nil) and against its build provenance where gh can.
+func Fetch(ctx context.Context, tag, asset, dir string, sums map[string]string) (Checked, error) {
 	var err error
 	if sums == nil {
 		if sums, err = Sums(ctx, tag); err != nil {
@@ -254,9 +264,6 @@ func Fetch(ctx context.Context, tag, asset, dir string, sums map[string]string, 
 	listed := sums[asset]
 	if listed == "" {
 		return Checked{}, fmt.Errorf("release %s has no %s", tag, asset)
-	}
-	if want != "" && !strings.EqualFold(want, listed) {
-		return Checked{}, fmt.Errorf("release %s lists %s for %s, but the coordinator named %s", tag, listed, asset, want)
 	}
 	file, sum, err := Download(ctx, tag, asset, dir)
 	if err != nil {

@@ -95,7 +95,7 @@ func TestFetchChecksWhatItDownloads(t *testing.T) {
 		return len(e)
 	}
 
-	c, err := Fetch(ctx, "v9.8.7", "daleq_linux_amd64", dir, nil, sumOf("the binary"))
+	c, err := Fetch(ctx, "v9.8.7", "daleq_linux_amd64", dir, nil)
 	if err != nil || c.Sum != sumOf("the binary") || c.Attested {
 		t.Fatalf("%+v %v", c, err)
 	}
@@ -104,27 +104,23 @@ func TestFetchChecksWhatItDownloads(t *testing.T) {
 	}
 	os.Remove(c.File)
 
-	// The coordinator named another checksum than the release lists: nothing is downloaded.
-	if _, err := Fetch(ctx, "v9.8.7", "daleq_linux_amd64", dir, nil, sumOf("something else")); err == nil || !strings.Contains(err.Error(), "the coordinator named") {
-		t.Errorf("a checksum the coordinator did not name: %v", err)
-	}
 	// The download is not what SHA256SUMS lists.
-	if _, err := Fetch(ctx, "v9.8.7", "daleq_linux_amd64", dir, map[string]string{"daleq_linux_amd64": sumOf("as listed")}, ""); err == nil || !strings.Contains(err.Error(), "the release lists") {
+	if _, err := Fetch(ctx, "v9.8.7", "daleq_linux_amd64", dir, map[string]string{"daleq_linux_amd64": sumOf("as listed")}); err == nil || !strings.Contains(err.Error(), "the release lists") {
 		t.Errorf("a damaged download: %v", err)
 	}
-	if _, err := Fetch(ctx, "v9.8.7", "daleq_plan9_mips", dir, nil, ""); err == nil || !strings.Contains(err.Error(), "has no daleq_plan9_mips") {
+	if _, err := Fetch(ctx, "v9.8.7", "daleq_plan9_mips", dir, nil); err == nil || !strings.Contains(err.Error(), "has no daleq_plan9_mips") {
 		t.Errorf("a platform without a binary: %v", err)
 	}
 	// Build provenance that does not hold stops it; provenance that holds is noted.
 	Attest = func(context.Context, string) error { return errors.New("no valid build provenance") }
-	if _, err := Fetch(ctx, "v9.8.7", "daleq_linux_amd64", dir, nil, ""); err == nil || !strings.Contains(err.Error(), "provenance") {
+	if _, err := Fetch(ctx, "v9.8.7", "daleq_linux_amd64", dir, nil); err == nil || !strings.Contains(err.Error(), "provenance") {
 		t.Errorf("a binary without provenance: %v", err)
 	}
 	if n := left(); n != 0 {
 		t.Errorf("%d refused downloads were left in the folder", n)
 	}
 	Attest = func(context.Context, string) error { return nil }
-	if c, err := Fetch(ctx, "v9.8.7", "daleq_linux_amd64", dir, nil, ""); err != nil || !c.Attested {
+	if c, err := Fetch(ctx, "v9.8.7", "daleq_linux_amd64", dir, nil); err != nil || !c.Attested {
 		t.Errorf("%+v %v", c, err)
 	}
 }

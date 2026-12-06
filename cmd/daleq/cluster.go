@@ -28,8 +28,8 @@ const clusterUsage = `usage:
   daleq cluster leave                                  forget this machine's membership (node)
   daleq cluster update [TAG] [--node NODE]... [--yes] [--dry-run] [--timeout SEC]
                                                        install a release (the newest, or TAG) on every machine, or
-                                                       the nodes named: each downloads its own binary, checks it
-                                                       against the checksum the coordinator saw and restarts its
+                                                       the nodes named: the coordinator downloads and checks the
+                                                       binaries, each node takes its own from it and restarts its
                                                        daemon; the coordinator goes last. Asks first (coordinator)
   daleq cluster backup-ca DIR                          copy the CA key out, for move-coordinator --force
   daleq cluster move-coordinator NODE [--advertise HOST:PORT]   hand the coordinator role to a node (on the coordinator)

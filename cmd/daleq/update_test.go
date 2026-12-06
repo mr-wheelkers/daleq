@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/blob"
 	"github.com/mr-wheelkers/daleq/internal/cluster"
 	"github.com/mr-wheelkers/daleq/internal/selfupdate"
 	"github.com/mr-wheelkers/daleq/internal/server"
@@ -118,15 +120,41 @@ func TestUpdateRefusesWhatFailsItsChecks(t *testing.T) {
 	t.Setenv("DALEQ_HOME", home)
 	target, _ := updateRig(t, "v9.9.9")
 
-	// The coordinator named a checksum the release does not list; the node keeps the news for it.
-	code, _, errOut := runCLI(t, "update", "v9.9.9", "--yes", "--sha256", sumOf("something else"), "--report", "u1")
-	if code == 0 || !strings.Contains(errOut, "the coordinator named") || installed(t, target) != "old daleq" {
+	// A node's order: the binary comes from the coordinator, never from the release. Here there is no coordinator.
+	code, _, errOut := runCLI(t, "update", "v9.9.9", "--yes", "--sha256", sumOf("new daleq for here"), "--report", "u1")
+	if code == 0 || !strings.Contains(errOut, "from the coordinator") || installed(t, target) != "old daleq" {
 		t.Fatalf("%d %q", code, errOut)
 	}
 	var r server.UpdateReport
 	if err := store.ReadJSON(filepath.Join(home, "update.json"), &r); err != nil || r.ID != "u1" || r.State != server.UpdateFailed || r.Error == "" {
 		t.Fatalf("%+v %v", r, err)
 	}
+	// A coordinator that sends something else than it named: refused, and nothing is left behind.
+	oldBlob := coordinatorBlob
+	t.Cleanup(func() { coordinatorBlob = oldBlob })
+	var asked []string
+	coordinatorBlob = func(_ store.Paths, sha string) (io.ReadCloser, error) {
+		asked = append(asked, sha)
+		return io.NopCloser(strings.NewReader("a binary from the coordinator")), nil
+	}
+	code, _, errOut = runCLI(t, "update", "v9.9.9", "--yes", "--sha256", sumOf("another binary"), "--report", "u2")
+	if code == 0 || !strings.Contains(errOut, "not the "+sumOf("another binary")) || installed(t, target) != "old daleq" {
+		t.Fatalf("a blob with another checksum: %d %q", code, errOut)
+	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(target), ".daleq-update-*")); len(left) != 0 {
+		t.Errorf("a refused binary was left behind: %v", left)
+	}
+	// What it named: installed, with the news that it is done.
+	want := sumOf("a binary from the coordinator")
+	code, out, errOut := runCLI(t, "update", "v9.9.9", "--yes", "--sha256", want, "--report", "u3")
+	if code != 0 || installed(t, target) != "a binary from the coordinator" || !strings.Contains(out, "from the cluster's coordinator") ||
+		!strings.Contains(out, "from the coordinator, which checked it") || asked[len(asked)-1] != want {
+		t.Fatalf("the coordinator's binary: %d %q %q", code, out, errOut)
+	}
+	if err := store.ReadJSON(filepath.Join(home, "update.json"), &r); err != nil || r.ID != "u3" || r.State != server.UpdateDone {
+		t.Fatalf("%+v %v", r, err)
+	}
+	os.WriteFile(target, []byte("old daleq"), 0o755)
 	// A binary that does not run as that version never replaces the one that works.
 	selfupdate.Runs = func(context.Context, string, string) error { return os.ErrInvalid }
 	if code, _, _ := runCLI(t, "update", "--yes"); code == 0 || installed(t, target) != "old daleq" {
@@ -307,6 +335,10 @@ func TestClusterUpdate(t *testing.T) {
 		t.Error("a node that was not named was told to update")
 	}
 	mu.Unlock()
+	// The node's binary is in the coordinator's blob store under its checksum, which is all the node is told.
+	if !blob.In(root).Has(sumOf(forLinux)) {
+		t.Error("the node's binary is not in the coordinator's blob store")
+	}
 	if installed(t, target) != "new daleq for here" || *restarts != 1 {
 		t.Errorf("this machine: binary %q, %d restarts", installed(t, target), *restarts)
 	}

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/blob"
 	"github.com/mr-wheelkers/daleq/internal/client"
 	"github.com/mr-wheelkers/daleq/internal/cluster"
 	"github.com/mr-wheelkers/daleq/internal/proc"
@@ -33,6 +34,17 @@ var (
 	updateStdin   = io.Reader(os.Stdin)
 	updateAtTerm  = func() bool { return isConsole(os.Stdin) }
 	updateRestart = restartOnNewBinary
+	// coordinatorBlob opens a blob of the cluster's coordinator, for a node.
+	coordinatorBlob = func(paths store.Paths, sha string) (io.ReadCloser, error) {
+		cl, err := client.ForHome(paths, false)
+		if err != nil {
+			return nil, err
+		}
+		if cl.Remote == nil {
+			return nil, fmt.Errorf("this machine is not a node of a cluster")
+		}
+		return client.Coordinator{Client: cl}.Blob(sha)
+	}
 )
 
 // confirmUpdate asks question and reads the answer. Agreeing is the user's: without a terminal nobody is there to
@@ -75,14 +87,43 @@ func provenanceNote(c selfupdate.Checked) string {
 	return "checksum checked; build provenance not checked: gh is not installed, not signed in or too old here"
 }
 
-// installRelease downloads tag's binary for this machine, checks it, puts it in place of the running one and
-// brings the daemon back on it. want is the checksum a coordinator named, or "".
-func installRelease(ctx context.Context, paths store.Paths, tag string, sums map[string]string, want string, stdout io.Writer) error {
+// fromRelease is the binary of tag for this machine, downloaded from the release and checked.
+func fromRelease(ctx context.Context, tag string, sums map[string]string) func(dir string) (selfupdate.Checked, string, error) {
+	return func(dir string) (selfupdate.Checked, string, error) {
+		c, err := selfupdate.Fetch(ctx, tag, selfupdate.LocalAsset(), dir, sums)
+		return c, provenanceNote(c), err
+	}
+}
+
+// fromCoordinator is the binary a node's coordinator downloaded and checked for it: the blob named by its
+// checksum. The node needs neither GitHub nor gh; it checks that what arrived is what was named.
+func fromCoordinator(paths store.Paths, sha string) func(dir string) (selfupdate.Checked, string, error) {
+	return func(dir string) (selfupdate.Checked, string, error) {
+		rc, err := coordinatorBlob(paths, sha)
+		if err != nil {
+			return selfupdate.Checked{}, "", fmt.Errorf("fetching the binary from the coordinator: %w", err)
+		}
+		defer rc.Close()
+		file, sum, err := selfupdate.Save(rc, dir, strings.HasSuffix(selfupdate.LocalAsset(), ".exe"))
+		if err != nil {
+			return selfupdate.Checked{}, "", fmt.Errorf("fetching the binary from the coordinator: %w", err)
+		}
+		if !strings.EqualFold(sum, sha) {
+			os.Remove(file)
+			return selfupdate.Checked{}, "", fmt.Errorf("the coordinator sent a binary with checksum %s, not the %s it named", sum, sha)
+		}
+		return selfupdate.Checked{File: file, Sum: sum}, "from the coordinator, which checked it; its checksum matches", nil
+	}
+}
+
+// installRelease gets tag's binary for this machine from fetch, sees that it runs as that version, puts it in
+// place of the running one and brings the daemon back on it.
+func installRelease(ctx context.Context, paths store.Paths, tag string, fetch func(dir string) (selfupdate.Checked, string, error), stdout io.Writer) error {
 	target, err := updateTarget()
 	if err != nil {
 		return err
 	}
-	c, err := selfupdate.Fetch(ctx, tag, selfupdate.LocalAsset(), filepath.Dir(target), sums, want)
+	c, note, err := fetch(filepath.Dir(target))
 	if err != nil {
 		return err
 	}
@@ -94,7 +135,7 @@ func installRelease(ctx context.Context, paths store.Paths, tag string, sums map
 	if err := selfupdate.Install(c.File, target); err != nil {
 		return fmt.Errorf("replacing %s: %w (update it the way it was installed)", target, err)
 	}
-	fmt.Fprintf(stdout, "installed daleq %s at %s (%s)\n", selfupdate.Version(tag), target, provenanceNote(c))
+	fmt.Fprintf(stdout, "installed daleq %s at %s (%s)\n", selfupdate.Version(tag), target, note)
 	if running {
 		if err := updateRestart(paths, target); err != nil {
 			fmt.Fprintf(stdout, "the daemon still runs the old binary: %v; daleq stop, and the next call starts the new one\n", err)
@@ -138,8 +179,8 @@ func updateCmd(paths store.Paths, args []string, stdout, stderr io.Writer) (int,
 	yes := fs.Bool("yes", false, "")
 	dry := fs.Bool("dry-run", false, "")
 	force := fs.Bool("force", false, "")
-	want := fs.String("sha256", "", "")   // from a coordinator's order: the checksum the binary must have
-	report := fs.String("report", "", "") // from a coordinator's order: its id, for the news the node sends back
+	want := fs.String("sha256", "", "")   // a coordinator's order: the binary is its blob of this checksum
+	report := fs.String("report", "", "") // a coordinator's order: its id, for the news the node sends back
 	pos, err := parse(fs, args)
 	if err != nil || len(pos) > 1 {
 		return 64, usageError{updateUsage}
@@ -167,14 +208,18 @@ func updateCmd(paths store.Paths, args []string, stdout, stderr io.Writer) (int,
 		fmt.Fprintf(stdout, "daleq is %s here already (--force installs the release's binary again)\n", to)
 		return 0, nil
 	}
-	fmt.Fprintf(stdout, "daleq %s -> %s on this machine, from %s/tag/%s\n", server.Version, to, selfupdate.BaseURL(), tag)
+	fetch, from := fromRelease(ctx, tag, nil), selfupdate.BaseURL()+"/tag/"+tag
+	if *want != "" {
+		fetch, from = fromCoordinator(paths, *want), "the cluster's coordinator"
+	}
+	fmt.Fprintf(stdout, "daleq %s -> %s on this machine, from %s\n", server.Version, to, from)
 	if *dry {
 		return 0, nil
 	}
 	if err := confirmUpdate("Update?", *yes, stdout); err != nil {
 		return fail(err)
 	}
-	if err := installRelease(ctx, paths, tag, nil, *want, stdout); err != nil {
+	if err := installRelease(ctx, paths, tag, fetch, stdout); err != nil {
 		return fail(err)
 	}
 	if *report != "" {
@@ -268,8 +313,9 @@ func (u *nodeUpdater) spawn(o server.UpdateOrder) error {
 const clusterUpdateUsage = "usage: daleq cluster update [TAG] [--node NODE]... [--yes] [--dry-run] [--timeout SEC]"
 
 // clusterUpdate is `daleq cluster update`, on the coordinator: every machine of the cluster (or the ones named)
-// installs a release. The nodes first, each downloading its own binary; this machine last, since an older node
-// can talk to a newer coordinator but not the other way round.
+// installs a release. This machine downloads and checks the binary for each of them; the nodes take theirs from
+// it. The nodes first, this machine last, since an older node can talk to a newer coordinator but not the other
+// way round.
 func clusterUpdate(paths store.Paths, args []string, stdout, stderr io.Writer) (int, error) {
 	fs := flag.NewFlagSet("cluster update", flag.ContinueOnError)
 	var only multi
@@ -345,12 +391,12 @@ func clusterUpdate(paths store.Paths, args []string, stdout, stderr io.Writer) (
 	if count == 1 {
 		machines = "machine"
 	}
-	if err := confirmUpdate(fmt.Sprintf("Update %d %s to daleq %s? Each downloads its binary from %s.", count, machines, to, selfupdate.BaseURL()), *yes, stdout); err != nil {
+	if err := confirmUpdate(fmt.Sprintf("Update %d %s to daleq %s? This machine downloads the binaries from %s and hands them to the nodes.", count, machines, to, selfupdate.BaseURL()), *yes, stdout); err != nil {
 		return 64, err
 	}
 
-	// The release is checked here once, for every platform a node has: a node without gh still gets a binary
-	// whose build provenance was checked, since it must have the checksum this machine saw.
+	// The release is downloaded and checked here, once for every platform a node has, and kept in this machine's
+	// blob store, where the nodes fetch it by its checksum: they need neither GitHub nor gh.
 	sums, err := selfupdate.Sums(ctx, tag)
 	if err != nil {
 		return 4, err
@@ -366,7 +412,13 @@ func clusterUpdate(paths store.Paths, args []string, stdout, stderr io.Writer) (
 		if _, done := checked[asset]; done {
 			continue
 		}
-		c, err := selfupdate.Fetch(ctx, tag, asset, tmp, sums, "")
+		c, err := selfupdate.Fetch(ctx, tag, asset, tmp, sums)
+		if err == nil {
+			var sha string
+			if sha, _, err = blob.In(paths.Root).PutFile(c.File); err == nil && sha != sums[asset] {
+				err = fmt.Errorf("the blob store names %s by %s, not by its checksum %s", asset, sha, sums[asset])
+			}
+		}
 		checked[asset] = err
 		if err == nil {
 			fmt.Fprintf(stdout, "%s of %s: %s\n", asset, tag, provenanceNote(c))
@@ -395,7 +447,7 @@ func clusterUpdate(paths store.Paths, args []string, stdout, stderr io.Writer) (
 		}
 	}
 	if local {
-		if err := installRelease(ctx, paths, tag, sums, "", stdout); err != nil {
+		if err := installRelease(ctx, paths, tag, fromRelease(ctx, tag, sums), stdout); err != nil {
 			fmt.Fprintf(stdout, "%-20s not updated: %v\n", cfg.NodeID, err)
 			failed++
 		} else {

@@ -43,10 +43,11 @@ The machines of a cluster are one trust domain. Join only machines, and users on
 commands as you on every other member.
 
 **Updates.** `daleq cluster update` makes the coordinator tell nodes to install a release, which is no more than
-the coordinator can do anyway: it already runs commands on every node. A node still does not take the binary from
-the coordinator. It downloads it from the public release, and installs it only if it has the checksum the
-coordinator named and the release's own `SHA256SUMS` lists; where `gh` is signed in it checks the build provenance
-too. A node with `"updates": "off"` in its `config.json` ignores such orders.
+the coordinator can do anyway: it already runs commands on every node. The coordinator downloads the release's
+binaries, checks them against the release's `SHA256SUMS` and, where `gh` is signed in, against their build
+provenance, and hands them to the nodes over the cluster's mutual TLS. A node trusts its coordinator for the binary,
+as it does for every job: it checks only that what arrived has the checksum it was told, and that it runs as the
+version named. A node with `"updates": "off"` in its `config.json` ignores such orders.
 
 **What any member can do.** A node certificate is accepted for every call over `/v1/rpc`, not only for its own
 node's work. Any member (and anyone who can use daleq as its user on that machine) can submit jobs, which may run on

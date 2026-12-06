@@ -87,14 +87,15 @@ needs `--yes`.
 mac                  darwin/arm64    1.0.0 -> 1.1.0
 fedora               linux/amd64     1.0.0 -> 1.1.0
 pc                   windows/amd64   1.0.0 -> 1.1.0   (this machine, last)
-Update 3 machines to daleq 1.1.0? Each downloads its binary from https://github.com/mr-wheelkers/daleq/releases. [y/N]
+Update 3 machines to daleq 1.1.0? This machine downloads the binaries from https://github.com/mr-wheelkers/daleq/releases and hands them to the nodes. [y/N]
 ```
 
-The coordinator first downloads the binary for every platform a node has and checks it (its checksum in the
-release's `SHA256SUMS`, and its build provenance when `gh` is signed in there). Each node is then told, with its next
-sync, the release and the checksum of its binary. It downloads that binary from the release itself, refuses one
-with another checksum, and installs it as `daleq update` does ([install.md](install.md#updating)): the daemon
-restarts on the new binary and running jobs keep going. The command prints one line per node as it comes back with
+Only the coordinator talks to GitHub. It downloads the binary for every platform a node has, checks it (its
+checksum in the release's `SHA256SUMS`, and its build provenance when `gh` is signed in there) and keeps it for the
+nodes. Each node is then told, with its next sync, the release and the checksum of its binary. It fetches that
+binary from the coordinator, over the cluster's own connection, so a node needs neither internet access nor `gh`.
+It refuses a binary with another checksum, and installs it as `daleq update` does
+([install.md](install.md#updating)): the daemon restarts on the new binary and running jobs keep going. The command prints one line per node as it comes back with
 the new version, or says why it did not, and exits 1 if a machine was not updated. The coordinator updates itself
 last: an older node can talk to a newer coordinator, but a daemon refuses requests from a newer one.
 
