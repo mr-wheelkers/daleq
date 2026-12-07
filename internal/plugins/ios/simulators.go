@@ -18,10 +18,10 @@ import (
 )
 
 // OwnedPrefix: the plugin only ever boots, erases, clones or deletes simulators with this name prefix.
-const OwnedPrefix = "simq-"
+const OwnedPrefix = "daleq-"
 
-// prefix is the name prefix of the pool's simulators: simq- for the sim pool (as before there were several),
-// simq-<pool>- for the others.
+// prefix is the name prefix of the pool's simulators: daleq- for the sim pool (as before there were several),
+// daleq-<pool>- for the others. Not simq-: simq runs its own simulators under that prefix on the same Mac.
 func (p SimPool) prefix() string {
 	if p.Pool == "" || p.Pool == "sim" {
 		return OwnedPrefix
@@ -29,10 +29,10 @@ func (p SimPool) prefix() string {
 	return OwnedPrefix + p.Pool + "-"
 }
 
-// GoldenName is the simulator the pool's workers are cloned from: simq-golden, simq-watch-golden…
+// GoldenName is the simulator the pool's workers are cloned from: daleq-golden, daleq-watch-golden…
 func (p SimPool) GoldenName() string { return p.prefix() + "golden" }
 
-// WorkerName is the simulator of pool slot i: simq-1, simq-watch-1…
+// WorkerName is the simulator of pool slot i: daleq-1, daleq-watch-1…
 func (p SimPool) WorkerName(i int) string { return p.prefix() + strconv.Itoa(i) }
 
 // Device is a simulator as simctl lists it.

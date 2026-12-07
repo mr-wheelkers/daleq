@@ -247,11 +247,11 @@ func TestDefaultPoolsShareTheDeviceLimit(t *testing.T) {
 	for _, s := range specs {
 		got = append(got, fmt.Sprintf("%s:%d:%s:%s/%d", s.Name, s.Size, s.IDs[0], s.Group, s.GroupMax))
 	}
-	if want := "ipad:3:simq-ipad-1:simulators/3 sim:2:simq-1:simulators/3 watch:3:simq-watch-1:simulators/3"; strings.Join(got, " ") != want {
+	if want := "ipad:3:daleq-ipad-1:simulators/3 sim:2:daleq-1:simulators/3 watch:3:daleq-watch-1:simulators/3"; strings.Join(got, " ") != want {
 		t.Fatalf("pools %v, want %s", got, want)
 	}
 	specs, _ = p.Pools(json.RawMessage(`{"fake_simulators":true,"max_devices":4,"pools":{"wrist":{"kind":"watch","size":1}}}`))
-	if len(specs) != 1 || specs[0].Name != "wrist" || specs[0].Size != 1 || specs[0].GroupMax != 4 || specs[0].IDs[0] != "simq-wrist-1" {
+	if len(specs) != 1 || specs[0].Name != "wrist" || specs[0].Size != 1 || specs[0].GroupMax != 4 || specs[0].IDs[0] != "daleq-wrist-1" {
 		t.Fatalf("%+v", specs)
 	}
 	if _, err := p.Pools(json.RawMessage(`{"fake_simulators":true,"pools":{"tv":{}}}`)); err == nil || !strings.Contains(err.Error(), "kind") {

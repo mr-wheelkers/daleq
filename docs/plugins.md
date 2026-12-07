@@ -20,7 +20,12 @@ M4 MacBook Air runs well): at most that many simulators are up at once across al
 booted simulator; one is booted for it on demand (cloned from a per-pool golden simulator the first time), and
 it stays up after use so the next job starts at once. When the limit is reached and another pool needs a device,
 an idle one is shut down for it. A job given a slot finds its simulator's name in `DALEQ_SLOT_<POOL>`
-(`simq-watch-1`), which `xcrun simctl` accepts in place of a UDID.
+(`daleq-watch-1`), which `xcrun simctl` accepts in place of a UDID.
+
+daleq only ever boots, erases, clones or deletes simulators named `daleq-*`, so it can share a Mac with
+[simq](https://github.com/mr-wheelkers/simq), which keeps to `simq-*`. Before 1.2.1 daleq named its simulators
+`simq-*` too; it no longer touches those, and the ones simq does not use can be deleted with
+`xcrun simctl delete UDID`.
 
 While it runs, `daleq status`, `wait`, `top` and the MCP summaries show real counts read from xcodebuild's
 output: `running (building, targets 2/3)`, then `running (testing, tests 37)`. Targets are those the build has
@@ -28,7 +33,7 @@ reached out of its dependency graph; xcodebuild prints no test total up front, s
 Counts only, never percentages: a percentage sits at 99% for minutes and says nothing. Plugins report them with
 `env.Progress(label, done, total)` (total 0 = unknown), usually from an `ExecOptions.OnLine` callback.
 
-Per project it reads `.simq.toml` (the settings file of simq, the tool this plugin replaces). Configure it in
+Per project it reads `.simq.toml` (simq's settings file, so a project set up for simq works unchanged). Configure it in
 `config.json`:
 
 ```json
@@ -61,7 +66,7 @@ command, so an agent can lease a slot for itself instead of through a job (same 
 device directly):
 
 ```bash
-daleq lease sim --note "login screen screenshots"   # prints the lease id and DALEQ_SLOT_SIM=simq-2
+daleq lease sim --note "login screen screenshots"   # prints the lease id and DALEQ_SLOT_SIM=daleq-2
 daleq lease renew lease-3f9a1c2e                    # or run any daleq command with DALEQ_LEASE=lease-3f9a1c2e
 daleq leases                                        # holder, time held, time active, idle, when it ends
 daleq release lease-3f9a1c2e                        # the slot is healed before anyone else gets it

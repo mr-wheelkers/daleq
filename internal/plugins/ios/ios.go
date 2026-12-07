@@ -179,7 +179,7 @@ func (Plugin) Pools(raw json.RawMessage) ([]plugin.PoolSpec, error) {
 	}
 	var specs []plugin.PoolSpec
 	for name, pc := range pools {
-		// Slots are named after their simulators (simq-N, simq-watch-N), so jobs and agent leases get a device
+		// Slots are named after their simulators (daleq-N, daleq-watch-N), so jobs and agent leases get a device
 		// simctl knows.
 		p := SimPool{Pool: name}
 		ids := make([]string, pc.Size)
