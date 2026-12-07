@@ -15,7 +15,7 @@ import (
 )
 
 // Version of daleq, reported by ping.
-const Version = "1.2.0"
+const Version = "1.2.1"
 
 // Op names a protocol operation.
 type Op string
