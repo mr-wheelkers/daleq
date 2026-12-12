@@ -1475,7 +1475,7 @@ func serveNode(paths store.Paths, cfg server.Config, ccfg cluster.Config, sigs <
 	agent := &server.NodeAgent{Paths: paths, Launch: launchSupervisor, Logf: logf,
 		Info: server.NodeInfo{ID: ccfg.NodeID, Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH,
 			CPUBudget: cfg.CPUBudget, IOSlots: cfg.IOSlots, Version: server.Version, Home: paths.HomeID(), Tags: cfg.Tags},
-		Detect: true, PluginConfig: cfg.Plugins, ReportPools: true,
+		Detect: true, PluginConfig: cfg.Plugins, ReportPools: true, Builds: cfg.BuildLimits(),
 		Coord: coord, Every: time.Duration(cfg.PollMillis) * time.Millisecond, Promoted: make(chan struct{}),
 		Awake: awake.System, AwakeMode: cfg.KeepAwake, AwakeMaxHours: cfg.KeepAwakeMaxHours}
 	if agent.AwakeMaxHours <= 0 {

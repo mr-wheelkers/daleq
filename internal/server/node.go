@@ -24,10 +24,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/awake"
 	"github.com/mr-wheelkers/daleq/internal/blob"
+	"github.com/mr-wheelkers/daleq/internal/buildout"
 	"github.com/mr-wheelkers/daleq/internal/capability"
 	"github.com/mr-wheelkers/daleq/internal/cluster"
 	"github.com/mr-wheelkers/daleq/internal/model"
@@ -508,6 +510,10 @@ type NodeAgent struct {
 	// ignored), and UpdateReport gives the news about the last one for the next sync.
 	Update       func(o UpdateOrder)
 	UpdateReport func() *UpdateReport
+	// Builds are the limits on build output jobs left on this machine (zero: none is removed).
+	Builds     buildout.Limits
+	lastBuilds time.Time
+	cleaning   atomic.Bool
 	// Promoted is closed when this node became the coordinator.
 	Promoted chan struct{}
 	// Awake holds this machine awake while the node runs jobs that count (nil = never: the coordinator's own node,
@@ -655,6 +661,7 @@ func (a *NodeAgent) SyncOnce() bool {
 		a.Info.Home = a.Paths.HomeID()
 	}
 	a.refreshInfo()
+	a.cleanBuilds()
 	a.collectPrepared()
 	a.collectPacked()
 	a.collectLearned()
@@ -1276,6 +1283,19 @@ func (a *NodeAgent) prune(held map[string]bool) {
 		}
 	}
 	blob.In(a.Paths.Root).GC(keep, a.retain)
+}
+
+// cleanBuilds removes old build output of jobs once an hour, whether or not the coordinator answers. Measuring and
+// removing gigabytes takes a while: it runs beside the sync loop.
+func (a *NodeAgent) cleanBuilds() {
+	if a.Builds == (buildout.Limits{}) || time.Since(a.lastBuilds) <= time.Hour || !a.cleaning.CompareAndSwap(false, true) {
+		return
+	}
+	a.lastBuilds = time.Now()
+	go func() {
+		defer a.cleaning.Store(false)
+		buildout.Clean(a.Paths, a.Builds, a.Logf)
+	}()
 }
 
 // pruneDue prunes an own-home node once an hour.

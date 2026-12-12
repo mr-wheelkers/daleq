@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/buildout"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/plugin"
 	"github.com/mr-wheelkers/daleq/internal/probe"
@@ -506,6 +507,11 @@ func Run(paths store.Paths, id string, opt Options) error {
 		return fail(fmt.Errorf("cwd: %s is not a directory", spec.Cwd))
 	}
 
+	// Build output the job leaves outside its checkout is noted now, for the node to remove once it is old. What a
+	// failed or cancelled job left counts as well.
+	builds := buildout.Begin(paths, id, spec.Cmd, spec.Cwd, buildout.EnvMap(buildEnv(spec.Path, spec.Env)), s.note)
+	defer builds.End()
+
 	if spec.Plugin != "" {
 		return s.runPlugin(spec, w, fail)
 	}
@@ -518,6 +524,7 @@ func Run(paths store.Paths, id string, opt Options) error {
 	cmd.Dir = spec.Cwd
 	cmd.Env = buildEnv(spec.Path, spec.Env)
 	r := s.exec(cmd, w)
+	builds.End() // before the outcome is out: whoever waits for the job finds its leftovers accounted for
 	if r.StartErr != nil {
 		return fail(fmt.Errorf("start: %w", r.StartErr))
 	}

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/buildout"
 	"github.com/mr-wheelkers/daleq/internal/client"
 	"github.com/mr-wheelkers/daleq/internal/hook"
 	"github.com/mr-wheelkers/daleq/internal/model"
@@ -83,6 +84,8 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 	} else {
 		ok("home uses %.1f MB", float64(size)/(1<<20))
 	}
+
+	doctorBuilds(cl.Paths, ok, warn)
 
 	res, err := cl.Call(server.Request{Op: server.OpPing})
 	if err != nil {
@@ -186,6 +189,36 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 		return 1, nil
 	}
 	return 0, nil
+}
+
+// doctorBuilds reports the build output jobs left on this machine, and a disk that is running full.
+func doctorBuilds(paths store.Paths, ok, warn func(format string, args ...any)) {
+	gb := func(dirs []buildout.Dir) float64 {
+		var n int64
+		for _, d := range dirs {
+			n += d.Bytes
+		}
+		return float64(n) / 1e9
+	}
+	tracked, unproven := buildout.Survey(paths)
+	if len(tracked) > 0 {
+		ok("build output of jobs: %.1f GB in %d folder(s); daleq removes it when unused (build_output_days, build_output_gb)",
+			gb(tracked), len(tracked))
+	}
+	if len(unproven) > 0 {
+		warn("build output daleq never removes, as it cannot tell that a job made it: %.1f GB in %d folder(s); "+
+			"delete what you do not need:", gb(unproven), len(unproven))
+		for i, d := range unproven {
+			if i == 10 {
+				warn("  … and %d more", len(unproven)-i)
+				break
+			}
+			warn("  %.1f GB  %s", float64(d.Bytes)/1e9, d.Path)
+		}
+	}
+	if low := buildout.LowDisk(paths.Root); low != "" {
+		warn("the disk is nearly full: %s", low)
+	}
 }
 
 // claudeConfigDir is Claude Code's configuration directory: $CLAUDE_CONFIG_DIR, or ~/.claude.
