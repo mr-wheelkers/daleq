@@ -73,12 +73,21 @@ func (s Store) Put(r io.Reader, want string) (string, int64, error) {
 		return "", 0, err
 	}
 	if _, err := os.Stat(dst); err == nil {
+		s.Touch(sha)
 		return sha, n, nil // already here
 	}
 	if err := os.Rename(tmp.Name(), dst); err != nil {
 		return "", 0, err
 	}
 	return sha, n, nil
+}
+
+// Touch marks a blob as used now, which is the age GC goes by.
+func (s Store) Touch(sha string) {
+	if Valid(sha) {
+		now := time.Now()
+		_ = os.Chtimes(s.Path(sha), now, now)
+	}
 }
 
 // PutFile stores a file.
@@ -105,9 +114,12 @@ func (s Store) GC(keep map[string]bool, minAge time.Duration) int {
 	removed := 0
 	cutoff := time.Now().Add(-minAge)
 	_ = filepath.WalkDir(s.Root, func(path string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // no store yet, or a file that went away meanwhile: e may be nil
+		}
 		// Temporary files (.put-*, .out-*, .state-*) are left only by a transfer or a daemon that died midway.
 		temp := strings.HasPrefix(e.Name(), ".put-") || strings.HasPrefix(e.Name(), ".out-") || strings.HasPrefix(e.Name(), ".state-")
-		if err != nil || e.IsDir() || (!Valid(e.Name()) && !temp) || keep[e.Name()] {
+		if e.IsDir() || (!Valid(e.Name()) && !temp) || keep[e.Name()] {
 			return nil
 		}
 		before := cutoff

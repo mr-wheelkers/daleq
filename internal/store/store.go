@@ -52,6 +52,9 @@ func (p Paths) Result(id string) string  { return filepath.Join(p.JobDir(id), "r
 func (p Paths) DaemonLog() string        { return filepath.Join(p.Root, "daemon.log") }
 func (p Paths) Pools() string            { return filepath.Join(p.Root, "pools.json") }
 
+// Held is what a node with a home of its own last held for its coordinator.
+func (p Paths) Held() string { return filepath.Join(p.Root, "held.json") }
+
 // HealLog is where the last heal of a pool slot logged to.
 func (p Paths) HealLog(pool, slot string) string {
 	safe := strings.Map(func(r rune) rune {

@@ -30,3 +30,9 @@ func TestPutOpenGC(t *testing.T) {
 		t.Fatal("bad names accepted")
 	}
 }
+
+func TestGCWithoutAStore(t *testing.T) {
+	if n := In(t.TempDir()).GC(nil, 0); n != 0 {
+		t.Fatalf("removed %d blobs of a store that does not exist", n)
+	}
+}

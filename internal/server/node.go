@@ -544,6 +544,7 @@ type NodeAgent struct {
 	more      bool // output is still waiting to be shipped: sync again right away
 	lastPrune time.Time
 	retain    time.Duration
+	savedHeld string       // what held.json holds, to write it only when it changes
 	pending   []NodeReport // launch results not yet reported
 	pids      map[string]int
 	grace     time.Duration
@@ -693,6 +694,7 @@ func (a *NodeAgent) SyncOnce() bool {
 			}
 			delete(a.reported, r.ID)
 		}
+		a.pruneOffline()
 		return false
 	}
 	a.noteSyncWorks()
@@ -742,10 +744,8 @@ func (a *NodeAgent) SyncOnce() bool {
 	a.grace = time.Duration(res.OrphanGraceSec) * time.Second
 	a.own = res.Home != "" && res.Home != a.Info.Home
 	a.retain = time.Duration(res.RetainDays) * 24 * time.Hour
-	if a.own && a.retain > 0 && time.Since(a.lastPrune) > time.Hour {
-		a.lastPrune = time.Now()
-		a.prune(keepIDs(res.Held))
-	}
+	a.saveHeld(res.Start...)
+	a.pruneDue(keepIDs(res.Held))
 	keep := map[string]bool{}
 	for _, h := range res.Held {
 		keep[h.ID] = true
@@ -990,6 +990,8 @@ func (a *NodeAgent) stageInputs(o StartOrder, logf func(string, ...any)) error {
 			if err != nil {
 				return fmt.Errorf("%s of %s: %w", in.Name, in.Job, err)
 			}
+		} else {
+			store.Touch(in.Blob)
 		}
 		// The coordinator checked as; the node checks it again before use, and makes its directories without
 		// passing through a symlink already in the cwd.
@@ -1265,6 +1267,74 @@ func (a *NodeAgent) prune(held map[string]bool) {
 		}
 		os.RemoveAll(a.Paths.JobDir(id))
 	}
+	// The blobs here are copies: the coordinator has every snapshot and output that counts. Only a job being
+	// checked out still reads its own.
+	keep := map[string]bool{}
+	for _, snap := range a.worktrees {
+		for _, sha := range snap.Blobs() {
+			keep[sha] = true
+		}
+	}
+	blob.In(a.Paths.Root).GC(keep, a.retain)
+}
+
+// pruneDue prunes an own-home node once an hour.
+func (a *NodeAgent) pruneDue(held map[string]bool) {
+	if a.own && a.retain > 0 && time.Since(a.lastPrune) > time.Hour {
+		a.lastPrune = time.Now()
+		a.prune(held)
+	}
+}
+
+// heldRecord is held.json: the jobs an own-home node last held, whose outcome the coordinator may not have yet,
+// and the coordinator's retention. A node that restarts while its coordinator is down prunes by it.
+type heldRecord struct {
+	Jobs      []string `json:"jobs"`
+	RetainSec int64    `json:"retain_sec"`
+}
+
+// saveHeld records the jobs the node holds, with those it is about to start.
+func (a *NodeAgent) saveHeld(starting ...StartOrder) {
+	if !a.own {
+		return
+	}
+	ids := keepIDs(a.held)
+	for _, o := range starting {
+		ids[o.ID] = true
+	}
+	rec := heldRecord{Jobs: []string{}, RetainSec: int64(a.retain / time.Second)}
+	for id := range ids {
+		rec.Jobs = append(rec.Jobs, id)
+	}
+	sort.Strings(rec.Jobs)
+	key := fmt.Sprint(rec)
+	if key == a.savedHeld {
+		return
+	}
+	if err := store.WriteJSON(a.Paths.Held(), rec); err != nil {
+		// A stale record could let a job be pruned whose outcome was never sent: better none.
+		_ = os.Remove(a.Paths.Held())
+		a.Logf("node %s: held.json: %v", a.Info.ID, err)
+		return
+	}
+	a.savedHeld = key
+}
+
+// pruneOffline prunes while the coordinator is out of reach, keeping every job it last held here.
+func (a *NodeAgent) pruneOffline() {
+	if time.Since(a.lastPrune) <= time.Hour {
+		return
+	}
+	var rec heldRecord
+	if store.ReadJSON(a.Paths.Held(), &rec) != nil || rec.RetainSec <= 0 {
+		return
+	}
+	held := keepIDs(a.held)
+	for _, id := range rec.Jobs {
+		held[id] = true
+	}
+	a.own, a.retain = true, time.Duration(rec.RetainSec)*time.Second
+	a.pruneDue(held)
 }
 
 type packDone struct {
