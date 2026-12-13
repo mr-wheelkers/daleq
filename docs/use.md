@@ -49,7 +49,7 @@ cmd those arguments are refused (exit 64): pass the whole command as one argumen
 
 Configuration lives in `config.json` in daleq's home. Every key is optional: `cpu_budget`, `io_slots`,
 `aging_minutes`, `starvation_minutes`, `max_timeout_sec`, `reuse_hours`, `retain_days` (7; finished jobs and their
-logs are pruned after this), `build_output_days` (7) and `build_output_gb` (20) ([build output](#build-output-jobs-leave-behind); `-1` = no
+logs are pruned after this), `build_output_days` (7) and `build_output_gb` (20) ([build folders](#build-folders); `-1` = no
 such limit), `poll_millis`, `orphan_grace_sec`, `lease_sec` (30), `no_local_node`, `max_log_mb` (200 per
 job, keeping head and tail; `-1` = no cap), `lease_ttl_sec` (120), `lease_lapse_sec` (900), `lease_max_sec` (7200)
 (agent leases, [plugins.md](plugins.md)), `plugins` (per-plugin settings, [plugins.md](plugins.md)), `ready_hosts` (hosts besides this machine that ready
@@ -58,26 +58,40 @@ probes may reach; none), `discovery` (`"off"`: do not ask or answer on the local
 [cluster.md](cluster.md)), and for a [cluster](cluster.md)'s coordinator `state_every_sec` (300)
 and `max_blob_mb` (4096, the largest blob a member may upload).
 
-## Build output jobs leave behind
+## Build folders
 
-A job that sends its Cargo build to a folder of its own (`CARGO_TARGET_DIR` or Cargo's target-dir option, in its command or its
-environment) leaves gigabytes there. daleq removes them, on the machine they are on: what no job or build has used
-for `build_output_days` (7), and, least recently used first, whatever is over `build_output_gb` (20) in all. The next
-build in such a folder starts cold. To keep a file from it, such as a release binary, declare it with `--output`.
+On the machine you submit from, a job runs in your project, as you would run it yourself: its build goes where
+it would go anyway (`target/`, `build/`…), and daleq never cleans there.
 
-That folder may hold your own files too, so daleq removes only what a job provably made: a profile folder (`debug`,
-`release`, `<target>/release`) with Cargo's `.cargo-lock` in it, which was not there before the job. daleq puts a
-`.daleq-created` file in it; delete that file to keep the folder. Nothing else in the build folder is touched, and
-nothing a running job or build is using.
+A machine that runs jobs for [other machines of a cluster](cluster.md) keeps everything of theirs inside daleq's
+folder ([Home](#home)), and cleans up there and nowhere else. Each job runs in a checkout that goes when it ends,
+and builds in its project's build folder, `builds/<project>` in daleq's folder, which stays between jobs so their
+builds are warm: `$DALEQ_BUILD` names it, and Cargo builds into it (`CARGO_TARGET_DIR` points there unless the
+job sets it). Such a job may not send its Cargo build anywhere else: one whose command or environment sets
+`CARGO_TARGET_DIR` outside daleq's folder is refused, with the reason. A build folder goes when no job has used
+it for `build_output_days` (7), and, least recently used first, while they take more than `build_output_gb` (20)
+in all; never while a job or a build is using it. To keep a file of a build, declare it with `--output`.
 
-Not covered: other build tools, `cargo doc` output, and a path that a script or the command computes (`$(…)`, a
-variable set in the command). `daleq doctor` lists the profile folders it knows of but cannot prove a job made, and
-warns when the disk is nearly full.
+daleq cannot see what a script does: a job that writes elsewhere by other means leaves that behind. `daleq doctor`
+shows how much the build folders take, and warns when the disk of daleq's folder is nearly full.
 
 ## Home
 
-Home is `$DALEQ_HOME`, else `~/Library/Application Support/daleq` (macOS), `$XDG_STATE_HOME/daleq` or
-`~/.local/state/daleq` (Linux), or `%USERPROFILE%\.daleq` (Windows; out of AppData, see [Windows](windows.md)). The
+Home, daleq's folder, is `$DALEQ_HOME`, else the folder chosen with `daleq home PATH` (`/daleq-setup` asks), else
+`~/Library/Application Support/daleq` (macOS), `$XDG_STATE_HOME/daleq` or `~/.local/state/daleq` (Linux), or
+`%USERPROFILE%\.daleq` (Windows; out of AppData, see [Windows](windows.md)).
+
+```bash
+daleq home             # where it is, and how full its disk is
+daleq home --disks     # this machine's disks, with a folder suggested on each
+daleq home /Volumes/Fast/daleq   # move it there: a new or empty folder, while no job runs
+```
+
+Moving stops the daemon, moves job records, configuration and cluster keys, and deletes caches (stored files,
+repository caches, build folders) rather than copying them. The chosen folder is written down in `home.path` in
+the default place, where every daleq process looks; on a disk that is not connected daleq stops with a message
+rather than starting an empty folder elsewhere. A service that sets `DALEQ_HOME` keeps its folder: reinstall it
+after unsetting it. The
 socket is `daleq.sock` there, or `$DALEQ_SOCKET`; when the home path is too long for a unix socket (~104 bytes), daleq
 uses `<hash>.sock` in a short directory only you can open: `$XDG_RUNTIME_DIR/daleq` when that is set (a client and its
 daemon must then see the same `XDG_RUNTIME_DIR`), else `/tmp/daleq-<uid>`. Clients refuse to connect when that

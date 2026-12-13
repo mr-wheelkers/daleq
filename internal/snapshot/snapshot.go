@@ -218,14 +218,8 @@ func Fingerprint(s *model.Snapshot) string {
 // Fetch gets a blob the node does not have yet.
 type Fetch func(sha string) (io.ReadCloser, error)
 
-// Checkout materialises a snapshot for a job on this node and returns the job's working directory. home is the
-// node's daleq home; logf notes what it does in the job's output.
-// access, when set, is told whether this node could fetch the snapshot's remote, each time it tries.
-func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store blob.Store, fetch Fetch, logf func(string, ...any),
-	access func(remote string, ok bool)) (string, error) {
-	if err := Validate(s); err != nil {
-		return "", err
-	}
+// Key names the source a snapshot comes from: its repository cache, and its build folder, are kept by it.
+func Key(s *model.Snapshot) string {
 	key := s.Remote
 	if key == "" {
 		key = "bundle:" + s.Head // no remote: a repository per root commit would be nicer; this is safe
@@ -234,7 +228,18 @@ func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store 
 		}
 	}
 	sum := sha256.Sum256([]byte(key))
-	repo := filepath.Join(home, "repos", hex.EncodeToString(sum[:8])+".git")
+	return hex.EncodeToString(sum[:8])
+}
+
+// Checkout materialises a snapshot for a job on this node and returns the job's working directory. home is the
+// node's daleq home; logf notes what it does in the job's output.
+// access, when set, is told whether this node could fetch the snapshot's remote, each time it tries.
+func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store blob.Store, fetch Fetch, logf func(string, ...any),
+	access func(remote string, ok bool)) (string, error) {
+	if err := Validate(s); err != nil {
+		return "", err
+	}
+	repo := filepath.Join(home, "repos", Key(s)+".git")
 	env := gitEnv("GIT_ALLOW_PROTOCOL=" + allowProtocols)
 	if _, err := os.Stat(repo); err != nil {
 		if err := os.MkdirAll(filepath.Dir(repo), 0o700); err != nil {

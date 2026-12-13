@@ -1,13 +1,9 @@
-// Package buildout keeps track of the build output jobs leave outside their checkout, and removes it once it is
-// old. A job that sets CARGO_TARGET_DIR to a folder of its own leaves gigabytes there that nothing else cleans up.
-//
-// Such a folder may hold the user's files too, so only what a job provably made is ever removed: a Cargo profile
-// directory (it holds Cargo's .cargo-lock) that was not there when the job started and appeared while it ran. It
-// gets a marker file then; a directory without the marker is never touched.
+// Package buildout gives the jobs a machine runs for other machines of a cluster a build folder of their own,
+// inside daleq's folder, and removes those folders once they are old. Such a job may build only there: daleq
+// cleans up inside its folder and nowhere else, so build output elsewhere would stay for good.
 package buildout
 
 import (
-	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -159,45 +155,3 @@ func EnvMap(list []string) map[string]string {
 	}
 	return m
 }
-
-// cargoLock is in every directory Cargo builds a profile into (debug, release, <triple>/release…).
-const cargoLock = ".cargo-lock"
-
-// marker is what daleq puts in a profile directory one of its jobs made. Whoever removes and remakes the
-// directory removes the marker with it, and the directory is no longer daleq's.
-const marker = ".daleq-created"
-
-// realDir reports a directory that is not a symlink.
-func realDir(path string) bool {
-	fi, err := os.Lstat(path)
-	return err == nil && fi.IsDir()
-}
-
-func regular(path string) bool {
-	fi, err := os.Lstat(path)
-	return err == nil && fi.Mode().IsRegular()
-}
-
-// subdirs lists the directories in root and in those, relative to it: the places a profile directory can be
-// (<profile> or <triple>/<profile>). Symlinks are not followed. What is in a profile directory is left out.
-func subdirs(root string) []string {
-	var out []string
-	list := func(rel string) (dirs []string) {
-		entries, _ := os.ReadDir(filepath.Join(root, rel))
-		for _, e := range entries {
-			if e.IsDir() && !strings.HasPrefix(e.Name(), expiredPrefix) {
-				dirs = append(dirs, filepath.Join(rel, e.Name()))
-			}
-		}
-		return dirs
-	}
-	for _, d := range list("") {
-		out = append(out, d)
-		if !isProfile(filepath.Join(root, d)) {
-			out = append(out, list(d)...)
-		}
-	}
-	return out
-}
-
-func isProfile(dir string) bool { return realDir(dir) && regular(filepath.Join(dir, cargoLock)) }

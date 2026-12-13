@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -510,7 +511,7 @@ type NodeAgent struct {
 	// ignored), and UpdateReport gives the news about the last one for the next sync.
 	Update       func(o UpdateOrder)
 	UpdateReport func() *UpdateReport
-	// Builds are the limits on build output jobs left on this machine (zero: none is removed).
+	// Builds are the limits on the build folders of jobs from other machines (zero: none is removed).
 	Builds     buildout.Limits
 	lastBuilds time.Time
 	cleaning   atomic.Bool
@@ -767,7 +768,8 @@ func (a *NodeAgent) SyncOnce() bool {
 		// A job that still runs keeps its checkout, also when the coordinator no longer counts it (it is told to
 		// stop it): removing the directory under a live process breaks it in ways no one sees.
 		if !keep[id] && !a.preparing[id] && !proc.LockHeld(a.Paths.SupervisorLock(id)) {
-			snapshot.Remove(a.Paths.Root, id) // the job is over: its checkout goes, the repository cache stays
+			snapshot.Remove(a.Paths.Root, id)                                              // the job is over: its checkout goes, the repository cache stays
+			buildout.Done(buildout.ForProject(a.Paths, snapshot.Key(a.worktrees[id])), id) // and its build folder
 			delete(a.worktrees, id)
 		}
 	}
@@ -951,10 +953,22 @@ func (a *NodeAgent) prepareAsync(o StartOrder) {
 	if a.learned == nil {
 		a.learned = make(chan learned, 64)
 	}
-	a.preparing[o.ID] = true
 	if a.needsCheckout(o) {
+		// A job from another machine builds only inside daleq's folder, which this node cleans up.
+		build := buildout.ForProject(a.Paths, snapshot.Key(o.Snapshot))
+		o.Spec.Env = buildout.Env(build, o.Spec.Env)
+		cwd := filepath.Join(a.Paths.Root, "work", o.ID, filepath.FromSlash(o.Snapshot.Rel))
+		if dir := buildout.Outside(a.Paths, o.Spec.Cmd, cwd, mergedEnv(o.Spec.Env)); dir != "" {
+			a.pending = append(a.pending, NodeReport{ID: o.ID, Launch: &Launch{Err: buildout.Refusal(a.Paths, dir).Error()}})
+			return
+		}
+		if err := buildout.Use(a.Paths, build, o.ID); err != nil {
+			a.pending = append(a.pending, NodeReport{ID: o.ID, Launch: &Launch{Err: "build folder: " + err.Error()}})
+			return
+		}
 		a.worktrees[o.ID] = o.Snapshot
 	}
+	a.preparing[o.ID] = true
 	_ = os.MkdirAll(a.Paths.JobDir(o.ID), 0o700)
 	go func() {
 		logf := func(format string, args ...any) { a.noteJob(o.ID, format, args...) }
@@ -1285,7 +1299,7 @@ func (a *NodeAgent) prune(held map[string]bool) {
 	blob.In(a.Paths.Root).GC(keep, a.retain)
 }
 
-// cleanBuilds removes old build output of jobs once an hour, whether or not the coordinator answers. Measuring and
+// cleanBuilds removes old build folders once an hour, whether or not the coordinator answers. Measuring and
 // removing gigabytes takes a while: it runs beside the sync loop.
 func (a *NodeAgent) cleanBuilds() {
 	if a.Builds == (buildout.Limits{}) || time.Since(a.lastBuilds) <= time.Hour || !a.cleaning.CompareAndSwap(false, true) {
@@ -1296,6 +1310,15 @@ func (a *NodeAgent) cleanBuilds() {
 		defer a.cleaning.Store(false)
 		buildout.Clean(a.Paths, a.Builds, a.Logf)
 	}()
+}
+
+// mergedEnv is the environment a job's command gets: the daemon's, with the job's own over it.
+func mergedEnv(job map[string]string) map[string]string {
+	env := buildout.EnvMap(os.Environ())
+	for k, v := range job {
+		env[k] = v
+	}
+	return env
 }
 
 // pruneDue prunes an own-home node once an hour.

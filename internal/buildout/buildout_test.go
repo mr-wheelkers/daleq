@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,324 +47,192 @@ func TestRoots(t *testing.T) {
 	}
 }
 
-type fixture struct {
-	t    *testing.T
-	p    store.Paths
-	root string // a build directory that exists
-}
-
-func setup(t *testing.T) fixture {
+func home(t *testing.T) store.Paths {
 	t.Helper()
-	p := store.Paths{Root: t.TempDir()}
-	if err := p.Ensure(); err != nil {
-		t.Fatal(err)
-	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return fixture{t, p, root}
-}
-
-func (f fixture) write(rel string, size int) {
-	f.t.Helper()
-	path := filepath.Join(f.root, rel)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		f.t.Fatal(err)
+	p := store.Paths{Root: root}
+	if err := p.Ensure(); err != nil {
+		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, make([]byte, size), 0o644); err != nil {
-		f.t.Fatal(err)
+	return p
+}
+
+func TestEnvPointsCargoAtTheBuildFolder(t *testing.T) {
+	got := Env("/h/builds/p", map[string]string{"X": "1"})
+	if got["CARGO_TARGET_DIR"] != filepath.Join("/h/builds/p", "cargo") || got["DALEQ_BUILD"] != "/h/builds/p" || got["X"] != "1" {
+		t.Errorf("%v", got)
+	}
+	if got := Env("/b", map[string]string{"CARGO_TARGET_DIR": "/mine"}); got["CARGO_TARGET_DIR"] != "/mine" {
+		t.Errorf("overrode the job's own: %v", got)
 	}
 }
 
-// profile builds into rel as Cargo does.
-func (f fixture) profile(rel string, size int) {
-	f.write(filepath.Join(rel, cargoLock), 0)
-	f.write(filepath.Join(rel, "app"), size)
-}
-
-func (f fixture) begin(job string) *Tracker {
-	return Begin(f.p, job, "cargo build", f.t.TempDir(), map[string]string{"CARGO_TARGET_DIR": f.root}, f.t.Logf)
-}
-
-func (f fixture) job(id string, work func()) {
-	tr := f.begin(id)
-	work()
-	tr.End()
-}
-
-// age makes everything look last used that long ago.
-func (f fixture) age(d time.Duration) {
-	f.t.Helper()
-	at := time.Now().Add(-d)
-	for _, rec := range records(f.p) {
-		if rec.Root != f.root {
-			continue
-		}
-		if err := update(f.p, rec.Root, func(r *record) { r.LastUsed = at }); err != nil {
-			f.t.Fatal(err)
+func TestOutside(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sh")
+	}
+	p := home(t)
+	cwd := filepath.Join(p.Root, "work", "j", "app")
+	env := map[string]string{"HOME": "/users/me", "DALEQ_BUILD": filepath.Join(p.Root, "builds", "k")}
+	for cmd, bad := range map[string]bool{
+		"cargo test": false,
+		"CARGO_TARGET_DIR=$DALEQ_BUILD/fast cargo test":            false,
+		"CARGO_TARGET_DIR=target-2 cargo test":                     false, // in the checkout, which is in daleq's folder
+		"export CARGO_TARGET_DIR=$HOME/forge-target/a; cargo test": true,
+		"cargo build --target-dir /tmp/t":                          true,
+	} {
+		if got := Outside(p, cmd, cwd, env); (got != "") != bad {
+			t.Errorf("%s: %q", cmd, got)
 		}
 	}
-	_ = filepath.Walk(f.root, func(p string, _ os.FileInfo, err error) error {
-		if err == nil {
-			_ = os.Chtimes(p, at, at)
-		}
-		return nil
-	})
-}
-
-func (f fixture) clean(lim Limits) int { return len(Clean(f.p, lim, f.t.Logf)) }
-
-func (f fixture) want(there bool, rels ...string) {
-	f.t.Helper()
-	for _, rel := range rels {
-		if _, err := os.Lstat(filepath.Join(f.root, rel)); (err == nil) != there {
-			f.t.Errorf("%s there: %v, want %v", rel, err == nil, there)
-		}
+	env["CARGO_TARGET_DIR"] = "/elsewhere"
+	if Outside(p, "cargo test", cwd, env) == "" {
+		t.Error("the environment points outside")
+	}
+	if msg := Refusal(p, "/elsewhere").Error(); !strings.Contains(msg, p.Root) || !strings.Contains(msg, "DALEQ_BUILD") {
+		t.Error(msg)
 	}
 }
 
-const week = 7 * 24 * time.Hour
-
-var weekly = Limits{MaxAge: week}
-
-func TestRemovesWhatAJobMadeOnceItIsOld(t *testing.T) {
-	f := setup(t)
-	f.job("j", func() {
-		f.profile("release", 10)
-		f.profile("wasm32-unknown-unknown/debug", 10)
-		f.write("det/hash.txt", 5) // results: not Cargo's
-		f.write("determinism.txt", 5)
-	})
-	if f.clean(weekly) != 0 {
-		t.Fatal("removed fresh build output")
+// project makes a build folder a job used, last at the given age, with size bytes of Cargo output.
+func project(t *testing.T, p store.Paths, key string, size int, age time.Duration) string {
+	t.Helper()
+	build := ForProject(p, key)
+	if err := Use(p, build, "job-"+key); err != nil {
+		t.Fatal(err)
 	}
-	f.age(8 * 24 * time.Hour)
-	if n := f.clean(weekly); n != 2 {
-		t.Errorf("removed %d directories, want 2", n)
+	profile := filepath.Join(build, "cargo", "debug")
+	if err := os.MkdirAll(profile, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	f.want(false, "release", "wasm32-unknown-unknown/debug")
-	f.want(true, "det/hash.txt", "determinism.txt")
-	if left, _ := filepath.Glob(filepath.Join(f.root, expiredPrefix+"*")); len(left) > 0 {
+	for name, n := range map[string]int{".cargo-lock": 0, "app": size} {
+		if err := os.WriteFile(filepath.Join(profile, name), make([]byte, n), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	Done(build, "job-"+key)
+	at := time.Now().Add(-age)
+	if err := os.Chtimes(filepath.Join(build, lastUsedFile), at, at); err != nil {
+		t.Fatal(err)
+	}
+	return build
+}
+
+func there(path string) bool { _, err := os.Stat(path); return err == nil }
+
+func TestCleanRemovesOldFolders(t *testing.T) {
+	p := home(t)
+	old, fresh := project(t, p, "old", 10, 8*24*time.Hour), project(t, p, "fresh", 10, time.Hour)
+	if got := Clean(p, Limits{MaxAge: 7 * 24 * time.Hour}, t.Logf); len(got) != 1 || got[0].Path != old {
+		t.Fatalf("%v", got)
+	}
+	if there(old) || !there(fresh) {
+		t.Errorf("old there %v, fresh there %v", there(old), there(fresh))
+	}
+	if left, _ := filepath.Glob(filepath.Join(Dir(p), expiredPrefix+"*")); len(left) > 0 {
 		t.Errorf("left %v", left)
 	}
 }
 
-func TestNeverRemovesWhatWasThereBefore(t *testing.T) {
-	f := setup(t)
-	f.profile("release", 10)      // the user's own build
-	f.write("debug/notes.txt", 5) // the user's folder, which the job then builds in
-	f.job("j", func() { f.profile("release", 20); f.profile("debug", 10) })
-	f.age(30 * 24 * time.Hour)
-	f.clean(Limits{MaxAge: week, MaxBytes: 1})
-	f.want(true, "release/app", "debug/app", "debug/notes.txt")
-	tracked, unproven := Survey(f.p)
-	if len(tracked) != 0 || len(unproven) != 2 {
-		t.Errorf("tracked %v, unproven %v", tracked, unproven)
+func TestCleanKeepsToTheBudgetLeastRecentlyUsedFirst(t *testing.T) {
+	p := home(t)
+	a, b, c := project(t, p, "a", 1000, 3*time.Hour), project(t, p, "b", 1000, 2*time.Hour), project(t, p, "c", 1000, time.Hour)
+	if got := Clean(p, Limits{MaxBytes: 5000}, t.Logf); len(got) != 0 {
+		t.Fatalf("removed %v under the budget", got)
+	}
+	Clean(p, Limits{MaxBytes: 2500}, t.Logf)
+	if there(a) || !there(b) || !there(c) {
+		t.Errorf("a %v b %v c %v", there(a), there(b), there(c))
 	}
 }
 
-func TestALaterJobResetsTheClock(t *testing.T) {
-	f := setup(t)
-	f.job("one", func() { f.profile("debug", 10) })
-	f.age(8 * 24 * time.Hour)
-	f.job("two", func() {})
-	f.clean(weekly)
-	f.want(true, "debug/app")
-}
-
-func TestABuildByHandResetsTheClock(t *testing.T) {
-	f := setup(t)
-	f.job("one", func() { f.profile("debug", 10) })
-	f.age(8 * 24 * time.Hour)
-	f.write("debug/app", 11)
-	f.clean(weekly)
-	f.want(true, "debug/app")
-}
-
-func TestCleanedAndBuiltAgainByAJob(t *testing.T) {
-	f := setup(t)
-	f.job("one", func() { f.profile("debug", 10) })
-	f.age(time.Hour)
-	f.job("two", func() {
-		_ = os.RemoveAll(filepath.Join(f.root, "debug"))
-		f.profile("debug", 10)
-	})
-	f.age(8 * 24 * time.Hour)
-	f.clean(weekly)
-	f.want(false, "debug")
-}
-
-func TestRemadeByTheUserIsTheUsers(t *testing.T) {
-	f := setup(t)
-	f.job("one", func() { f.profile("debug", 10) })
-	_ = os.RemoveAll(filepath.Join(f.root, "debug"))
-	f.profile("debug", 10)
-	f.job("two", func() {})
-	f.age(30 * 24 * time.Hour)
-	f.clean(weekly)
-	f.want(true, "debug/app")
-}
-
-func TestKeepsADirectoryWhoseMarkerTheUserDeleted(t *testing.T) {
-	f := setup(t)
-	f.job("one", func() { f.profile("debug", 10) })
-	_ = os.Remove(filepath.Join(f.root, "debug", marker))
-	f.job("two", func() { f.write("debug/app", 12) })
-	f.age(30 * 24 * time.Hour)
-	f.clean(Limits{MaxAge: week, MaxBytes: 1})
-	f.want(true, "debug/app")
-}
-
-func TestOverBudgetTheLeastRecentlyUsedGoesFirst(t *testing.T) {
-	f := setup(t)
-	g := f
-	g.root, _ = filepath.EvalSymlinks(t.TempDir())
-	f.job("old", func() { f.profile("debug", 1000) })
-	g.job("new", func() { g.profile("debug", 1000) })
-	f.age(2 * time.Hour)
-	g.age(time.Hour)
-	if f.clean(Limits{MaxBytes: 10_000}) != 0 {
-		t.Error("removed output under the budget")
-	}
-	f.clean(Limits{MaxBytes: 1900})
-	f.want(false, "debug")
-	g.want(true, "debug/app")
-}
-
-func TestLeavesWhatIsInUse(t *testing.T) {
-	f := setup(t)
+func TestCleanLeavesFoldersInUse(t *testing.T) {
+	p := home(t)
 	all := Limits{MaxAge: time.Nanosecond, MaxBytes: 1}
-	// A running job holds its supervisor lock.
-	if err := os.MkdirAll(f.p.JobDir("j"), 0o700); err != nil {
+	build := project(t, p, "k", 10, 30*24*time.Hour)
+
+	// A job that is starting: its supervisor is not running yet.
+	if err := Use(p, build, "starting"); err != nil {
 		t.Fatal(err)
 	}
-	release, err := proc.HoldLock(f.p.SupervisorLock("j"))
+	Clean(p, all, t.Logf)
+	if !there(build) {
+		t.Fatal("removed the folder of a job that is starting")
+	}
+	Done(build, "starting")
+
+	// A running job holds its supervisor lock (and after an hour still counts).
+	if err := Use(p, build, "running"); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * startGrace)
+	_ = os.Chtimes(filepath.Join(build, users, "running"), old, old)
+	_ = os.MkdirAll(p.JobDir("running"), 0o700)
+	release, err := proc.HoldLock(p.SupervisorLock("running"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr := f.begin("j")
-	f.profile("debug", 10)
-	tr.waitClaimed(t)
-	f.clean(all)
-	f.want(true, "debug/app")
-	tr.End()
+	Clean(p, all, t.Logf)
+	if !there(build) {
+		t.Fatal("removed the folder of a running job")
+	}
 	release()
-	// So does a build by hand, with Cargo's own lock.
-	release, err = proc.HoldLock(filepath.Join(f.root, "debug", cargoLock))
+
+	// The node died without saying the job was done: after an hour the note no longer counts.
+	Clean(p, all, t.Logf)
+	if there(build) {
+		t.Fatal("a stale note kept the folder")
+	}
+}
+
+func TestCleanLeavesAFolderCargoIsBuildingIn(t *testing.T) {
+	p := home(t)
+	build := project(t, p, "k", 10, 30*24*time.Hour)
+	release, err := proc.HoldLock(filepath.Join(build, "cargo", "debug", ".cargo-lock"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.clean(all)
-	f.want(true, "debug/app")
-	release()
-	f.clean(all)
-	f.want(false, "debug")
-}
-
-// waitClaimed waits until the running tracker claimed the job's directory: it does so while the job runs.
-func (t *Tracker) waitClaimed(tt *testing.T) {
-	tt.Helper()
-	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-		if recs := records(t.paths); len(recs) == 1 && len(recs[0].list()) == 1 {
-			return
-		}
+	Clean(p, Limits{MaxAge: time.Nanosecond}, t.Logf)
+	if !there(build) {
+		t.Fatal("removed it under a running build")
 	}
-	tt.Fatal("not claimed while the job runs")
+	release()
+	Clean(p, Limits{MaxAge: time.Nanosecond}, t.Logf)
+	if there(build) {
+		t.Fatal("not removed once the build ended")
+	}
 }
 
-func TestFollowsNoSymlinkInsideTheBuildDirectory(t *testing.T) {
-	f := setup(t)
-	outside := fixture{t, f.p, t.TempDir()}
-	outside.profile("precious", 10)
-	f.job("j", func() {
-		if err := os.Symlink(filepath.Join(outside.root, "precious"), filepath.Join(f.root, "release")); err != nil {
-			t.Skip(err)
-		}
-		f.profile("debug", 10)
-	})
-	// The owned directory is later swapped for a link.
-	_ = os.Rename(filepath.Join(f.root, "debug"), filepath.Join(outside.root, "moved"))
-	if err := os.Symlink(filepath.Join(outside.root, "moved"), filepath.Join(f.root, "debug")); err != nil {
+func TestCleanFinishesAnInterruptedCleanup(t *testing.T) {
+	p := home(t)
+	left := filepath.Join(Dir(p), expiredPrefix+"abc", "cargo")
+	if err := os.MkdirAll(left, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	f.age(30 * 24 * time.Hour)
-	f.clean(Limits{MaxAge: week, MaxBytes: 1})
-	outside.want(true, "precious/app", "moved/app")
+	Clean(p, Limits{MaxAge: 7 * 24 * time.Hour}, t.Logf)
+	if there(filepath.Dir(left)) {
+		t.Fatal("left a half-removed folder")
+	}
 }
 
-func TestABuildDirectoryReachedThroughASymlink(t *testing.T) {
-	f := setup(t)
-	link := filepath.Join(t.TempDir(), "link")
-	if err := os.Symlink(f.root, link); err != nil {
+func TestCleanNeverLeavesTheBuildsFolder(t *testing.T) {
+	p := home(t)
+	outside := filepath.Join(p.Root, "jobs", "keep")
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	build := project(t, p, "k", 10, 30*24*time.Hour)
+	if err := os.Symlink(outside, filepath.Join(Dir(p), "linked")); err != nil {
 		t.Skip(err)
 	}
-	tr := Begin(f.p, "j", "cargo build", t.TempDir(), map[string]string{"CARGO_TARGET_DIR": filepath.Join(link, "new")}, t.Logf)
-	f.profile("new/debug", 10)
-	tr.End()
-	f.root = filepath.Join(f.root, "new")
-	f.age(8 * 24 * time.Hour)
-	f.clean(weekly)
-	f.want(false, "debug")
-	f.want(true, ".")
-}
-
-// A record is a file: one that points elsewhere must not get anything else removed.
-func TestARecordCannotPointOutside(t *testing.T) {
-	f := setup(t)
-	f.profile("a/debug", 10)
-	f.write("a/debug/"+marker, 1)
-	root := filepath.Join(f.root, "b")
-	_ = os.Mkdir(root, 0o755)
-	if err := update(f.p, root, func(r *record) {
-		r.Dirs, r.Expired = []string{"../a/debug", "."}, []string{"../a", expiredPrefix + "/../../a"}
-	}); err != nil {
-		t.Fatal(err)
+	if err := os.Symlink(outside, filepath.Join(build, "cargo", "link")); err != nil {
+		t.Skip(err)
 	}
-	f.clean(Limits{MaxAge: time.Nanosecond, MaxBytes: 1})
-	f.want(true, "a/debug/app", "b")
-}
-
-func TestFinishesAnInterruptedCleanup(t *testing.T) {
-	f := setup(t)
-	f.write(expiredPrefix+"abc/app", 10)
-	if err := update(f.p, f.root, func(r *record) { r.Expired = []string{expiredPrefix + "abc"} }); err != nil {
-		t.Fatal(err)
-	}
-	f.clean(weekly)
-	f.want(false, expiredPrefix+"abc")
-}
-
-func TestSurveyFindsWhatOlderJobsLeft(t *testing.T) {
-	f := setup(t)
-	f.profile("release", 10)
-	spec := map[string]any{"cmd": "cargo build", "cwd": t.TempDir(), "env": map[string]string{"CARGO_TARGET_DIR": f.root}}
-	if err := store.WriteJSON(f.p.Spec("old"), spec); err != nil {
-		t.Fatal(err)
-	}
-	if _, unproven := Survey(f.p); len(unproven) != 1 || unproven[0].Path != filepath.Join(f.root, "release") {
-		t.Errorf("%v", unproven)
-	}
-}
-
-func TestCheckoutsAreNotTracked(t *testing.T) {
-	f := setup(t)
-	Begin(f.p, "j", "CARGO_TARGET_DIR=out cargo build", filepath.Join(f.p.Root, "work", "j"), nil, t.Logf).End()
-	if recs := records(f.p); len(recs) != 0 {
-		t.Errorf("%+v", recs)
-	}
-}
-
-func TestLowDisk(t *testing.T) {
-	for _, c := range []struct {
-		free, total uint64
-		low         bool
-	}{{10e9, 490e9, true}, {60e9, 2000e9, false}, {52e9, 490e9, false}, {5e9, 30e9, false}, {2e9, 30e9, true}, {0, 0, false}} {
-		if got := lowDisk(c.free, c.total) != ""; got != c.low {
-			t.Errorf("%v of %v: %v", c.free, c.total, got)
-		}
-	}
-	if _, total, err := diskSpace(t.TempDir()); err != nil || total == 0 {
-		t.Errorf("disk space: %v, %v", total, err)
+	Clean(p, Limits{MaxAge: time.Nanosecond}, t.Logf)
+	if !there(outside) || there(build) {
+		t.Fatalf("outside there %v, build there %v", there(outside), there(build))
 	}
 }

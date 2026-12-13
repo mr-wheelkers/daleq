@@ -6,8 +6,8 @@ daleq keeps its state in its home: `~/Library/Application Support/daleq` (macOS)
 `~/.local/state/daleq` (Linux), `%USERPROFILE%\.daleq` (Windows), or `$DALEQ_HOME`. Each job's command, working
 directory, environment variables passed to it, output and outcome are stored there, readable only by you (on
 Windows the daemon gives its home an access list for you and SYSTEM only, rather than inheriting its parent's), and
-pruned 7 days after the job finishes (`retain_days`). Cargo build output a job left elsewhere is
-[removed too](use.md#build-output-jobs-leave-behind). daleq itself has no telemetry and makes no network
+pruned 7 days after the job finishes (`retain_days`). Jobs from other machines of a cluster check out and build in it too,
+and are [cleaned up there](use.md#build-folders). daleq itself has no telemetry and makes no network
 connections, except between machines you join into a [cluster](cluster.md) yourself (mutual TLS).
 
 ## Permissions

@@ -173,11 +173,16 @@ const usage = `daleq — run long commands for agents without blocking them
   daleq service install|uninstall|status
                                      keep the daemon always on as a launchd agent (macOS) or systemd user unit
                                      (Linux); optional, since any call starts the daemon anyway
+  daleq home [--json]                show daleq's folder: where it keeps its jobs, and where jobs from other
+                                     machines of a cluster build and are cleaned up after
+  daleq home --disks [--json]        list this machine's disks, their free space and a folder on each
+  daleq home PATH                    make PATH (a new or empty folder) daleq's folder: stops the daemon and moves
+                                     the home there (caches are deleted, not moved). Nothing may be running
   daleq version
 
 Exit codes of submit --wait / wait: 0 succeeded, 1 failed, 3 timed out or idle-killed, 4 orphaned / daemon
 unreachable, 5 cancelled, 6 still running when --max-wait ran out (default 540s, DALEQ_MAX_WAIT; 0 = no limit).
-Home: DALEQ_HOME (default: per-OS state dir); socket: DALEQ_SOCKET.
+Home: DALEQ_HOME, else the folder set with daleq home (default: per-OS state dir); socket: DALEQ_SOCKET.
 `
 
 func main() {
@@ -212,7 +217,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 				"packaged apps such as the Claude desktop app cannot use it\n", from, to)
 		}
 	}
-	paths := store.Paths{Root: store.DefaultRoot()}
+	root, source := store.RootSource()
+	paths := store.Paths{Root: root}
+	switch args[0] {
+	case "home", "version", "supervise", "hook":
+		// home moves or fixes the folder; a hook must not get in the way of the session; a supervisor's job runs on.
+	default:
+		if why := store.Missing(root, source); why != "" {
+			fmt.Fprintf(stderr, "daleq: %s\n", why)
+			return 4
+		}
+	}
 	cl, cerr := client.ForHome(paths, true)
 	if cerr != nil {
 		fmt.Fprintf(stderr, "daleq: %v (using this machine's daemon)\n", cerr)
@@ -226,6 +241,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		code, err = serviceCmd(paths, args[1:], stdout)
 	case "stop":
 		code, err = stopCmd(paths, args[1:], stdout)
+	case "home":
+		code, err = homeCmd(paths, source, args[1:], stdout)
 	case "update":
 		code, err = updateCmd(paths, args[1:], stdout, stderr)
 	case "supervise":
@@ -368,6 +385,12 @@ func serve(paths store.Paths, args []string, stderr io.Writer) (int, error) {
 		case <-time.After(time.Second):
 		}
 		release, err = proc.HoldLock(paths.DaemonLock())
+	}
+	if err == nil && os.Getenv("DALEQ_HOME") == "" && store.DefaultRoot() != paths.Root {
+		// daleq home moved the folder while this daemon waited for the lock: the next one starts there.
+		release()
+		fmt.Fprintf(stderr, "daleq's folder moved to %s; this daemon of %s exits\n", store.DefaultRoot(), paths.Root)
+		return 0, nil
 	}
 	if errors.Is(err, proc.ErrLocked) {
 		return 4, fmt.Errorf(voice.Say("another daleq daemon is running for %s", "ANOTHER DAEMON ALREADY CONTROLS %s."), paths.Root)

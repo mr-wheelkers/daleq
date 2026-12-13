@@ -40,9 +40,9 @@ type Config struct {
 	MaxTimeoutSec int `json:"max_timeout_sec,omitempty"`    // cap on any job's timeout; default 6h
 	ReuseHours    int `json:"reuse_hours,omitempty"`        // a success is reused by key for this long; default 24
 	RetainDays    int `json:"retain_days,omitempty"`        // finished jobs and logs are pruned after; default 7
-	// Cargo build output that jobs left outside their checkout (internal/buildout) is removed on the machine it is
-	// on when unused for BuildOutputDays (default 7), or, oldest first, while it takes more than BuildOutputGB
-	// (default 20); -1 = no such limit.
+	// The build folders of jobs this machine runs for other machines of a cluster (internal/buildout) are removed
+	// when unused for BuildOutputDays (default 7), or, least recently used first, while they take more than
+	// BuildOutputGB (default 20); -1 = no such limit.
 	BuildOutputDays int `json:"build_output_days,omitempty"`
 	BuildOutputGB   int `json:"build_output_gb,omitempty"`
 	PollMillis      int `json:"poll_millis,omitempty"`      // how often supervisors' status is read; default 500
