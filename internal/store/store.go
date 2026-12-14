@@ -22,11 +22,63 @@ import (
 // Paths of daleq's home.
 type Paths struct{ Root string }
 
-// DefaultRoot is $DALEQ_HOME, else a per-OS state directory.
+// DefaultRoot is $DALEQ_HOME, else the folder chosen with `daleq home` (ChosenRoot), else a per-OS state
+// directory (BaseRoot).
 func DefaultRoot() string {
+	root, _ := RootSource()
+	return root
+}
+
+// Where the home comes from, as RootSource says.
+const (
+	FromEnv     = "DALEQ_HOME"
+	FromChoice  = "chosen with daleq home"
+	FromDefault = "the default"
+)
+
+// RootSource is DefaultRoot and where it comes from.
+func RootSource() (root, source string) {
 	if h := os.Getenv("DALEQ_HOME"); h != "" {
-		return h
+		return h, FromEnv
 	}
+	base := BaseRoot()
+	if chosen := ChosenRoot(base); chosen != "" {
+		return chosen, FromChoice
+	}
+	return base, FromDefault
+}
+
+// PointerFile is where the folder chosen with `daleq home` is written down: in the per-OS state directory, where
+// every daleq process looks first.
+func PointerFile(base string) string { return filepath.Join(base, "home.path") }
+
+// ChosenRoot is the folder written in base's pointer file, or "" when there is none.
+func ChosenRoot(base string) string {
+	data, err := os.ReadFile(PointerFile(base))
+	if err != nil {
+		return ""
+	}
+	if p := strings.TrimSpace(string(data)); filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	return ""
+}
+
+// Missing explains a chosen home that is not there, its disk not connected, say: daleq must not start an empty
+// one in its place, on whatever disk holds the mount point. "" when the home is there or was not chosen.
+func Missing(root, source string) string {
+	if source != FromChoice {
+		return ""
+	}
+	if fi, err := os.Stat(root); err == nil && fi.IsDir() {
+		return ""
+	}
+	return fmt.Sprintf("daleq's folder %s is not there: is its disk connected? (`daleq home` shows it, "+
+		"`daleq home PATH` moves it, deleting %s puts it back in the default place)", root, PointerFile(BaseRoot()))
+}
+
+// BaseRoot is the per-OS state directory: the home unless DALEQ_HOME or `daleq home` say otherwise.
+func BaseRoot() string {
 	home, _ := os.UserHomeDir()
 	switch runtime.GOOS {
 	case "darwin":
@@ -51,6 +103,9 @@ func (p Paths) Spec(id string) string    { return filepath.Join(p.JobDir(id), "s
 func (p Paths) Result(id string) string  { return filepath.Join(p.JobDir(id), "result.json") }
 func (p Paths) DaemonLog() string        { return filepath.Join(p.Root, "daemon.log") }
 func (p Paths) Pools() string            { return filepath.Join(p.Root, "pools.json") }
+
+// Held is what a node with a home of its own last held for its coordinator.
+func (p Paths) Held() string { return filepath.Join(p.Root, "held.json") }
 
 // HealLog is where the last heal of a pool slot logged to.
 func (p Paths) HealLog(pool, slot string) string {

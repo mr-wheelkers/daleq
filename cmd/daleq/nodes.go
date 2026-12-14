@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -28,7 +29,11 @@ func nodeCmd(paths store.Paths, args []string, stderr io.Writer) (int, error) {
 		return 64, err
 	}
 	host, _ := os.Hostname()
-	agent := &server.NodeAgent{Paths: paths, Launch: launchSupervisor,
+	var cfg server.Config
+	if err := store.ReadJSON(paths.Config(), &cfg); err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(stderr, "daleq: %s: %v (using defaults)\n", paths.Config(), err)
+	}
+	agent := &server.NodeAgent{Paths: paths, Launch: launchSupervisor, Builds: cfg.WithDefaults().BuildLimits(),
 		Info:  server.NodeInfo{ID: *id, Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH, CPUBudget: *cpu, Version: server.Version},
 		Coord: client.Coordinator{Client: client.Client{Paths: paths}}, Every: time.Duration(*every) * time.Millisecond,
 		Logf: func(format string, args ...any) {

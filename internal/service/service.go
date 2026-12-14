@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/mr-wheelkers/daleq/internal/proc"
+	"github.com/mr-wheelkers/daleq/internal/store"
 )
 
 // Label is the launchd label; Unit the systemd unit name.
@@ -268,6 +269,9 @@ func (m Manager) ServesHome(root string) bool {
 		return false
 	}
 	home := filepath.Join(m.HomeDir, "Library", "Application Support", "daleq")
+	if chosen := store.ChosenRoot(home); chosen != "" {
+		home = chosen // daleq home moved it: the agent's daemon finds it the same way
+	}
 	const key = "<key>DALEQ_HOME</key><string>"
 	if _, rest, ok := strings.Cut(string(data), key); ok {
 		if v, _, ok := strings.Cut(rest, "</string>"); ok {
@@ -275,6 +279,17 @@ func (m Manager) ServesHome(root string) bool {
 		}
 	}
 	return filepath.Clean(home) == filepath.Clean(root)
+}
+
+// PinsHome reports whether the installed service sets DALEQ_HOME, which would keep its daemon in that folder
+// whatever `daleq home` chooses; file is the service's file.
+func (m Manager) PinsHome() (bool, string) {
+	file, err := m.File()
+	if err != nil {
+		return false, ""
+	}
+	data, err := os.ReadFile(file)
+	return err == nil && strings.Contains(string(data), "DALEQ_HOME"), file
 }
 
 // Kickstart asks launchd to start the agent now (a no-op while it runs). macOS only.

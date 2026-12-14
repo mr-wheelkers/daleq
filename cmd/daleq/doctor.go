@@ -12,7 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mr-wheelkers/daleq/internal/buildout"
 	"github.com/mr-wheelkers/daleq/internal/client"
+	"github.com/mr-wheelkers/daleq/internal/disks"
 	"github.com/mr-wheelkers/daleq/internal/hook"
 	"github.com/mr-wheelkers/daleq/internal/model"
 	"github.com/mr-wheelkers/daleq/internal/plugin"
@@ -83,6 +85,8 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 	} else {
 		ok("home uses %.1f MB", float64(size)/(1<<20))
 	}
+
+	doctorBuilds(cl.Paths, ok, warn)
 
 	res, err := cl.Call(server.Request{Op: server.OpPing})
 	if err != nil {
@@ -186,6 +190,21 @@ func doctor(cl client.Client, stdout io.Writer) (int, error) {
 		return 1, nil
 	}
 	return 0, nil
+}
+
+// doctorBuilds reports the build folders of jobs from other machines, and a disk that is running full.
+func doctorBuilds(paths store.Paths, ok, warn func(format string, args ...any)) {
+	if folders := buildout.List(paths); len(folders) > 0 {
+		var n int64
+		for _, f := range folders {
+			n += f.Bytes
+		}
+		ok("build folders of jobs from other machines: %s in %d; removed when unused (build_output_days, build_output_gb)",
+			disks.GB(uint64(n)), len(folders))
+	}
+	if low := disks.Low(paths.Root); low != "" {
+		warn("the disk of daleq's folder is nearly full: %s (`daleq home --disks` lists others)", low)
+	}
 }
 
 // claudeConfigDir is Claude Code's configuration directory: $CLAUDE_CONFIG_DIR, or ~/.claude.

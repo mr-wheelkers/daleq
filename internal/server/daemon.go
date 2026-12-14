@@ -20,6 +20,7 @@ import (
 
 	"github.com/mr-wheelkers/daleq/internal/awake"
 	"github.com/mr-wheelkers/daleq/internal/blob"
+	"github.com/mr-wheelkers/daleq/internal/buildout"
 	"github.com/mr-wheelkers/daleq/internal/capability"
 	"github.com/mr-wheelkers/daleq/internal/fingerprint"
 	"github.com/mr-wheelkers/daleq/internal/model"
@@ -32,16 +33,21 @@ import (
 
 // Config of the daemon, from config.json in daleq's home; zero values take the defaults.
 type Config struct {
-	CPUBudget      int `json:"cpu_budget,omitempty"`         // weight units of CPU jobs at once; default: cores
-	IOSlots        int `json:"io_slots,omitempty"`           // IO jobs at once; default 32
-	AgingMinutes   int `json:"aging_minutes,omitempty"`      // +1 priority per this many minutes queued; default 5
-	StarvationMin  int `json:"starvation_minutes,omitempty"` // a CPU job blocked this long stops back-filling; default 10
-	MaxTimeoutSec  int `json:"max_timeout_sec,omitempty"`    // cap on any job's timeout; default 6h
-	ReuseHours     int `json:"reuse_hours,omitempty"`        // a success is reused by key for this long; default 24
-	RetainDays     int `json:"retain_days,omitempty"`        // finished jobs and logs are pruned after; default 7
-	PollMillis     int `json:"poll_millis,omitempty"`        // how often supervisors' status is read; default 500
-	OrphanGraceSec int `json:"orphan_grace_sec,omitempty"`   // a started job without a live supervisor after this is orphaned; default 10
-	LeaseSec       int `json:"lease_sec,omitempty"`          // a node that has not synced for this long loses its running jobs; default 30
+	CPUBudget     int `json:"cpu_budget,omitempty"`         // weight units of CPU jobs at once; default: cores
+	IOSlots       int `json:"io_slots,omitempty"`           // IO jobs at once; default 32
+	AgingMinutes  int `json:"aging_minutes,omitempty"`      // +1 priority per this many minutes queued; default 5
+	StarvationMin int `json:"starvation_minutes,omitempty"` // a CPU job blocked this long stops back-filling; default 10
+	MaxTimeoutSec int `json:"max_timeout_sec,omitempty"`    // cap on any job's timeout; default 6h
+	ReuseHours    int `json:"reuse_hours,omitempty"`        // a success is reused by key for this long; default 24
+	RetainDays    int `json:"retain_days,omitempty"`        // finished jobs and logs are pruned after; default 7
+	// The build folders of jobs this machine runs for other machines of a cluster (internal/buildout) are removed
+	// when unused for BuildOutputDays (default 7), or, least recently used first, while they take more than
+	// BuildOutputGB (default 20); -1 = no such limit.
+	BuildOutputDays int `json:"build_output_days,omitempty"`
+	BuildOutputGB   int `json:"build_output_gb,omitempty"`
+	PollMillis      int `json:"poll_millis,omitempty"`      // how often supervisors' status is read; default 500
+	OrphanGraceSec  int `json:"orphan_grace_sec,omitempty"` // a started job without a live supervisor after this is orphaned; default 10
+	LeaseSec        int `json:"lease_sec,omitempty"`        // a node that has not synced for this long loses its running jobs; default 30
 	// NoLocalNode leaves running jobs to nodes started separately (`daleq node`); the daemon only coordinates.
 	NoLocalNode bool `json:"no_local_node,omitempty"`
 	MaxLogMB    int  `json:"max_log_mb,omitempty"` // per-job output cap, keeping head and tail; default 200, -1 = no cap
@@ -98,7 +104,18 @@ func (c Config) withDefaults() Config {
 	if c.MaxLogMB == 0 {
 		c.MaxLogMB = 200
 	}
+	if c.BuildOutputDays == 0 {
+		c.BuildOutputDays = 7
+	}
+	if c.BuildOutputGB == 0 {
+		c.BuildOutputGB = 20
+	}
 	return c
+}
+
+// BuildLimits are the limits on build output jobs left behind.
+func (c Config) BuildLimits() buildout.Limits {
+	return buildout.Limits{MaxAge: time.Duration(c.BuildOutputDays) * 24 * time.Hour, MaxBytes: int64(c.BuildOutputGB) * 1e9}
 }
 
 // Launcher starts the supervisor of a job and returns its pid.
@@ -260,7 +277,7 @@ func (d *Daemon) Start() {
 	if !d.Config.NoLocalNode {
 		agent := &NodeAgent{Paths: d.Paths, Info: d.LocalNodeInfo(), Launch: d.Launch, Signal: d.SignalSupervisor,
 			Coord: direct{d}, Every: time.Duration(d.Config.PollMillis) * time.Millisecond, Logf: d.Logf,
-			Detect: true, PluginConfig: d.Config.Plugins,
+			Detect: true, PluginConfig: d.Config.Plugins, Builds: d.Config.BuildLimits(),
 			Wake: func() <-chan struct{} {
 				d.mu.Lock()
 				defer d.mu.Unlock()

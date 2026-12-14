@@ -20,14 +20,17 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mr-wheelkers/daleq/internal/awake"
 	"github.com/mr-wheelkers/daleq/internal/blob"
+	"github.com/mr-wheelkers/daleq/internal/buildout"
 	"github.com/mr-wheelkers/daleq/internal/capability"
 	"github.com/mr-wheelkers/daleq/internal/cluster"
 	"github.com/mr-wheelkers/daleq/internal/model"
@@ -508,6 +511,10 @@ type NodeAgent struct {
 	// ignored), and UpdateReport gives the news about the last one for the next sync.
 	Update       func(o UpdateOrder)
 	UpdateReport func() *UpdateReport
+	// Builds are the limits on the build folders of jobs from other machines (zero: none is removed).
+	Builds     buildout.Limits
+	lastBuilds time.Time
+	cleaning   atomic.Bool
 	// Promoted is closed when this node became the coordinator.
 	Promoted chan struct{}
 	// Awake holds this machine awake while the node runs jobs that count (nil = never: the coordinator's own node,
@@ -544,6 +551,7 @@ type NodeAgent struct {
 	more      bool // output is still waiting to be shipped: sync again right away
 	lastPrune time.Time
 	retain    time.Duration
+	savedHeld string       // what held.json holds, to write it only when it changes
 	pending   []NodeReport // launch results not yet reported
 	pids      map[string]int
 	grace     time.Duration
@@ -654,6 +662,7 @@ func (a *NodeAgent) SyncOnce() bool {
 		a.Info.Home = a.Paths.HomeID()
 	}
 	a.refreshInfo()
+	a.cleanBuilds()
 	a.collectPrepared()
 	a.collectPacked()
 	a.collectLearned()
@@ -693,6 +702,7 @@ func (a *NodeAgent) SyncOnce() bool {
 			}
 			delete(a.reported, r.ID)
 		}
+		a.pruneOffline()
 		return false
 	}
 	a.noteSyncWorks()
@@ -742,10 +752,8 @@ func (a *NodeAgent) SyncOnce() bool {
 	a.grace = time.Duration(res.OrphanGraceSec) * time.Second
 	a.own = res.Home != "" && res.Home != a.Info.Home
 	a.retain = time.Duration(res.RetainDays) * 24 * time.Hour
-	if a.own && a.retain > 0 && time.Since(a.lastPrune) > time.Hour {
-		a.lastPrune = time.Now()
-		a.prune(keepIDs(res.Held))
-	}
+	a.saveHeld(res.Start...)
+	a.pruneDue(keepIDs(res.Held))
 	keep := map[string]bool{}
 	for _, h := range res.Held {
 		keep[h.ID] = true
@@ -760,7 +768,8 @@ func (a *NodeAgent) SyncOnce() bool {
 		// A job that still runs keeps its checkout, also when the coordinator no longer counts it (it is told to
 		// stop it): removing the directory under a live process breaks it in ways no one sees.
 		if !keep[id] && !a.preparing[id] && !proc.LockHeld(a.Paths.SupervisorLock(id)) {
-			snapshot.Remove(a.Paths.Root, id) // the job is over: its checkout goes, the repository cache stays
+			snapshot.Remove(a.Paths.Root, id)                                              // the job is over: its checkout goes, the repository cache stays
+			buildout.Done(buildout.ForProject(a.Paths, snapshot.Key(a.worktrees[id])), id) // and its build folder
 			delete(a.worktrees, id)
 		}
 	}
@@ -944,10 +953,22 @@ func (a *NodeAgent) prepareAsync(o StartOrder) {
 	if a.learned == nil {
 		a.learned = make(chan learned, 64)
 	}
-	a.preparing[o.ID] = true
 	if a.needsCheckout(o) {
+		// A job from another machine builds only inside daleq's folder, which this node cleans up.
+		build := buildout.ForProject(a.Paths, snapshot.Key(o.Snapshot))
+		o.Spec.Env = buildout.Env(build, o.Spec.Env)
+		cwd := filepath.Join(a.Paths.Root, "work", o.ID, filepath.FromSlash(o.Snapshot.Rel))
+		if dir := buildout.Outside(a.Paths, o.Spec.Cmd, cwd, mergedEnv(o.Spec.Env)); dir != "" {
+			a.pending = append(a.pending, NodeReport{ID: o.ID, Launch: &Launch{Err: buildout.Refusal(a.Paths, dir).Error()}})
+			return
+		}
+		if err := buildout.Use(a.Paths, build, o.ID); err != nil {
+			a.pending = append(a.pending, NodeReport{ID: o.ID, Launch: &Launch{Err: "build folder: " + err.Error()}})
+			return
+		}
 		a.worktrees[o.ID] = o.Snapshot
 	}
+	a.preparing[o.ID] = true
 	_ = os.MkdirAll(a.Paths.JobDir(o.ID), 0o700)
 	go func() {
 		logf := func(format string, args ...any) { a.noteJob(o.ID, format, args...) }
@@ -990,6 +1011,8 @@ func (a *NodeAgent) stageInputs(o StartOrder, logf func(string, ...any)) error {
 			if err != nil {
 				return fmt.Errorf("%s of %s: %w", in.Name, in.Job, err)
 			}
+		} else {
+			store.Touch(in.Blob)
 		}
 		// The coordinator checked as; the node checks it again before use, and makes its directories without
 		// passing through a symlink already in the cwd.
@@ -1265,6 +1288,96 @@ func (a *NodeAgent) prune(held map[string]bool) {
 		}
 		os.RemoveAll(a.Paths.JobDir(id))
 	}
+	// The blobs here are copies: the coordinator has every snapshot and output that counts. Only a job being
+	// checked out still reads its own.
+	keep := map[string]bool{}
+	for _, snap := range a.worktrees {
+		for _, sha := range snap.Blobs() {
+			keep[sha] = true
+		}
+	}
+	blob.In(a.Paths.Root).GC(keep, a.retain)
+}
+
+// cleanBuilds removes old build folders once an hour, whether or not the coordinator answers. Measuring and
+// removing gigabytes takes a while: it runs beside the sync loop.
+func (a *NodeAgent) cleanBuilds() {
+	if a.Builds == (buildout.Limits{}) || time.Since(a.lastBuilds) <= time.Hour || !a.cleaning.CompareAndSwap(false, true) {
+		return
+	}
+	a.lastBuilds = time.Now()
+	go func() {
+		defer a.cleaning.Store(false)
+		buildout.Clean(a.Paths, a.Builds, a.Logf)
+	}()
+}
+
+// mergedEnv is the environment a job's command gets: the daemon's, with the job's own over it.
+func mergedEnv(job map[string]string) map[string]string {
+	env := buildout.EnvMap(os.Environ())
+	for k, v := range job {
+		env[k] = v
+	}
+	return env
+}
+
+// pruneDue prunes an own-home node once an hour.
+func (a *NodeAgent) pruneDue(held map[string]bool) {
+	if a.own && a.retain > 0 && time.Since(a.lastPrune) > time.Hour {
+		a.lastPrune = time.Now()
+		a.prune(held)
+	}
+}
+
+// heldRecord is held.json: the jobs an own-home node last held, whose outcome the coordinator may not have yet,
+// and the coordinator's retention. A node that restarts while its coordinator is down prunes by it.
+type heldRecord struct {
+	Jobs      []string `json:"jobs"`
+	RetainSec int64    `json:"retain_sec"`
+}
+
+// saveHeld records the jobs the node holds, with those it is about to start.
+func (a *NodeAgent) saveHeld(starting ...StartOrder) {
+	if !a.own {
+		return
+	}
+	ids := keepIDs(a.held)
+	for _, o := range starting {
+		ids[o.ID] = true
+	}
+	rec := heldRecord{Jobs: []string{}, RetainSec: int64(a.retain / time.Second)}
+	for id := range ids {
+		rec.Jobs = append(rec.Jobs, id)
+	}
+	sort.Strings(rec.Jobs)
+	key := fmt.Sprint(rec)
+	if key == a.savedHeld {
+		return
+	}
+	if err := store.WriteJSON(a.Paths.Held(), rec); err != nil {
+		// A stale record could let a job be pruned whose outcome was never sent: better none.
+		_ = os.Remove(a.Paths.Held())
+		a.Logf("node %s: held.json: %v", a.Info.ID, err)
+		return
+	}
+	a.savedHeld = key
+}
+
+// pruneOffline prunes while the coordinator is out of reach, keeping every job it last held here.
+func (a *NodeAgent) pruneOffline() {
+	if time.Since(a.lastPrune) <= time.Hour {
+		return
+	}
+	var rec heldRecord
+	if store.ReadJSON(a.Paths.Held(), &rec) != nil || rec.RetainSec <= 0 {
+		return
+	}
+	held := keepIDs(a.held)
+	for _, id := range rec.Jobs {
+		held[id] = true
+	}
+	a.own, a.retain = true, time.Duration(rec.RetainSec)*time.Second
+	a.pruneDue(held)
 }
 
 type packDone struct {

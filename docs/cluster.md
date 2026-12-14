@@ -46,7 +46,8 @@ daleq cluster backup-ca DIR                     # keep the CA key safe (needed t
   binary patch of everything uncommitted, untracked files included (ignored ones are not). It is built in a
   throwaway index, so your repository, index and stash are never touched. A node on another machine keeps one
   repository cache per source, fetches only what it lacks, checks the job out in a worktree of its own and runs it
-  at the same relative directory; the worktree goes when the job ends. On the machine it came from a job runs in
+  at the same relative directory; the worktree goes when the job ends. It builds in its project's build folder
+  inside daleq's folder, and nowhere else: see [Build folders](use.md#build-folders). On the machine it came from a job runs in
   place. `--here` (MCP `here`) keeps a job on its own machine; jobs outside git always stay there.
 - **Pipelines.** A chain of jobs can cross machines, each job's outputs travelling to the next: see
   [pipelines.md](pipelines.md).
