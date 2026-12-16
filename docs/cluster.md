@@ -81,6 +81,9 @@ daleq cluster backup-ca DIR                     # keep the CA key safe (needed t
   network, not a VPN or another subnet: there, give the coordinator a name that stays (`cluster init --advertise
   NAME`). `"discovery": "off"` in `config.json` stops a coordinator from answering and a node from asking; a
   coordinator that listens on this machine only (`--listen 127.0.0.1:…`) never answers.
+  Commands run on a node (`daleq submit`, `daleq list`, …) look the same way when the saved address cannot be
+  reached: the address the node joined with, the other members' addresses, then the local network. They use what
+  answers with the cluster's certificate for that one command; only the daemon changes the saved address.
 
 **Windows nodes.** A Windows machine joins like any other (`daleq.exe cluster join …`). Jobs run under `cmd.exe` by
 default; `--shell powershell|pwsh|bash|sh|cmd` picks another and sends the job to a node that has it. Each command

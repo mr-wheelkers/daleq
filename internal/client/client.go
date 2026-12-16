@@ -50,6 +50,8 @@ type Client struct {
 type Remote struct {
 	mu   sync.Mutex
 	addr string // host:port
+	// tried are the addresses this process already tried for the coordinator (Client.reroute).
+	tried map[string]bool
 	TLS  *tls.Config
 	http *http.Client // calls (sync, submit…): short requests that must never wait behind a transfer
 	bulk *http.Client // blob transfers, on connections of their own
@@ -246,7 +248,7 @@ func (c Client) Call(req server.Request) (server.Response, error) {
 	}
 	if c.Cluster && req.Op == server.OpSubmit && req.Job != nil && req.Job.Snapshot == nil && !req.Job.Here && req.Job.Cwd != "" {
 		err := c.attachSnapshot(req.Job)
-		if err != nil && isUnreachable(err) && c.useJoined() {
+		if err != nil && isUnreachable(err) && c.reroute() {
 			err = c.attachSnapshot(req.Job)
 		}
 		if err != nil {
@@ -254,7 +256,7 @@ func (c Client) Call(req server.Request) (server.Response, error) {
 		}
 	}
 	res, err := c.send(req)
-	if err != nil && isUnreachable(err) && c.useJoined() {
+	if err != nil && isUnreachable(err) && c.reroute() {
 		res, err = c.send(req)
 	}
 	if err != nil && c.AutoStart && isUnreachable(err) && c.Remote == nil {
@@ -351,17 +353,59 @@ func checkClaudeDeny(j model.Request) error {
 	return nil
 }
 
-// useJoined points a node's client back at the address it joined with, when the coordinator was last followed under
-// another name and that one no longer answers. It reports whether it changed anything.
-func (c Client) useJoined() bool {
-	if c.Remote == nil {
+// reroute points a node's client at another address of its coordinator, when the saved one cannot be reached: a
+// name that stopped resolving, an address the router gave to something else. The node's daemon may still be
+// talking to the coordinator over a connection it opened earlier, so the saved address being dead says little. The
+// client looks where the daemon looks: the address the node joined with, the other members' addresses, and then
+// whoever answers for this cluster on the local network. An address counts only when it answers over TLS with a
+// certificate of the cluster's CA. Each is tried once per process. It reports whether the client now points at an
+// address that answered.
+func (c Client) reroute() bool {
+	r := c.Remote
+	if r == nil {
 		return false
 	}
 	cfg, err := cluster.Load(c.Paths)
-	if err != nil || cfg.Role != cluster.Node || cfg.Joined == "" || cfg.Joined == c.Remote.Addr() {
+	if err != nil || cfg.Role != cluster.Node {
 		return false
 	}
-	c.Remote.SetAddr(cfg.Joined)
+	try := func(addrs []string) bool {
+		for _, a := range addrs {
+			if a == "" || !r.firstTry(a) {
+				continue
+			}
+			probe := Client{Paths: c.Paths, Remote: NewRemote(a, r.TLS)}
+			if _, err := probe.sendHTTPS(server.Request{Schema: model.SchemaVersion, Op: server.OpPing}); err == nil {
+				r.SetAddr(a)
+				return true
+			}
+		}
+		return false
+	}
+	r.firstTry(r.Addr())
+	if try(append([]string{cfg.Joined}, cluster.LoadPeers(c.Paths)...)) {
+		return true
+	}
+	var local server.Config
+	if _ = store.ReadJSON(c.Paths.Config(), &local); local.Discovery == "off" || !r.firstTry("(local network)") {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return try(cluster.Discover(ctx, cfg.CAFingerprint, cluster.Port(cfg.Coordinator), 2*time.Second))
+}
+
+// firstTry notes that addr is being tried and says whether that is the first time.
+func (r *Remote) firstTry(addr string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.tried == nil {
+		r.tried = map[string]bool{}
+	}
+	if r.tried[addr] {
+		return false
+	}
+	r.tried[addr] = true
 	return true
 }
 
@@ -676,6 +720,11 @@ func (c Client) Blob(sha string) (io.ReadCloser, error) {
 	}
 	res, err := c.Remote.bulk.Do(req)
 	if err != nil {
+		if isUnreachable(err) && c.reroute() {
+			g.stop()
+			cancel()
+			return c.Blob(sha)
+		}
 		return fail(err)
 	}
 	if res.StatusCode != http.StatusOK {
