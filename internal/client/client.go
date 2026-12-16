@@ -52,9 +52,9 @@ type Remote struct {
 	addr string // host:port
 	// tried are the addresses this process already tried for the coordinator (Client.reroute).
 	tried map[string]bool
-	TLS  *tls.Config
-	http *http.Client // calls (sync, submit…): short requests that must never wait behind a transfer
-	bulk *http.Client // blob transfers, on connections of their own
+	TLS   *tls.Config
+	http  *http.Client // calls (sync, submit…): short requests that must never wait behind a transfer
+	bulk  *http.Client // blob transfers, on connections of their own
 }
 
 // Addr is where the coordinator is.
