@@ -57,6 +57,9 @@ type Spec struct {
 	LogCapBytes int64    `json:"log_cap_bytes,omitempty"`
 	Shell       string   `json:"shell,omitempty"`   // "" (sh / cmd.exe), sh, bash, cmd, powershell, pwsh
 	Outputs     []string `json:"outputs,omitempty"` // read by the node when the job succeeds (pipelines)
+	// Kind is the job's kind, "io" for one that mostly waits. On macOS every other job is started with application
+	// policy (proc.AppPolicy), unless its env sets DALEQ_APP_POLICY=0.
+	Kind string `json:"kind,omitempty"`
 }
 
 // Options tune a run; tests shorten the intervals.
@@ -177,6 +180,7 @@ type session struct {
 	lastOutput time.Time
 	progress   *model.Progress // a plugin's latest count; copied into st on each status write
 	inExec     atomic.Bool     // a step runs: its watchdog loop persists status, Progress must not write it itself
+	appPolicy  bool            // commands start with application policy (macOS; see proc.AppPolicy)
 
 	st         model.Status // written by the supervisor's main goroutine only
 	lastStatus time.Time
@@ -261,6 +265,9 @@ const maxCapture = 8 << 20
 func (s *session) exec(cmd *exec.Cmd, w watch) stepResult {
 	began := time.Now()
 	m := &matcher{failOn: w.FailOn, readyOn: w.ReadyOn}
+	if s.appPolicy {
+		cmd = proc.AppPolicy(cmd)
+	}
 	proc.NewGroup(cmd)
 	devnull, err := os.Open(os.DevNull)
 	if err != nil {
@@ -478,6 +485,7 @@ func Run(paths store.Paths, id string, opt Options) error {
 	if err := store.ReadJSON(paths.Spec(id), &spec); err != nil {
 		return fail(fmt.Errorf("read spec: %w", err))
 	}
+	s.appPolicy = spec.Kind != string(model.IO) && spec.Env["DALEQ_APP_POLICY"] != "0"
 	var w watch
 	if spec.FailOn != "" {
 		if w.FailOn, err = regexp.Compile(spec.FailOn); err != nil {

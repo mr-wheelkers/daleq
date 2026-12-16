@@ -140,19 +140,18 @@ unit (Linux) that runs `daleq serve --standby`: if a daemon started on demand is
 and takes over when it exits. It keeps the `PATH` and `DALEQ_HOME` of the shell you install from, so re-run it after
 changing those. `daleq service uninstall` stops and removes it; running jobs are never affected.
 
-**On a Mac with Apple silicon, jobs of the service run slowly.** The launchd agent is installed with
-`ProcessType` `Background`, so macOS runs the daemon and its jobs at low priority, keeps them on the efficiency
-cores, and may fire their timers late (up to about 200 ms with the screen locked). Measured once on an M4 with 4
-performance and 6 efficiency cores: a test suite took 90 s as a job and 15 s with application policy, about 7
-times slower. Until that changes, a job that needs full speed can ask for it itself:
-`daleq submit -- /usr/sbin/taskpolicy -a CMD`.
+A service that waits holds the version it started with. When it takes over and finds that an update has put
+another binary in its place, it starts that one instead of going on as the old version.
 
-This is an open question, not a decision: `daleq service install` could write another `ProcessType` (`Standard`
-or `Interactive`), or offer the choice when it installs. Nobody has checked yet that this gives jobs the
-performance cores, or what it costs the person working on that Mac while jobs run.
+**Job speed on a Mac.** The launchd agent is installed with `ProcessType` `Background`, so macOS runs the daemon
+at low priority, on the efficiency cores of Apple silicon, and may fire its timers late. Jobs would inherit that,
+and a build or a test run then takes several times longer (measured on an M4: priority 4 against 46, and a test
+suite in 90 s against 15 s). So on macOS daleq chooses by the job's kind:
 
-An idea under consideration, with no code yet: choose the policy by the job's kind. A `--kind cpu` job (a build,
-tests) would start with application policy, as `taskpolicy -a` gives it today, and use the performance cores. A
-`--kind io` job (a download, a server, polling) would keep the background policy, since it mostly waits, and so
-would not take time from the cpu jobs. Still to settle: whether that becomes the default or an option of the job
-or the node, and whether Linux should get something like it (`nice` or `ionice` for io jobs).
+- a `--kind cpu` job (the default: builds, tests) starts with application policy, through `/usr/sbin/taskpolicy -a`,
+  and uses the performance cores;
+- a `--kind io` job (a download, a server, polling) keeps the daemon's background policy: it mostly waits, and so
+  takes no time from the cpu jobs or from you.
+
+`DALEQ_APP_POLICY=0` in a job's environment (`--env`) keeps a cpu job in the background too. Linux and Windows
+are not changed.
