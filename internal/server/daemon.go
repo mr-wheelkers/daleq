@@ -47,7 +47,10 @@ type Config struct {
 	BuildOutputGB   int `json:"build_output_gb,omitempty"`
 	PollMillis      int `json:"poll_millis,omitempty"`      // how often supervisors' status is read; default 500
 	OrphanGraceSec  int `json:"orphan_grace_sec,omitempty"` // a started job without a live supervisor after this is orphaned; default 10
-	LeaseSec        int `json:"lease_sec,omitempty"`        // a node that has not synced for this long loses its running jobs; default 30
+	LeaseSec        int `json:"lease_sec,omitempty"`        // a node that has not synced for this long counts as lost: nothing new is placed on it; default 30
+	// LostGraceSec is how long the jobs of a lost node stay running in the coordinator's records, waiting for the
+	// node to report again, before they end as orphaned; default 300, -1 = they end with the lease.
+	LostGraceSec int `json:"lost_grace_sec,omitempty"`
 	// NoLocalNode leaves running jobs to nodes started separately (`daleq node`); the daemon only coordinates.
 	NoLocalNode bool `json:"no_local_node,omitempty"`
 	MaxLogMB    int  `json:"max_log_mb,omitempty"` // per-job output cap, keeping head and tail; default 200, -1 = no cap
@@ -95,6 +98,9 @@ func (c Config) withDefaults() Config {
 	def(&c.PollMillis, 500)
 	def(&c.OrphanGraceSec, 10)
 	def(&c.LeaseSec, 30)
+	if c.LostGraceSec == 0 {
+		c.LostGraceSec = 300
+	}
 	def(&c.StateEverySec, 300)
 	def(&c.MaxBlobMB, 4096)
 	def(&c.LeaseTTLSec, 120)
@@ -158,6 +164,7 @@ type Daemon struct {
 	starts      map[string]StartOrder // assigned to a node, not yet handed to it
 	cancelSent  map[string]bool
 	stopSent    map[string]bool // jobs a node was told to stop because they ended here (logged once)
+	lastPoll    time.Time       // wall clock of the last poll: a long gap means this daemon did not run (forgiveStallLocked)
 	pools       map[string]*Pool
 	savedPools  map[string]*Pool  // pools.json as loaded: other nodes' pools come back from it
 	leaseWaits  map[string]int    // pool key → agent leases waiting for a slot of it (demand for group-limited pools)
@@ -763,6 +770,7 @@ func (d *Daemon) poll() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := d.Now()
+	d.forgiveStallLocked(time.Now())
 	d.expireLeasesLocked(now)
 	d.lapseAgentLeasesLocked(now)
 	d.scheduleLocked()

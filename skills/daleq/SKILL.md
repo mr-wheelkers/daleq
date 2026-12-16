@@ -56,7 +56,8 @@ where Claude Code has no Monitor tool; lines can be late or dropped, and after `
 running outside this checkout. When you need a result to go on and no line has come, call `daleq_wait`.
 
 States: `queued`, `running`, `ready` (ready_on matched or a ready probe passed, still running; `ready_by` says which), `succeeded`, `failed`, `timed_out`,
-`idle_killed` (no output for idle_timeout), `cancelled`, `orphaned` (its supervisor died; rerun).
+`idle_killed` (no output for idle_timeout), `cancelled`, `orphaned` (its supervisor died, or its node stayed out of reach; rerun).
+A running job whose status says `node NAME is not reporting` is not lost yet: wait, do not rerun it.
 
 Pipelines run with pipefail: `cmd | tail -30` fails when `cmd` does. You rarely need the pipe: the result has
 the last 30 lines and `daleq_logs` (with `grep`) reads the rest. Avoid `| head` and `| grep -q`: a reader that

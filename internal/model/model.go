@@ -215,25 +215,28 @@ type Job struct {
 	// reused only while that node still has the same versions.
 	Tools map[string]string `json:"tools,omitempty"`
 	// ToolsChanged says why an earlier success of the same key was not reused: "go 1.23.1 → 1.23.2".
-	ToolsChanged    string            `json:"tools_changed,omitempty"`
-	Request         Request           `json:"request"`
-	State           State             `json:"state"`
-	SubmittedAt     time.Time         `json:"submitted_at"`
-	StartedAt       *time.Time        `json:"started_at,omitempty"`
-	ReadyAt         *time.Time        `json:"ready_at,omitempty"`
-	ReadyBy         string            `json:"ready_by,omitempty"` // the check that made it ready: ready_on, ready_http, ready_tcp, ready_cmd
-	FinishedAt      *time.Time        `json:"finished_at,omitempty"`
-	ExitCode        *int              `json:"exit_code,omitempty"`
-	KillReason      string            `json:"kill_reason,omitempty"`
-	SupervisorPID   int               `json:"supervisor_pid,omitempty"`
-	CancelRequested bool              `json:"cancel_requested,omitempty"`
-	Node            string            `json:"node,omitempty"` // the node it was started on
-	Notify          *NotifyState      `json:"notify,omitempty"`
-	CheckIn         *CheckInState     `json:"check_in,omitempty"`
-	Slots           []SlotRef         `json:"slots,omitempty"`   // leased while running
-	Result          json.RawMessage   `json:"result,omitempty"`  // a plugin job's result
-	Outputs         map[string]Output `json:"outputs,omitempty"` // declared outputs, kept as blobs
-	Events          []Event           `json:"events"`
+	ToolsChanged    string     `json:"tools_changed,omitempty"`
+	Request         Request    `json:"request"`
+	State           State      `json:"state"`
+	SubmittedAt     time.Time  `json:"submitted_at"`
+	StartedAt       *time.Time `json:"started_at,omitempty"`
+	ReadyAt         *time.Time `json:"ready_at,omitempty"`
+	ReadyBy         string     `json:"ready_by,omitempty"` // the check that made it ready: ready_on, ready_http, ready_tcp, ready_cmd
+	FinishedAt      *time.Time `json:"finished_at,omitempty"`
+	ExitCode        *int       `json:"exit_code,omitempty"`
+	KillReason      string     `json:"kill_reason,omitempty"`
+	SupervisorPID   int        `json:"supervisor_pid,omitempty"`
+	CancelRequested bool       `json:"cancel_requested,omitempty"`
+	// LeaseLapsed: the coordinator orphaned the job because its node stopped reporting, not because the job was
+	// seen to die. Such a job is taken back when the node returns and still runs it.
+	LeaseLapsed bool              `json:"lease_lapsed,omitempty"`
+	Node        string            `json:"node,omitempty"` // the node it was started on
+	Notify      *NotifyState      `json:"notify,omitempty"`
+	CheckIn     *CheckInState     `json:"check_in,omitempty"`
+	Slots       []SlotRef         `json:"slots,omitempty"`   // leased while running
+	Result      json.RawMessage   `json:"result,omitempty"`  // a plugin job's result
+	Outputs     map[string]Output `json:"outputs,omitempty"` // declared outputs, kept as blobs
+	Events      []Event           `json:"events"`
 }
 
 // AddEvent appends a timestamped history line.

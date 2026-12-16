@@ -92,7 +92,7 @@ func TestCancelReachesTheNode(t *testing.T) {
 }
 
 func TestSilentNodeLosesItsLease(t *testing.T) {
-	d, a := coordinatorOnly(t, Config{LeaseSec: 1})
+	d, a := coordinatorOnly(t, Config{LeaseSec: 1, LostGraceSec: -1})
 	v, _ := d.Submit(req(t, "sleep 3"))
 	a.SyncOnce() // gets the start order and launches
 	a.SyncOnce() // reports the launch

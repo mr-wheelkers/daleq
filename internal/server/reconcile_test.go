@@ -11,10 +11,11 @@ import (
 	"github.com/mr-wheelkers/daleq/internal/supervisor"
 )
 
-// A node that comes back after its lease lapsed still runs the job the coordinator orphaned meanwhile. The
-// coordinator asks it what it runs and tells it to stop that job: nothing runs where no coordinator counts it.
+// A node that comes back after its lease lapsed still runs a job the coordinator orphaned meanwhile, and that was
+// cancelled since. The coordinator asks it what it runs and tells it to stop that job: nothing runs where no
+// coordinator counts it.
 func TestNodeBackAfterLapseStopsTheJobItStillRuns(t *testing.T) {
-	d, _ := coordinatorOnly(t, Config{LeaseSec: 1})
+	d, _ := coordinatorOnly(t, Config{LeaseSec: 1, LostGraceSec: -1})
 	far := ownHomeNode(t, d, "far")
 	v, err := d.Submit(req(t, "sleep 30"))
 	if err != nil {
@@ -37,6 +38,9 @@ func TestNodeBackAfterLapseStopsTheJobItStillRuns(t *testing.T) {
 	if s, _ := d.Status(v.ID); s.State != model.Orphaned {
 		t.Fatalf("after the lapse: %s", s.State)
 	}
+	d.mu.Lock()
+	d.jobs[v.ID].CancelRequested = true // the user gave up on it meanwhile
+	d.mu.Unlock()
 
 	// Back: the first answer asks for the node's inventory, the next one tells it to stop the job.
 	far.SyncOnce()
