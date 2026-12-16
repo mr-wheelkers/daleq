@@ -2,17 +2,27 @@
 
 *Named in homage to the Daleks: it exterminates hung processes.*
 
-**One job queue for coding agents, across your machines. Every long command gets a watchdog and a durable result,
-runs on a machine that can run it, and is never run twice on the same tree.**
+**A job queue for coding agents, on one machine or a cluster of them. Heavy work and waiting get queues of their
+own; every job gets a watchdog and a durable result, runs on a machine that can run it, and is never run twice on
+the same tree.**
 
 Coding agents hang on long commands. A build, a test suite or a dev server ties up the session, a rate-limit pause
-or a crash loses the result, and a process that never ends blocks the agent for good. And one machine is rarely
-enough: an app that ships on macOS, iOS, Windows and Linux has to be built and tested on each of them.
+or a crash loses the result, and a process that never ends blocks the agent for good. Several agents on one laptop
+fight over its cores. And one machine is rarely enough: an app that ships on macOS, iOS, Windows and Linux has to be
+built and tested on each of them.
 
-daleq is a small daemon that runs those commands for the agent. It hands back a job id at once, runs the command
-under watchdogs on whichever of your machines fits it, and keeps every output and outcome on disk. One agent, in
-one session, can build the iOS app on a Mac, the Windows installer on a PC and the server on a Linux box, and read
-all three results the same way, even after a pause.
+daleq runs those commands for the agent. It hands back a job id at once, runs the command under watchdogs and keeps
+every output and outcome on disk. Each machine has two queues:
+
+- **Heavy jobs** (`cpu`: builds, test suites) share a budget of the machine's cores, so five agents do not start
+  five builds on eight cores.
+- **Waiting jobs** (`io`: dev servers, downloads, polling) take slots of their own and never hold back the heavy
+  ones.
+
+On one machine, that is all there is to it. Join your Macs, Linux boxes and Windows PCs into a cluster, and the same
+queue spans them: each job goes to the least loaded machine that has what it needs, and they all run at once. One
+agent, in one session, can build the iOS app on a Mac, the Windows installer on a PC and the server on a Linux box,
+and read all three results the same way, even after a pause.
 
 **Documentation: [mr-wheelkers.github.io/daleq](https://mr-wheelkers.github.io/daleq/docs/)** (the same pages are
 in [docs/](docs/)).
