@@ -95,7 +95,8 @@ never prompts on a node: snapshot checkouts run with Git Credential Manager set 
 `gh-auth` (GitHub CLI logged in), `codesign` (macOS signing identities) and `ios-profiles` (provisioning profiles).
 A deploy or signing step asks for them like any tool: `--needs ssh-key`, `--needs codesign`. Nodes also remember
 whether fetching a snapshot's remote worked, so a big repository's jobs (whose snapshot does not carry all of its
-history) avoid nodes without access to it. Remote URLs lose any credentials in them before they leave the machine.
+history) avoid nodes without access to it. A failed fetch is forgotten after 10 minutes, so that a
+failure that has passed (a full disk, a lock) does not keep jobs away for good; restarting the node's daemon forgets it at once. Remote URLs lose any credentials in them before they leave the machine.
 A node checks a snapshot before git sees it: the commit must be a full hex id, and the remote an `https`, `http`,
 `ssh`, `git` or `file` URL, an scp-like `host:path` or an absolute path; its git may only use those transports
 (`GIT_ALLOW_PROTOCOL`), so remote helpers such as `ext::` are refused.

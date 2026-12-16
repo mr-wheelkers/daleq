@@ -612,15 +612,16 @@ type NodeAgent struct {
 	lastInventory time.Time
 	lastState     string
 
-	detected   chan nodeCaps
-	lastDetect time.Time
-	learned    chan learned    // access found out by checkouts
-	packing    map[string]bool // packing declared outputs of a job that succeeded
-	packedCh   chan packDone
-	packed     map[string]packDone
-	preparing  map[string]bool            // checking out a snapshot before launch
-	prepared   chan NodeReport            // launches that finished preparing
-	worktrees  map[string]*model.Snapshot // jobs running in a snapshot checkout here
+	detected    chan nodeCaps
+	lastDetect  time.Time
+	learned     chan learned         // access found out by checkouts
+	fetchFailed map[string]time.Time // when a fetch from a remote last failed here
+	packing     map[string]bool      // packing declared outputs of a job that succeeded
+	packedCh    chan packDone
+	packed      map[string]packDone
+	preparing   map[string]bool            // checking out a snapshot before launch
+	prepared    chan NodeReport            // launches that finished preparing
+	worktrees   map[string]*model.Snapshot // jobs running in a snapshot checkout here
 
 	held      []Held
 	own       bool // this node has its own home: ship output and results
@@ -1138,15 +1139,37 @@ type learned struct {
 	ok  bool
 }
 
-// collectLearned folds what checkouts found out about access into the node's info.
-func (a *NodeAgent) collectLearned() {
+// fetchRetryAfter is how long a failed fetch keeps jobs that need the remote away from this node. A fetch fails
+// for reasons that pass (a full disk, a lock another fetch holds, the network), and only a job sent here finds out
+// that it works again.
+const fetchRetryAfter = 10 * time.Minute
+
+// collectLearned folds what checkouts found out about access into the node's info, and forgets a failed fetch
+// after fetchRetryAfter.
+func (a *NodeAgent) collectLearned() { a.collectLearnedAt(time.Now()) }
+
+func (a *NodeAgent) collectLearnedAt(now time.Time) {
+	for key, at := range a.fetchFailed {
+		if now.Sub(at) >= fetchRetryAfter {
+			delete(a.fetchFailed, key)
+			delete(a.Info.Access, key)
+		}
+	}
 	for a.learned != nil {
 		select {
 		case l := <-a.learned:
 			if a.Info.Access == nil {
 				a.Info.Access = map[string]bool{}
 			}
+			if a.fetchFailed == nil {
+				a.fetchFailed = map[string]time.Time{}
+			}
 			a.Info.Access[l.key] = l.ok
+			if l.ok {
+				delete(a.fetchFailed, l.key)
+			} else {
+				a.fetchFailed[l.key] = now
+			}
 		default:
 			return
 		}
