@@ -407,23 +407,99 @@ func (d *Daemon) closeMirrorLocked(id string) {
 	}
 }
 
-// expireLeasesLocked orphans the running jobs of nodes that stopped syncing. The in-process node never expires:
-// it lives and dies with the daemon.
+// stallAfter is how long the coordinator's own loop may be late before the time it missed stops counting against
+// the nodes' leases.
+const stallAfter = 5 * time.Second
+
+// forgiveStallLocked gives every node back the time this coordinator was not looking: its machine slept, or its
+// own jobs left the daemon no CPU. A node that could not be heard in that time did not go quiet. wall is the wall
+// clock, as leases are.
+func (d *Daemon) forgiveStallLocked(wall time.Time) {
+	last := d.lastPoll
+	d.lastPoll = wall
+	if last.IsZero() {
+		return
+	}
+	gap := wall.Sub(last)
+	if gap < stallAfter {
+		return
+	}
+	// What a node needs to be heard again after the stall: its next try may be a quarter of a lease away.
+	gap += time.Duration(d.Config.LeaseSec) * time.Second / 2
+	for _, n := range d.nodes {
+		if !n.lost {
+			if n.lastSync = n.lastSync.Add(gap); n.lastSync.After(wall) {
+				n.lastSync = wall
+			}
+		}
+	}
+	d.Logf("this coordinator did not run for %s (asleep, or starved of CPU): that time does not count against the nodes' leases",
+		wall.Sub(last).Round(time.Second))
+}
+
+// expireLeasesLocked marks the nodes that stopped syncing as lost, and orphans their running jobs once they stayed
+// lost for LostGraceSec more. Between the two the jobs stay running in the records: a node that cannot reach the
+// coordinator keeps running them, and reports them when it is back. The in-process node never expires: it lives
+// and dies with the daemon.
 func (d *Daemon) expireLeasesLocked(now time.Time) {
 	lease := time.Duration(d.Config.LeaseSec) * time.Second
+	grace := time.Duration(max(d.Config.LostGraceSec, 0)) * time.Second
 	for id, n := range d.nodes {
-		if n.lost || time.Since(n.lastSync) < lease || (id == d.NodeID && !d.Config.NoLocalNode) {
+		quiet := time.Since(n.lastSync)
+		if quiet < lease || (id == d.NodeID && !d.Config.NoLocalNode) {
 			continue
 		}
-		n.lost = true
-		d.Logf("node %s stopped syncing; its lease lapsed", id)
+		if !n.lost {
+			n.lost = true
+			d.Logf("node %s stopped syncing; its lease lapsed", id)
+			if grace > 0 {
+				until := time.Now().Add(lease + grace - quiet).Local().Format("15:04:05")
+				for _, j := range d.jobs {
+					if j.Node == id && (j.State == model.Running || j.State == model.Ready) {
+						j.AddEvent(now, "node %s stopped reporting: the job may still run there; orphaned at %s unless the node reports", id, until)
+						l := d.live[j.ID]
+						if l == nil {
+							l = &liveInfo{}
+							d.live[j.ID] = l
+						}
+						l.phase = "node " + id + " is not reporting (waiting for it until " + until + ")"
+						d.saveLocked(j)
+					}
+				}
+				d.notifyLocked()
+			}
+		}
+		if quiet < lease+grace {
+			continue
+		}
 		for _, j := range d.jobs {
 			if j.Node == id && (j.State == model.Running || j.State == model.Ready) {
+				j.LeaseLapsed = true
 				d.finishLocked(j, now, model.Orphaned, nil, "node "+id+" stopped reporting (lease expired)")
 				delete(d.live, j.ID)
 			}
 		}
 	}
+}
+
+// readoptLocked says whether a job this coordinator orphaned, because its node was lost, goes back to running now
+// that the node reports it still runs. Not when anything happened since that the job running on would break: it
+// was cancelled, it held a pool slot or a lock (given away since), its callback went out, or the same work was
+// submitted again.
+func (d *Daemon) readoptLocked(j *model.Job, node string) bool {
+	if j.State != model.Orphaned || !j.LeaseLapsed || j.Node != node || j.CancelRequested || j.StartedAt == nil ||
+		len(j.Slots) > 0 || j.Request.HealSlot != nil || len(j.Request.Locks) > 0 {
+		return false
+	}
+	if n := j.Notify; n != nil && (n.DoneAt != nil || n.GaveUp || d.notifying[j.ID]) {
+		return false
+	}
+	for _, o := range d.jobs {
+		if o != j && o.Key == j.Key && o.Seq > j.Seq {
+			return false
+		}
+	}
+	return true
 }
 
 // Nodes lists the nodes that have synced.

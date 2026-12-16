@@ -16,8 +16,8 @@
 - **Coordinator and nodes.** Inside the daemon, the coordinator owns the queue and a node runs the jobs: it
   launches supervisors, watches them and reports back through one `node_sync` call, which also renews its lease.
   The daemon runs its own node in-process. With `"no_local_node": true` it only coordinates, and `daleq node`
-  runs a node as its own process. A node that stops syncing for `lease_sec` loses its running jobs (`orphaned`),
-  and `daleq nodes` lists the nodes and when each last synced. Nodes can also be other machines: see
+  runs a node as its own process. A node that stops syncing for `lease_sec` counts as lost, and its running jobs end as
+  `orphaned` once it stayed lost for `lost_grace_sec` more; `daleq nodes` lists the nodes and when each last synced. Nodes can also be other machines: see
   [Several machines](cluster.md).
 - **Output cap.** A job's output is capped at `max_log_mb` (default 200). `output.log` keeps the first half and
   then stops growing; the rest goes to rolling `output.<offset>.seg` files, of which the newest quarter to half of

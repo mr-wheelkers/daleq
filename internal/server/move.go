@@ -237,8 +237,9 @@ func (d *Daemon) movingLocked() string {
 // adoptLocked takes the jobs a node says it runs: a coordinator that just took over knows them from the state as
 // running (nothing to do) or as queued (its start order went out before the snapshot); one rebuilt from an older
 // snapshot may not know them at all. It returns the jobs the node must stop: ones this coordinator already ended
-// (orphaned when the node's lease lapsed, cancelled, run again elsewhere) or placed on another node. Nothing may
-// run on a node that the coordinator does not count: it would hold no budget or lock and could run twice.
+// (cancelled, run again elsewhere, orphaned with a slot or lock it no longer holds) or placed on another node. A
+// job orphaned only because its node was lost, and that nothing touched since, goes back to running (readoptLocked).
+// Nothing may run on a node that the coordinator does not count: it would hold no budget or lock and could run twice.
 func (d *Daemon) adoptLocked(node string, running []RunningJob, now time.Time) (stop []string) {
 	for _, r := range running {
 		if !model.ValidID(r.ID) {
@@ -261,6 +262,17 @@ func (d *Daemon) adoptLocked(node string, running []RunningJob, now time.Time) (
 			t := r.StartedAt.UTC()
 			j.State, j.StartedAt, j.Node = model.Running, &t, node
 			j.AddEvent(now, "adopted from node %s", node)
+		case d.readoptLocked(j, node):
+			was := ""
+			if j.FinishedAt != nil {
+				was = " at " + j.FinishedAt.Local().Format("15:04:05")
+			}
+			j.State, j.FinishedAt, j.ExitCode, j.KillReason, j.LeaseLapsed, j.Notify = model.Running, nil, nil, "", false, nil
+			if j.ReadyAt != nil {
+				j.State = model.Ready
+			}
+			j.AddEvent(now, "node %s is back and still runs it: running again (it was orphaned%s)", node, was)
+			d.Logf("node %s still runs job %s, orphaned when the node was lost: it counts as running again", node, r.ID)
 		case j.Node != node || j.State.Terminal():
 			if !d.stopSent[r.ID] {
 				d.stopSent[r.ID] = true

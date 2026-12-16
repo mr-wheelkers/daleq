@@ -50,7 +50,8 @@ cmd those arguments are refused (exit 64): pass the whole command as one argumen
 Configuration lives in `config.json` in daleq's home. Every key is optional: `cpu_budget`, `io_slots`,
 `aging_minutes`, `starvation_minutes`, `max_timeout_sec`, `reuse_hours`, `retain_days` (7; finished jobs and their
 logs are pruned after this), `build_output_days` (7) and `build_output_gb` (20) ([build folders](#build-folders); `-1` = no
-such limit), `poll_millis`, `orphan_grace_sec`, `lease_sec` (30), `no_local_node`, `max_log_mb` (200 per
+such limit), `poll_millis`, `orphan_grace_sec`, `lease_sec` (30), `lost_grace_sec` (300; how long a lost node's jobs
+wait for it before they are orphaned, `-1` = not at all), `no_local_node`, `max_log_mb` (200 per
 job, keeping head and tail; `-1` = no cap), `lease_ttl_sec` (120), `lease_lapse_sec` (900), `lease_max_sec` (7200)
 (agent leases, [plugins.md](plugins.md)), `plugins` (per-plugin settings, [plugins.md](plugins.md)), `ready_hosts` (hosts besides this machine that ready
 probes may reach; none), `discovery` (`"off"`: do not ask or answer on the local network where a cluster's coordinator is; see

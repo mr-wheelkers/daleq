@@ -53,8 +53,12 @@ daleq cluster backup-ca DIR                     # keep the CA key safe (needed t
   [pipelines.md](pipelines.md).
 - **Output.** A node on another machine ships output to the coordinator in chunks by offset, and the plugin
   result with the outcome; the coordinator keeps a copy under the same log cap, so `logs`, `wait` and `status`
-  work from any machine. A node that goes quiet past `lease_sec` loses its running jobs (`orphaned`), exactly as
-  on one machine.
+  work from any machine. A node that goes quiet past `lease_sec` (30 s) counts as lost: nothing new is placed on it,
+  and its running jobs say `node NAME is not reporting`. They stay running for `lost_grace_sec` more (300 s),
+  because a node that cannot reach the coordinator keeps running them; when it reports again they carry on.
+  After that they end as `orphaned`. A job orphaned that way is taken back if the node returns and still runs
+  it, unless it was cancelled, was submitted again, or held a lock or a pool slot. Time in which the coordinator
+  itself did not run (its machine slept, its own jobs took every CPU) does not count against the nodes.
 - **A node cut off from its coordinator.** Its jobs already running keep running. It retries the sync with a
   growing pause, from `poll_millis` up to a quarter of `lease_sec` while its lease may still be saved and up to
   30s after it lapsed, logs `sync failed: …` in its `daemon.log` once (again when the error
