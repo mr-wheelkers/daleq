@@ -36,16 +36,72 @@ var (
 	updateRestart = restartOnNewBinary
 	// coordinatorBlob opens a blob of the cluster's coordinator, for a node.
 	coordinatorBlob = func(paths store.Paths, sha string) (io.ReadCloser, error) {
-		cl, err := client.ForHome(paths, false)
-		if err != nil {
-			return nil, err
-		}
-		if cl.Remote == nil {
+		ccfg, err := cluster.Load(paths)
+		if err != nil || ccfg.Role != cluster.Node {
 			return nil, fmt.Errorf("this machine is not a node of a cluster")
 		}
-		return client.Coordinator{Client: cl}.Blob(sha)
+		tlsCfg, err := cluster.ClientTLS(paths)
+		if err != nil {
+			return nil, fmt.Errorf("cluster certificate: %w", err)
+		}
+		open := func(addr string) (io.ReadCloser, error) {
+			return client.Coordinator{Client: client.Client{Paths: paths, Remote: client.NewRemote(addr, tlsCfg)}}.Blob(sha)
+		}
+		known := append([]string{ccfg.Coordinator, ccfg.Joined}, cluster.LoadPeers(paths)...)
+		ask := func() []string {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			return cluster.Discover(ctx, ccfg.CAFingerprint, cluster.Port(ccfg.Coordinator), 2*time.Second)
+		}
+		var cfg server.Config
+		if _ = store.ReadJSON(paths.Config(), &cfg); cfg.Discovery == "off" {
+			ask = nil
+		}
+		return blobFromAny(known, ask, open)
 	}
 )
+
+// blobFromAny opens a blob at the first of the coordinator's addresses that serves it. The daemon of a node may
+// be talking to the coordinator over a connection it opened earlier, while the address saved for it no longer
+// leads there (a name that stopped resolving, an address the router gave to something else). So the updater tries
+// what the node knows, in the order the node itself looks: the saved address, the one it joined with, the other
+// members' addresses, and then whoever answers for this cluster on the local network (ask; nil = do not ask).
+// Every one of them has to prove itself with the cluster's certificate before it is read from.
+func blobFromAny(known []string, ask func() []string, open func(addr string) (io.ReadCloser, error)) (io.ReadCloser, error) {
+	tried := map[string]bool{}
+	var first error
+	try := func(addrs []string) io.ReadCloser {
+		for _, a := range addrs {
+			if a == "" || tried[a] {
+				continue
+			}
+			tried[a] = true
+			rc, err := open(a)
+			if err == nil {
+				return rc
+			}
+			if first == nil {
+				first = err
+			}
+		}
+		return nil
+	}
+	if rc := try(known); rc != nil {
+		return rc, nil
+	}
+	if ask != nil {
+		if rc := try(ask()); rc != nil {
+			return rc, nil
+		}
+	}
+	if first == nil {
+		return nil, fmt.Errorf("this machine knows no address of its coordinator")
+	}
+	if len(tried) > 1 {
+		return nil, fmt.Errorf("%w (and none of the %d other addresses this machine knows for the coordinator served it)", first, len(tried)-1)
+	}
+	return nil, first
+}
 
 // confirmUpdate asks question and reads the answer. Agreeing is the user's: without a terminal nobody is there to
 // ask, and only --yes (typed by them, or allowed by them to an agent) stands in.
