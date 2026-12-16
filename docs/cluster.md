@@ -113,6 +113,8 @@ Only the coordinator talks to GitHub. It downloads the binary for every platform
 checksum in the release's `SHA256SUMS`, and its build provenance when `gh` is signed in there) and keeps it for the
 nodes. Each node is then told, with its next sync, the release and the checksum of its binary. It fetches that
 binary from the coordinator, over the cluster's own connection, so a node needs neither internet access nor `gh`.
+It asks at every address it knows for the coordinator (the saved one, the one it joined with, the other members',
+then the local network), so a saved name that stopped resolving does not stop the update.
 It refuses a binary with another checksum, and installs it as `daleq update` does
 ([install.md](install.md#updating)): the daemon restarts on the new binary and running jobs keep going. The command prints one line per node as it comes back with
 the new version, or says why it did not, and exits 1 if a machine was not updated. The coordinator updates itself
