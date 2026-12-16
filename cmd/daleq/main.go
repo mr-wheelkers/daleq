@@ -377,14 +377,29 @@ func serve(paths store.Paths, args []string, stderr io.Writer) (int, error) {
 	if err := paths.SecureHome(); err != nil {
 		fmt.Fprintf(stderr, "daleq: warning: %v; other users of this machine may be able to read job environments\n", err)
 	}
+	// A daemon that waits may wait for days, and an update replaces the binary meanwhile: what the waiting process
+	// has in memory is then the old version, and taking over with it would undo the update.
+	exe, _ := os.Executable()
+	startedAs, _ := os.Stat(exe)
 	release, err := proc.HoldLock(paths.DaemonLock())
+	waited := false
 	for *standby && errors.Is(err, proc.ErrLocked) {
+		waited = true
 		select {
 		case <-sigs:
 			return 0, nil
 		case <-time.After(time.Second):
 		}
 		release, err = proc.HoldLock(paths.DaemonLock())
+	}
+	if err == nil && waited && binaryReplaced(exe, startedAs) {
+		release()
+		fmt.Fprintf(stderr, "%s the daleq binary at %s changed while this daemon waited: starting the new one\n",
+			time.Now().UTC().Format(time.RFC3339), exe)
+		if err := startAgain(exe, os.Args); err != nil {
+			return 4, fmt.Errorf("starting the new binary: %w", err)
+		}
+		return 0, nil
 	}
 	if err == nil && os.Getenv("DALEQ_HOME") == "" && store.DefaultRoot() != paths.Root {
 		// daleq home moved the folder while this daemon waited for the lock: the next one starts there.
@@ -1691,4 +1706,17 @@ func tasksCmd(args []string, stdout io.Writer) (int, error) {
 		fmt.Fprintf(tw, "%s\t%s\n", t.Name, about)
 	}
 	return 0, tw.Flush()
+}
+
+// binaryReplaced says whether the file at path is no longer the one a process started from (was): another file
+// took its place, or its size or time changed. A file that cannot be read counts as unchanged.
+func binaryReplaced(path string, was os.FileInfo) bool {
+	if was == nil {
+		return false
+	}
+	now, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	return !os.SameFile(was, now) || now.Size() != was.Size() || !now.ModTime().Equal(was.ModTime())
 }

@@ -685,7 +685,7 @@ type lockState struct {
 // startLocked hands a job to a node.
 func (d *Daemon) startLocked(j *model.Job, node string, now time.Time) {
 	r := j.Request
-	spec := supervisor.Spec{Cmd: r.Cmd, Cwd: r.Cwd, Env: r.Env, TimeoutSec: r.TimeoutSec, IdleTimeoutSec: *r.IdleTimeoutSec,
+	spec := supervisor.Spec{Cmd: r.Cmd, Cwd: r.Cwd, Env: r.Env, Kind: string(r.Kind), TimeoutSec: r.TimeoutSec, IdleTimeoutSec: *r.IdleTimeoutSec,
 		FailOn: r.FailOn, ReadyOn: r.ReadyOn, OkExit: r.OkExit, Path: r.Path, Plugin: r.Plugin, Args: r.Args, Shell: r.Shell}
 	spec.ReadyHTTP, spec.ReadyTCP, spec.ReadyCmd, spec.ReadyHosts = r.ReadyHTTP, r.ReadyTCP, r.ReadyCmd, d.Config.ReadyHosts
 	if d.Config.MaxLogMB > 0 {
