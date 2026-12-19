@@ -384,16 +384,63 @@ func ruleFor(c string, l lang) string {
 var (
 	shellBody = regexp.MustCompile(`(?:^|[\s/\\])(?:(ba|z|da|k)?sh|(powershell|pwsh)|cmd)(?:\.exe)?\s+(?:-\S+\s+)*?` +
 		`(?i:-[a-z]*c[a-z]*|-command|/c|/k)\s+\x01(\d+)\x02`)
-	loopSh     = regexp.MustCompile(`^(while|until|for|select)(\s|$)`)
-	loopPs     = regexp.MustCompile(`(?i)^(while|until|for|foreach|do|foreach-object|%)(\s|$)`)
-	readLoop   = regexp.MustCompile(`^(while|until)\s+(\w+=\S*\s+)*read(\s|$)`)
-	foreverSh  = regexp.MustCompile(`^(while\s+(true|:)|until\s+false)\s*$`)
-	foreverPs  = regexp.MustCompile(`(?i)(^|[\s;{}])(while\s*\(\s*\$true\s*\)|for\s*\(\s*;\s*;\s*\))`)
-	doneRe     = regexp.MustCompile(`^done(\s|$)`)
-	daleqRe    = regexp.MustCompile(`(?i)^daleq(\.exe)?(\s|$)`)
-	daleqAsk   = regexp.MustCompile(`(?i)(^|[\s;|&(){}!])daleq(\.exe)?\s+(status|list|ls|logs)(\s|$|[;|&)])`)
-	maxNesting = 4
+	loopSh       = regexp.MustCompile(`^(while|until|for|select)(\s|$)`)
+	loopPs       = regexp.MustCompile(`(?i)^(while|until|for|foreach|do|foreach-object|%)(\s|$)`)
+	readLoop     = regexp.MustCompile(`^(while|until)\s+(\w+=\S*\s+)*read(\s|$)`)
+	foreverSh    = regexp.MustCompile(`^(while\s+(true|:)|until\s+false)\s*$`)
+	foreverPs    = regexp.MustCompile(`(?i)(^|[\s;{}])(while\s*\(\s*\$true\s*\)|for\s*\(\s*;\s*;\s*\))`)
+	doneRe       = regexp.MustCompile(`^done(\s|$)`)
+	doRe         = regexp.MustCompile(`^do(\s|$)`)
+	daleqWait    = regexp.MustCompile(`(?i)^daleq(\.exe)?\s+wait(\s|$)`)
+	testsSix     = regexp.MustCompile(`(-(eq|ne|gt|ge|lt|le)|(^|[\s(])[!=]?==?)\s*["']?6\b|\sin\s+6\b`)
+	leavesLoop   = regexp.MustCompile(`(?i)(^|[\s;{(])(break|exit|return)(\s|[;})]|$)`)
+	quotedRe     = regexp.MustCompile(`\x01(\d+)\x02`)
+	untilPs      = regexp.MustCompile(`(?i)\b(?:while|until)\s*\(([^{}]*)`)
+	daleqRe      = regexp.MustCompile(`(?i)^daleq(\.exe)?(\s|$)`)
+	daleqWaitAny = regexp.MustCompile(`(?i)(^|[\s;|&(){}!])daleq(\.exe)?\s+wait(\s|$)`)
+	daleqAsk     = regexp.MustCompile(`(?i)(^|[\s;|&(){}!])daleq(\.exe)?\s+(status|list|ls|logs)(\s|$|[;|&)])`)
+	maxNesting   = 4
 )
+
+// loop is an open while, until, for or select loop of an sh command.
+type loop struct {
+	reads bool   // reads input (`while read`)
+	cond  bool   // still in the condition, before its do
+	waits bool   // the condition runs daleq wait
+	text  string // the loop so far, quotes resolved
+}
+
+// spins reports whether a loop goes round on daleq wait without telling "still running" (exit 6) from a job that
+// ended: once the job ended the other way than it hopes for, daleq wait returns at once, every time.
+func (l *loop) spins() bool {
+	return l.waits && !testsSix.MatchString(l.text) && !leavesLoop.MatchString(l.text)
+}
+
+// waitLoopPs is spins for PowerShell, where the condition looks at daleq wait itself or at its $LASTEXITCODE.
+func waitLoopPs(code string) bool {
+	if !daleqWaitAny.MatchString(code) || testsSix.MatchString(code) || leavesLoop.MatchString(code) {
+		return false
+	}
+	for _, m := range untilPs.FindAllStringSubmatch(code, -1) {
+		if c := strings.ToLower(m[1]); strings.Contains(c, "$lastexitcode") || strings.Contains(c, "$?") || daleqWaitAny.MatchString(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// withQuotes puts the quoted strings scrub took out back into a segment.
+func withQuotes(seg string, quoted []string) string {
+	return quotedRe.ReplaceAllStringFunc(seg, func(m string) string {
+		if i, err := strconv.Atoi(m[1 : len(m)-1]); err == nil && i < len(quoted) {
+			return quoted[i]
+		}
+		return m
+	})
+}
+
+// loopsOnWait is why a loop that spins on daleq wait is turned away.
+const loopsOnWait = "loops on `daleq wait` without testing for exit 6 (still running)"
 
 // check returns why cmd should go through daleq, or "". depth counts nested shell bodies.
 func check(cmd string, l lang, depth int) string {
@@ -404,7 +451,10 @@ func check(cmd string, l lang, depth int) string {
 	if l == pwsh && foreverPs.MatchString(code) {
 		return "loops until something breaks out of it"
 	}
-	var loops []bool // open sh loops; true for one that reads input (`while read`)
+	if l == pwsh && waitLoopPs(code) {
+		return loopsOnWait
+	}
+	var loops []*loop // open sh loops
 	anyLoop, anySleep := false, false
 	for _, seg := range segments(code, l) {
 		seg = strings.TrimSpace(seg)
@@ -414,22 +464,33 @@ func check(cmd string, l lang, depth int) string {
 			case foreverSh.MatchString(head):
 				return "loops until something breaks out of it"
 			case loopSh.MatchString(head):
-				loops = append(loops, readLoop.MatchString(head))
+				loops = append(loops, &loop{reads: readLoop.MatchString(head), cond: !strings.HasPrefix(head, "for") && !strings.HasPrefix(head, "select")})
+			case doRe.MatchString(head) && len(loops) > 0:
+				loops[len(loops)-1].cond = false
 			case doneRe.MatchString(head) && len(loops) > 0:
+				if loops[len(loops)-1].spins() {
+					return loopsOnWait
+				}
 				loops = loops[:len(loops)-1]
+			}
+			for _, lp := range loops {
+				lp.text += withQuotes(seg, quoted) + "\n"
 			}
 		} else if loopPs.MatchString(head) {
 			anyLoop = true
 		}
 		c, bounded := command(seg)
+		if n := len(loops); n > 0 && loops[n-1].cond && daleqWait.MatchString(c) {
+			loops[n-1].waits = true
+		}
 		if bounded || c == "" || daleqRe.MatchString(c) {
 			continue
 		}
 		if isSleep.MatchString(c) {
 			anySleep = true
 			if l == sh {
-				for _, reads := range loops {
-					if !reads {
+				for _, lp := range loops {
+					if !lp.reads {
 						return pollingLoop(code)
 					}
 				}
@@ -550,6 +611,18 @@ func Message(why, tool string) string {
 			"\"running\" or \"failed\" too, and the list leaves out older finished jobs. For the state alone: " +
 			"`daleq status ID --state`. If this really must run directly, append `# daleq:allow`. " +
 			"The user can turn this hook off with DALEQ_HOOK=off.\n"
+	}
+	if why == loopsOnWait {
+		form := "`until daleq wait ID --max-wait 110; [ $? -ne 6 ]; do :; done`"
+		if tool == "PowerShell" {
+			form = "`do { daleq wait ID --max-wait 110 } while ($LASTEXITCODE -eq 6)`"
+		}
+		return "Blocked by the daleq hook: this command " + why + ". `daleq wait` returns at once for a job that ended, " +
+			"so a loop that only looks for one outcome runs for ever after any other. One call is usually enough: " +
+			"`daleq wait ID` hands back when the job ends, and its exit code is the outcome (0 succeeded, 1 failed, " +
+			"3 timed out, 5 cancelled, 6 still running: run it again). To wait longer, go on only for 6: " + form +
+			", then `daleq status ID --state` for the outcome. If this really must run directly, append " +
+			"`# daleq:allow`. The user can turn this hook off with DALEQ_HOOK=off.\n"
 	}
 	s := fmt.Sprintf("Blocked by the daleq hook: this command %s. Submit it to daleq instead, which runs it under "+
 		"watchdogs and never blocks you: the daleq_submit MCP tool (then daleq_wait, ≤120s per call), or "+

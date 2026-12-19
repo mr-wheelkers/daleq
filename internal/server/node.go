@@ -301,6 +301,10 @@ func (d *Daemon) Sync(req SyncRequest) SyncResponse {
 func (d *Daemon) applyReportLocked(j *model.Job, r NodeReport, now time.Time) {
 	if l := r.Launch; l != nil {
 		if l.Err != "" {
+			if j.CancelRequested {
+				d.finishLocked(j, now, model.Cancelled, nil, "cancelled before its command started")
+				return
+			}
 			d.finishLocked(j, now, model.Failed, nil, "could not start supervisor: "+l.Err)
 			return
 		}
@@ -601,7 +605,9 @@ type NodeAgent struct {
 	awake         awakeState
 	awakeJobs     map[string]bool // jobs started here that count
 	cancelMu      sync.Mutex
-	cancelReq     map[string]bool // jobs the coordinator cancelled: a start still under way keeps their cancel file
+	cancelReq     map[string]bool               // jobs the coordinator cancelled: a start still under way keeps their cancel file
+	checkouts     map[string]context.CancelFunc // stops a job's checkout; guarded by cancelMu
+	checkoutsWG   sync.WaitGroup
 
 	failingSince  time.Time
 	lease         time.Duration // the coordinator's lease_sec, from its last answer
@@ -637,6 +643,7 @@ type NodeAgent struct {
 
 // Run syncs until stop is closed.
 func (a *NodeAgent) Run(stop <-chan struct{}) {
+	defer a.stopCheckouts()
 	if a.pids == nil {
 		a.pids, a.reported = map[string]int{}, map[string]bool{}
 	}
@@ -766,6 +773,7 @@ func (a *NodeAgent) SyncOnce() bool {
 			if !a.removed {
 				a.removed = true
 				n := StopLocalJobs(a.Paths)
+				a.cancelCheckouts()
 				_ = os.Remove(cluster.StateFile(a.Paths)) // other jobs' records are no business of a removed node
 				a.Logf("node %s was removed from the cluster: stopped %d job(s) it ran and dropped the cluster state; "+
 					"`daleq cluster leave` makes this machine a single-machine daleq again", a.Info.ID, n)
@@ -861,6 +869,9 @@ func (a *NodeAgent) SyncOnce() bool {
 			a.cancelReq = map[string]bool{}
 		}
 		a.cancelReq[id] = true
+		if stop := a.checkouts[id]; stop != nil {
+			stop() // no supervisor yet that would see the cancel file
+		}
 		a.cancelMu.Unlock()
 		_ = os.MkdirAll(a.Paths.JobDir(id), 0o700)
 		_ = os.WriteFile(a.Paths.Cancel(id), nil, 0o600)
@@ -1022,6 +1033,52 @@ func (a *NodeAgent) onOrigin(o StartOrder) bool {
 	return sameMachine(info, o.OriginHost, o.OriginOS)
 }
 
+// checkoutLimit bounds preparing a job: its fetch, its checkout and its inputs.
+const checkoutLimit = 30 * time.Minute
+
+// beginCheckout returns the context a job is prepared under, which a cancel of the job ends, and what to call when
+// it is prepared.
+func (a *NodeAgent) beginCheckout(id string) (context.Context, func()) {
+	ctx, cancel := context.WithTimeout(context.Background(), checkoutLimit)
+	a.cancelMu.Lock()
+	defer a.cancelMu.Unlock()
+	if a.checkouts == nil {
+		a.checkouts = map[string]context.CancelFunc{}
+	}
+	a.checkouts[id] = cancel
+	if a.cancelReq[id] {
+		cancel()
+	}
+	a.checkoutsWG.Add(1)
+	return ctx, func() {
+		a.cancelMu.Lock()
+		delete(a.checkouts, id)
+		a.cancelMu.Unlock()
+		cancel()
+		a.checkoutsWG.Done()
+	}
+}
+
+func (a *NodeAgent) cancelCheckouts() {
+	a.cancelMu.Lock()
+	defer a.cancelMu.Unlock()
+	for _, stop := range a.checkouts {
+		stop()
+	}
+}
+
+// stopCheckouts ends the checkouts under way when the node stops: their git runs in process groups of its own and
+// would go on without it, in the way of the next daemon's. It gives them a moment to go.
+func (a *NodeAgent) stopCheckouts() {
+	a.cancelCheckouts()
+	gone := make(chan struct{})
+	go func() { a.checkoutsWG.Wait(); close(gone) }()
+	select {
+	case <-gone:
+	case <-time.After(3 * time.Second):
+	}
+}
+
 // prepareAsync checks out a job's snapshot and then launches it, reporting "checking out" until then.
 func (a *NodeAgent) prepareAsync(o StartOrder) {
 	if a.preparing == nil {
@@ -1047,10 +1104,10 @@ func (a *NodeAgent) prepareAsync(o StartOrder) {
 	}
 	a.preparing[o.ID] = true
 	_ = os.MkdirAll(a.Paths.JobDir(o.ID), 0o700)
+	ctx, prepared := a.beginCheckout(o.ID)
 	go func() {
+		defer prepared()
 		logf := func(format string, args ...any) { a.noteJob(o.ID, format, args...) }
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-		defer cancel()
 		if a.needsCheckout(o) {
 			cwd, err := snapshot.Checkout(ctx, a.Paths.Root, o.ID, o.Snapshot, blob.In(a.Paths.Root), a.Coord.Blob, logf,
 				func(remote string, ok bool) { a.learned <- learned{capability.GitAccessKey(remote), ok} })

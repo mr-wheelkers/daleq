@@ -179,7 +179,7 @@ func (d *Daemon) staticFit(n *nodeLoad, r model.Request) (fitKind, string) {
 	}
 	if sn := r.Snapshot; sn != nil && !sn.Full && sn.Remote != "" && !r.Here && !sameMachine(info, r.OriginHost, r.OriginOS) {
 		if ok, known := info.Access[capability.GitAccessKey(sn.Remote)]; known && !ok {
-			return install, fmt.Sprintf("%s could not fetch %s last time (if it has no access to the remote, give it; it tries again %s after the failure)", n.id, sn.Remote, fetchRetryAfter)
+			return install, fmt.Sprintf("%s could not fetch %s last time (that job's output says why; it tries again %s after the failure)", n.id, sn.Remote, fetchRetryAfter)
 		}
 	}
 	for _, t := range r.Tags {
