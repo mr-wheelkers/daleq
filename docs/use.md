@@ -74,7 +74,7 @@ never said how much it uses.
 supervisor records the most memory the command and everything it started held at once (`daleq status` shows
 `memory: N MB at most`), and each node reports how much memory it has free (`daleq cluster status`). The next job of
 the same kind (the same task, or the same command, of the same project) has the largest of its last three runs
-set aside for it. A kind of job that never ran is guessed at 1 GB per CPU unit, and `--memory MB` overrides both.
+on that node set aside for it (of its last three anywhere, if that node never ran it). A kind of job that never ran is guessed at 1 GB per CPU unit, and `--memory MB` overrides both.
 A job is held back, with the reason in `daleq status`, while
 
 - the memory set aside for the jobs running on the node, plus its own, would pass 90% of the node's memory, or
