@@ -231,5 +231,7 @@ rides out a daemon restart (an update): it reconnects for 30 s before giving up.
 
 Never wait with a loop of your own (`until daleq status ID | grep …; do sleep 20; done`): `daleq status ID` also
 prints the end of the job's output, where a grep finds "running" or "failed", and `daleq list` leaves out older
-finished jobs, so such a loop can run for ever. `daleq wait ID` is the wait. A subagent that submits a job and
+finished jobs, so such a loop can run for ever. `daleq wait ID` is the wait; if one call is too short,
+`until daleq wait ID --max-wait 110; [ $? -ne 6 ]; do :; done` (without the test for 6 it spins for ever once the
+job fails). A subagent that submits a job and
 cannot wait for it hands the job id back to its parent instead.

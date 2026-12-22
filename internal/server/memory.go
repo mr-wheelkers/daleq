@@ -56,14 +56,20 @@ func memoryKey(r model.Request) string {
 	return strings.ToLower(project) + "\x00" + what
 }
 
-// memoryKnownLocked is what each kind of job took: the largest peak of its last memoryRuns finished runs.
+// onNode is the key of a kind of job's runs on one node.
+func onNode(node, kind string) string { return node + "\x00\x00" + kind }
+
+// memoryKnownLocked is what each kind of job took: the largest peak of its last memoryRuns finished runs, on each
+// node (onNode) and on any (memoryKey). The same job takes another amount on another machine.
 func (d *Daemon) memoryKnownLocked() map[string]int {
 	type run struct{ seq, peak int }
 	runs := map[string][]run{}
 	for _, j := range d.jobs {
 		if j.PeakMemoryMB > 0 && j.State.Terminal() {
 			k := memoryKey(j.Request)
-			runs[k] = append(runs[k], run{int(j.Seq), j.PeakMemoryMB})
+			for _, k := range []string{k, onNode(j.Node, k)} {
+				runs[k] = append(runs[k], run{int(j.Seq), j.PeakMemoryMB})
+			}
 		}
 	}
 	known := map[string]int{}
@@ -77,12 +83,16 @@ func (d *Daemon) memoryKnownLocked() map[string]int {
 }
 
 // memoryNeed is how much memory to set aside for a job on a node, and where the number comes from: what it asked
-// for, what its kind took before, or a guess from its share of the CPUs.
+// for, what its kind took before (on this node, else on any other), or a guess from its share of the CPUs.
 func memoryNeed(r model.Request, known map[string]int, n *nodeLoad, defBudget int) (mb int, from string) {
 	if r.MemoryMB > 0 {
 		return r.MemoryMB, "asked"
 	}
-	if mb := known[memoryKey(r)]; mb > 0 {
+	kind := memoryKey(r)
+	if mb := known[onNode(n.id, kind)]; mb > 0 {
+		return mb, "measured"
+	}
+	if mb := known[kind]; mb > 0 {
 		return mb, "measured"
 	}
 	if r.Kind == model.IO {

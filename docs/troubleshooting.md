@@ -39,6 +39,8 @@
   parentheses in front of a command do not hide it; `timeout N` in front lets it through when N is under a minute.
   `--help` and `--version` always pass, and so do `docker compose up -d` and `up --wait`. A `while`, `until` or `for`
   loop that sleeps counts as polling; one that reads input (`while read`) does not.
+  A loop whose condition is `daleq wait` passes only if it tests for exit 6 (still running) or can leave by itself:
+  `until daleq wait ID --max-wait 110; [ $? -ne 6 ]; do :; done`.
 - **The test guard blocks an edit.** The project (or you) turned it on, and only you can put tests in scope, by
   starting the session with `DALEQ_GUARD_TESTS=off`: see [Test guard](test-guard.md).
 - **Anything else.** `daleq doctor` names what is wrong. The daemon's log is `daemon.log` in [daleq's home](use.md#home),

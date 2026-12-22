@@ -2,6 +2,9 @@ package server
 
 import (
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -200,4 +203,51 @@ func TestJobEndedDuringAnOutageKeepsItsEndTime(t *testing.T) {
 		}
 	}
 	t.Fatal("the coordinator never heard the outcome")
+}
+
+// A cancel stops a job that is still being checked out, where no supervisor sees the cancel file yet, and the job
+// ends as cancelled, not as a failure of the remote.
+func TestCancelStopsACheckout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script as git")
+	}
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("no git")
+	}
+	bin := t.TempDir()
+	started := filepath.Join(bin, "started")
+	script := "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = fetch ]; then sleep 60 & touch '" + started + "'; wait; exit 1; fi; done\nexec '" + real + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	d, _ := coordinatorOnly(t, Config{})
+	far := ownHomeNode(t, d, "far")
+	far.Info = linuxNode("far", 4, nil)
+	far.Info.Hostname = "far-host"
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() { far.Run(stop); close(stopped) }()
+	stopOnce := sync.OnceFunc(func() { close(stop); <-stopped })
+	defer stopOnce()
+	r := req(t, "echo never")
+	r.OriginHost = "near-host"
+	r.Snapshot = &model.Snapshot{Head: "0123456789abcdef0123456789abcdef01234567", Rel: ".", Remote: "/srv/nowhere.git"}
+	v, err := d.Submit(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the fetch to start", func() bool { _, err := os.Stat(started); return err == nil })
+	if _, err := d.Cancel(v.ID); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the cancelled checkout to end", func() bool { s, _ := d.Status(v.ID); return s.State.Terminal() })
+	if s, _ := d.Status(v.ID); s.State != model.Cancelled {
+		t.Fatalf("ended %s (%s), want cancelled", s.State, s.KillReason)
+	}
+	stopOnce()
+	if len(far.Info.Access) > 0 || len(far.fetchFailed) > 0 {
+		t.Fatalf("the cancel was held against the remote: %v", far.Info.Access)
+	}
 }

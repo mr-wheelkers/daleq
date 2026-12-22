@@ -174,3 +174,24 @@ func TestPeakMemoryIsMeasuredAndSetAsideNextTime(t *testing.T) {
 		t.Fatalf("set aside %d MB, the run before took %d", v2.MemoryHeldMB, v.PeakMemoryMB)
 	}
 }
+
+// A job takes another amount of memory on another machine (OS, toolchain, how it is counted): a node plans by its
+// own runs, and by those of other nodes only for a kind of job it never ran.
+func TestMemoryIsRememberedPerNode(t *testing.T) {
+	cwd := "/src/forge"
+	on := func(j *model.Job, node string) *model.Job { j.Node = node; return j }
+	d := &Daemon{jobs: map[string]*model.Job{
+		"1": on(finished(1, "big", cwd, 14025), "pc"),
+		"2": on(finished(2, "big", cwd, 15700), "fedora"),
+		"3": on(finished(3, "big", cwd, 15736), "fedora"),
+		"4": on(finished(4, "big", cwd, 15563), "fedora"), // three later runs elsewhere do not push out pc's own
+		"5": on(finished(5, "docs", cwd, 700), "fedora"),
+	}}
+	known := d.memoryKnownLocked()
+	pc := memNode(32000, 20000, 24)
+	for task, want := range map[string]int{"big": 14025, "docs": 700} {
+		if mb, from := memoryNeed(model.Request{Task: task, Cwd: cwd, Weight: 8}, known, pc, 0); mb != want || from != "measured" {
+			t.Errorf("%s on pc: %d MB (%s), want %d measured", task, mb, from, want)
+		}
+	}
+}

@@ -10,6 +10,9 @@ func TestGroupRSSSumsOneProcessGroup(t *testing.T) {
 	if got := groupRSSMB(out, 100); got != 3 {
 		t.Fatalf("got %d MiB, want 3", got)
 	}
+	if got := groupRSSMB("  7   944\n", 7); got != 1 {
+		t.Fatalf("a group of 944 KiB has %d MiB, want 1: 0 means unknown", got)
+	}
 	if got := groupRSSMB(out, 300); got != 0 {
 		t.Fatalf("an absent group has %d MiB", got)
 	}

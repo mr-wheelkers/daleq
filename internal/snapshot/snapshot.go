@@ -37,8 +37,8 @@ func gitEnv(extra ...string) []string {
 		"GCM_INTERACTIVE=never", "GCM_GUI_PROMPT=false", "GIT_SSH_COMMAND=ssh -o BatchMode=yes", "LC_ALL=C"), extra...)
 }
 
-// fetchTimeout bounds one fetch from a remote.
-const fetchTimeout = 2 * time.Minute
+// stopGrace is how long a checkout's git has to clean up after itself once the checkout is cancelled or out of time.
+const stopGrace = 5 * time.Second
 
 // FullBundleMax is the size of a repository's objects up to which a snapshot carries all of its history, so a
 // node needs no access to the remote at all.
@@ -79,14 +79,44 @@ func gitWith(ctx context.Context, dir string, env, opts []string, args ...string
 	c.Stderr = &stderr
 	out, err := c.Output()
 	if err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if len(msg) > 400 {
-			msg = msg[:400] + "…"
-		}
-		return out, fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, msg)
+		return out, gitError(args, err, stderr.String())
 	}
 	return out, nil
 }
+
+// gitTree is git for a checkout: when ctx ends, git goes with every process it started (a fetch's upload-pack, its
+// ssh), and the checkout does not wait for one that cannot be killed.
+func gitTree(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
+	c := proc.Hidden(exec.Command("git", append([]string{"-C", dir, "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"}, args...)...))
+	c.Env = env
+	var stdout, stderr bytes.Buffer
+	c.Stdout, c.Stderr = &stdout, &stderr
+	err := proc.RunTree(ctx, c, stopGrace)
+	if err == nil {
+		return stdout.Bytes(), nil
+	}
+	if ctx.Err() != nil { // a git left behind may still write to the buffers
+		return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), ctx.Err())
+	}
+	return stdout.Bytes(), gitError(args, err, stderr.String())
+}
+
+func gitError(args []string, err error, stderr string) error {
+	msg := strings.TrimSpace(stderr)
+	if len(msg) > 400 {
+		msg = msg[:400] + "…"
+	}
+	return fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, msg)
+}
+
+// refusedRe matches what git, ssh and HTTP remotes say when this machine may not read a repository or there is none
+// at that address. Git's "make sure you have the correct access rights" is left out: it follows every failure over
+// ssh, a network that is down included.
+var refusedRe = regexp.MustCompile(`(?i)permission denied|access denied|authentication failed|operation not permitted|` +
+	`could not read (username|password)|repository .*not found|not appear to be a git repository|returned error: 40[134]`)
+
+// refused reports whether a failed fetch looks like missing access rather than trouble that passes.
+func refused(msg string) bool { return refusedRe.MatchString(msg) }
 
 // ErrNotGit means the directory is not in a git work tree with a commit: the job can only run where it is.
 var ErrNotGit = errors.New("not in a git repository with a commit")
@@ -234,11 +264,14 @@ func Key(s *model.Snapshot) string {
 // Checkout materialises a snapshot for a job on this node and returns the job's working directory. home is the
 // node's daleq home; logf notes what it does in the job's output.
 // access, when set, is told whether this node could fetch the snapshot's remote, each time it tries.
+// ctx is the only limit on a fetch: catching up with a remote on a slow share can take many minutes, and git starts
+// over after a fetch that was stopped.
 func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store blob.Store, fetch Fetch, logf func(string, ...any),
 	access func(remote string, ok bool)) (string, error) {
 	if err := Validate(s); err != nil {
 		return "", err
 	}
+	git := gitTree // nothing a checkout runs outlives it
 	repo := filepath.Join(home, "repos", Key(s)+".git")
 	env := gitEnv("GIT_ALLOW_PROTOCOL=" + allowProtocols)
 	if _, err := os.Stat(repo); err != nil {
@@ -254,17 +287,26 @@ func Checkout(ctx context.Context, home, jobID string, s *model.Snapshot, store 
 		return err == nil
 	}
 	fetchRemote := func() error {
-		fctx, cancel := context.WithTimeout(ctx, fetchTimeout)
-		defer cancel()
-		logf("fetching %s", s.Remote)
-		_, err := git(fctx, repo, env, "fetch", "-q", "--", s.Remote, "+refs/heads/*:refs/remotes/origin/*")
+		began := time.Now()
+		if ctx.Err() == nil {
+			logf("fetching %s", s.Remote)
+		}
+		_, err := git(ctx, repo, env, "fetch", "-q", "--", s.Remote, "+refs/heads/*:refs/remotes/origin/*")
+		if err != nil && errors.Is(ctx.Err(), context.Canceled) {
+			return fmt.Errorf("cancelled while fetching %s", s.Remote) // says nothing about the remote
+		}
 		if access != nil {
 			access(s.Remote, err == nil)
 		}
-		if err != nil {
+		switch {
+		case err == nil:
+			return nil
+		case ctx.Err() != nil:
+			return fmt.Errorf("fetching %s timed out after %s (the remote is slow or does not answer)", s.Remote, time.Since(began).Round(time.Second))
+		case refused(err.Error()):
 			return fmt.Errorf("could not fetch %s on this node (no access? give it credentials, or submit with --here): %w", s.Remote, err)
 		}
-		return nil
+		return fmt.Errorf("could not fetch %s on this node: %w", s.Remote, err)
 	}
 	if s.Bundle != "" && !have() {
 		path, err := ensureBlob(store, fetch, s.Bundle)
