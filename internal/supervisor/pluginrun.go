@@ -64,7 +64,7 @@ func (e *pluginEnv) Exec(ctx context.Context, argv []string, opt plugin.ExecOpti
 	for k, v := range opt.Env {
 		env[k] = v
 	}
-	cmd.Env = buildEnv(e.spec.Path, env)
+	cmd.Env = cpuShareEnv(buildEnv(e.spec.Path, env), e.spec.CPUs)
 	e.s.note("$ %s", strings.Join(argv, " "))
 	r := e.s.exec(cmd, w)
 	out := plugin.ExecResult{ExitCode: r.Code, FailHit: r.FailHit, Duration: r.Duration, Output: string(r.Output)}

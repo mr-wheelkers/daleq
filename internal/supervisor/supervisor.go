@@ -12,7 +12,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"regexp"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,6 +62,9 @@ type Spec struct {
 	// Kind is the job's kind, "io" for one that mostly waits. On macOS every other job is started with application
 	// policy (proc.AppPolicy), unless its env sets DALEQ_APP_POLICY=0.
 	Kind string `json:"kind,omitempty"`
+	// CPUs is the job's share of the node's CPU budget (its weight), 0 when it has none (io jobs, older daemons).
+	// The command is told it: see cpuShareEnv.
+	CPUs int `json:"cpus,omitempty"`
 }
 
 // Options tune a run; tests shorten the intervals.
@@ -349,10 +354,11 @@ func (s *session) exec(cmd *exec.Cmd, w watch) stepResult {
 	ticker := time.NewTicker(s.opt.Tick)
 	defer ticker.Stop()
 	var (
-		res     stepResult
-		killAt  time.Time
-		waitErr error
-		ready   bool
+		res        stepResult
+		killAt     time.Time
+		lastMemory time.Time
+		waitErr    error
+		ready      bool
 	)
 	stop := func(state model.State, why string) {
 		if res.Outcome != "" {
@@ -409,6 +415,12 @@ loop:
 			if !killAt.IsZero() && now.After(killAt) {
 				proc.Kill(pid)
 				killAt = time.Time{}
+			}
+			if now.Sub(lastMemory) >= time.Second {
+				lastMemory = now
+				if mb := proc.TreeMemoryMB(pid); mb > s.st.PeakMemoryMB {
+					s.st.PeakMemoryMB = mb
+				}
 			}
 			if now.Sub(s.lastStatus) >= s.opt.StatusEvery {
 				s.writeStatus()
@@ -524,7 +536,7 @@ func Run(paths store.Paths, id string, opt Options) error {
 		return fail(err)
 	}
 	cmd.Dir = spec.Cwd
-	cmd.Env = buildEnv(spec.Path, spec.Env)
+	cmd.Env = cpuShareEnv(buildEnv(spec.Path, spec.Env), spec.CPUs)
 	r := s.exec(cmd, w)
 	if r.StartErr != nil {
 		return fail(fmt.Errorf("start: %w", r.StartErr))
@@ -577,6 +589,42 @@ func buildEnv(path string, extra map[string]string) []string {
 	}
 	for k, v := range extra {
 		env = append(env, k+"="+v)
+	}
+	return env
+}
+
+// cpuShareEnv tells a job how much of the machine it was given. The scheduler counts a job's weight against the
+// node's CPU budget, but a build tool that is not told starts one compiler per core in every job: three jobs of
+// weight 8 on 24 cores then run 72 compilers and linkers, and their memory adds up the same way.
+//
+// DALEQ_CPUS is always set (1 for a job that named no weight). The variables build tools read themselves are set
+// only for a share of 2 or more, because 1 is also what a job gets that never said how much it uses, and one
+// compiler at a time would cripple it. A variable the job or the machine already sets is left alone.
+func cpuShareEnv(env []string, cpus int) []string {
+	if cpus <= 0 {
+		return env
+	}
+	has := map[string]bool{}
+	for _, kv := range env {
+		if i := strings.IndexByte(kv, '='); i > 0 {
+			k := kv[:i]
+			if runtime.GOOS == "windows" {
+				k = strings.ToUpper(k)
+			}
+			has[k] = true
+		}
+	}
+	n := strconv.Itoa(cpus)
+	add := func(k, v string) {
+		if !has[k] {
+			env = append(env, k+"="+v)
+		}
+	}
+	add("DALEQ_CPUS", n)
+	if cpus >= 2 {
+		add("CARGO_BUILD_JOBS", n)
+		add("CMAKE_BUILD_PARALLEL_LEVEL", n)
+		add("MAKEFLAGS", "-j"+n)
 	}
 	return env
 }

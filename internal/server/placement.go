@@ -32,9 +32,12 @@ type nodeLoad struct {
 	live        bool
 	lastSync    time.Time // when it last synced (zero for the coordinator's own node)
 	cpu, io     int
-	mem         int
+	mem         int // MiB set aside for the jobs running there
+	jobs        int // jobs running there
+	started     int // MiB set aside for jobs that just started: not yet in the node's own count of free memory
 	cpuReserved bool
 	reservedFor string // the job the node's CPU is held for
+	memFor      string // the job the node's memory is held for: nothing else starts there
 }
 
 func (n *nodeLoad) budget(def int) int {
@@ -294,6 +297,7 @@ func (d *Daemon) usageByNode(nodes []*nodeLoad) (map[string]*nodeLoad, map[strin
 		byID[n.id] = n
 	}
 	locks := map[string]*lockState{}
+	now := d.Now()
 	for _, j := range d.jobs {
 		if j.State != model.Running && j.State != model.Ready {
 			continue
@@ -304,7 +308,12 @@ func (d *Daemon) usageByNode(nodes []*nodeLoad) (map[string]*nodeLoad, map[strin
 			} else {
 				n.cpu += j.Request.Weight
 			}
-			n.mem += j.Request.MemoryMB
+			n.mem += memoryHeld(j)
+			n.jobs++
+			// A job that just started has not taken its memory yet: the node still counts that as free.
+			if j.StartedAt != nil && now.Sub(*j.StartedAt) < memorySettle {
+				n.started += max(0, memoryHeld(j)-j.PeakMemoryMB)
+			}
 		}
 		takeLocksOn(j.Node, j.Request.Locks, locks)
 	}
@@ -322,6 +331,12 @@ func (d *Daemon) scheduleLocked() {
 	starving := func(j *model.Job) bool {
 		return now.Sub(j.SubmittedAt) >= time.Duration(d.Config.StarvationMin)*time.Minute
 	}
+	known := d.memoryKnownLocked()
+	type need struct {
+		mb   int
+		from string
+	}
+	needs := map[string]need{} // node → what the job being placed needs there
 	waiting := map[string]string{}
 	if t := d.movingLocked(); t != "" { // handing the role on: nothing new starts here
 		for _, j := range d.queueLocked(now) {
@@ -406,8 +421,17 @@ func (d *Daemon) scheduleLocked() {
 				}
 				continue
 			}
-			if r.MemoryMB > 0 && n.info.MemoryMB > 0 && n.mem+r.MemoryMB > n.info.MemoryMB {
-				why = fmt.Sprintf("waiting for memory on %s (%d of %d MB in use)", n.id, n.mem, n.info.MemoryMB)
+			if n.memFor != "" {
+				why = "memory held for " + n.memFor + ", which waited longer, on " + n.id
+				continue
+			}
+			mb, from := memoryNeed(r, known, n, d.Config.CPUBudget)
+			needs[n.id] = need{mb, from}
+			if wait := d.memoryWait(n, r, mb, from); wait != "" {
+				why = wait
+				if starving(j) {
+					n.memFor = j.ID // let the node drain for this one
+				}
 				continue
 			}
 			var score float64
@@ -453,13 +477,18 @@ func (d *Daemon) scheduleLocked() {
 		if len(r.Resources) > 0 {
 			d.leaseLocked(j, best.id)
 		}
+		if d.Config.Memory != "off" {
+			j.MemoryHeldMB = needs[best.id].mb
+		}
 		d.startLocked(j, best.id, now)
 		if r.Kind == model.IO {
 			best.io++
 		} else {
 			best.cpu += j.Request.Weight
 		}
-		best.mem += r.MemoryMB
+		best.mem += memoryHeld(j)
+		best.started += memoryHeld(j)
+		best.jobs++
 		takeLocksOn(best.id, r.Locks, held)
 	}
 	d.waiting = waiting

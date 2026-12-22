@@ -229,14 +229,18 @@ type Job struct {
 	CancelRequested bool       `json:"cancel_requested,omitempty"`
 	// LeaseLapsed: the coordinator orphaned the job because its node stopped reporting, not because the job was
 	// seen to die. Such a job is taken back when the node returns and still runs it.
-	LeaseLapsed bool              `json:"lease_lapsed,omitempty"`
-	Node        string            `json:"node,omitempty"` // the node it was started on
-	Notify      *NotifyState      `json:"notify,omitempty"`
-	CheckIn     *CheckInState     `json:"check_in,omitempty"`
-	Slots       []SlotRef         `json:"slots,omitempty"`   // leased while running
-	Result      json.RawMessage   `json:"result,omitempty"`  // a plugin job's result
-	Outputs     map[string]Output `json:"outputs,omitempty"` // declared outputs, kept as blobs
-	Events      []Event           `json:"events"`
+	LeaseLapsed bool `json:"lease_lapsed,omitempty"`
+	// PeakMemoryMB is the most memory the job held at once (see Status). MemoryHeldMB is what the scheduler set
+	// aside for it when it started: what it asked for, what its kind of job took before, or a guess.
+	PeakMemoryMB int               `json:"peak_memory_mb,omitempty"`
+	MemoryHeldMB int               `json:"memory_held_mb,omitempty"`
+	Node         string            `json:"node,omitempty"` // the node it was started on
+	Notify       *NotifyState      `json:"notify,omitempty"`
+	CheckIn      *CheckInState     `json:"check_in,omitempty"`
+	Slots        []SlotRef         `json:"slots,omitempty"`   // leased while running
+	Result       json.RawMessage   `json:"result,omitempty"`  // a plugin job's result
+	Outputs      map[string]Output `json:"outputs,omitempty"` // declared outputs, kept as blobs
+	Events       []Event           `json:"events"`
 }
 
 // AddEvent appends a timestamped history line.
@@ -260,6 +264,9 @@ type Status struct {
 	Progress       *Progress  `json:"progress,omitempty"` // plugin jobs: counted work in the current phase
 	KillReason     string     `json:"kill_reason,omitempty"`
 	Error          string     `json:"error,omitempty"` // could not start the command
+	// PeakMemoryMB is the most memory the command and everything it started held at once, in MiB, as far as the
+	// supervisor saw (0 = not measured).
+	PeakMemoryMB int `json:"peak_memory_mb,omitempty"`
 }
 
 // Progress is a real count of work a running job has done, e.g. tests 37/120 or targets 3/5. It is only ever

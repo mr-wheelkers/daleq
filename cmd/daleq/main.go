@@ -1477,6 +1477,9 @@ func printView(w io.Writer, v model.View, withTail bool) {
 			}
 		}
 	}
+	if v.PeakMemoryMB > 0 {
+		fmt.Fprintf(w, "  memory: %d MB at most\n", v.PeakMemoryMB)
+	}
 	if v.LogDropped > 0 {
 		fmt.Fprintf(w, "  output: %d bytes, %d dropped from the middle by the log cap (daleq logs %s)\n", v.LogSize, v.LogDropped, v.ID)
 	} else {

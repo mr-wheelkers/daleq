@@ -51,6 +51,9 @@ type Config struct {
 	// LostGraceSec is how long the jobs of a lost node stay running in the coordinator's records, waiting for the
 	// node to report again, before they end as orphaned; default 300, -1 = they end with the lease.
 	LostGraceSec int `json:"lost_grace_sec,omitempty"`
+	// Memory "off" stops the scheduler from holding jobs back for memory it measured or guessed; what a job asks
+	// for with --memory is still counted.
+	Memory string `json:"memory,omitempty"`
 	// NoLocalNode leaves running jobs to nodes started separately (`daleq node`); the daemon only coordinates.
 	NoLocalNode bool `json:"no_local_node,omitempty"`
 	MaxLogMB    int  `json:"max_log_mb,omitempty"` // per-job output cap, keeping head and tail; default 200, -1 = no cap
@@ -688,6 +691,9 @@ func (d *Daemon) startLocked(j *model.Job, node string, now time.Time) {
 	spec := supervisor.Spec{Cmd: r.Cmd, Cwd: r.Cwd, Env: r.Env, Kind: string(r.Kind), TimeoutSec: r.TimeoutSec, IdleTimeoutSec: *r.IdleTimeoutSec,
 		FailOn: r.FailOn, ReadyOn: r.ReadyOn, OkExit: r.OkExit, Path: r.Path, Plugin: r.Plugin, Args: r.Args, Shell: r.Shell}
 	spec.ReadyHTTP, spec.ReadyTCP, spec.ReadyCmd, spec.ReadyHosts = r.ReadyHTTP, r.ReadyTCP, r.ReadyCmd, d.Config.ReadyHosts
+	if r.Kind != model.IO {
+		spec.CPUs = max(r.Weight, 1)
+	}
 	if d.Config.MaxLogMB > 0 {
 		spec.LogCapBytes = int64(d.Config.MaxLogMB) << 20
 	}
