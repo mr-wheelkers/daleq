@@ -56,6 +56,7 @@ type NodeInfo struct {
 	Caps      map[string]string `json:"caps,omitempty"`       // capability → version (capability.Detect)
 	CapsKnown bool              `json:"caps_known,omitempty"` // detection has run (until then, needs wait)
 	MemoryMB  int               `json:"memory_mb,omitempty"`
+	FreeMB    int               `json:"free_mb,omitempty"` // memory free right now (0 = not measured)
 	Tags      []string          `json:"tags,omitempty"`
 	Pools     []NodePool        `json:"pools,omitempty"` // the node's plugin pools, with its own plugin config
 	// Access learned from real use: "git:host/path" → whether the last fetch from that remote worked here.
@@ -311,6 +312,9 @@ func (d *Daemon) applyReportLocked(j *model.Job, r NodeReport, now time.Time) {
 	}
 	if st := r.Status; st != nil {
 		d.live[j.ID] = &liveInfo{lastOutput: st.LastOutputAt, phase: st.Phase, progress: st.Progress}
+		if st.PeakMemoryMB > j.PeakMemoryMB {
+			j.PeakMemoryMB = st.PeakMemoryMB // saved with the job's next change, at the latest when it ends
+		}
 		if st.State.Terminal() {
 			reason := st.KillReason
 			if st.Error != "" {
@@ -614,6 +618,7 @@ type NodeAgent struct {
 
 	detected    chan nodeCaps
 	lastDetect  time.Time
+	lastFree    time.Time            // when free memory was last measured
 	learned     chan learned         // access found out by checkouts
 	fetchFailed map[string]time.Time // when a fetch from a remote last failed here
 	packing     map[string]bool      // packing declared outputs of a job that succeeded
@@ -899,6 +904,10 @@ func (a *NodeAgent) refreshInfo() {
 	}
 	if !a.Detect {
 		return
+	}
+	if time.Since(a.lastFree) >= 3*time.Second {
+		a.lastFree = time.Now()
+		a.Info.FreeMB = proc.FreeMemoryMB()
 	}
 	if a.detected == nil {
 		a.detected = make(chan nodeCaps, 1)

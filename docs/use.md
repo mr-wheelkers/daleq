@@ -57,7 +57,34 @@ job, keeping head and tail; `-1` = no cap), `lease_ttl_sec` (120), `lease_lapse_
 probes may reach; none), `discovery` (`"off"`: do not ask or answer on the local network where a cluster's coordinator is; see
 [cluster.md](cluster.md)), `updates` (`"off"`: as a node, refuse the updates its coordinator offers; see
 [cluster.md](cluster.md)), and for a [cluster](cluster.md)'s coordinator `state_every_sec` (300)
-and `max_blob_mb` (4096, the largest blob a member may upload).
+and `max_blob_mb` (4096, the largest blob a member may upload), and `memory` (`"off"`: do not hold jobs back for
+memory daleq measured or guessed; see below).
+
+## CPU share and memory
+
+**A job is told its share of the CPUs.** `--weight N` is how many of the node's CPU units a cpu job counts for, and
+daleq sets `DALEQ_CPUS=N` in its environment. For a weight of 2 or more it also sets what build tools read:
+`CARGO_BUILD_JOBS=N`, `CMAKE_BUILD_PARALLEL_LEVEL=N` and `MAKEFLAGS=-jN`. Without that, every job starts one
+compiler per core: three jobs of weight 8 on 24 cores run 72 compilers and linkers at once, and their memory adds
+up the same way. So give a build the weight it should really use. A variable the job or the machine already sets
+is left alone, and a job of weight 1 (the default) gets only `DALEQ_CPUS`, since 1 is also what a job has that
+never said how much it uses.
+
+**Memory is measured, not asked for.** Nobody knows in advance what a build takes, so daleq measures: each job's
+supervisor records the most memory the command and everything it started held at once (`daleq status` shows
+`memory: N MB at most`), and each node reports how much memory it has free (`daleq cluster status`). The next job of
+the same kind (the same task, or the same command, of the same project) has the largest of its last three runs
+set aside for it. A kind of job that never ran is guessed at 1 GB per CPU unit, and `--memory MB` overrides both.
+A job is held back, with the reason in `daleq status`, while
+
+- the memory set aside for the jobs running on the node, plus its own, would pass 90% of the node's memory, or
+- the node has less free right now than the job took before, or than a tenth of its memory.
+
+daleq only ever holds a job back for memory; it never stops a running one. A node with no job running always
+takes the next one, so a job that takes more than the machine has still runs, alone. A job that has waited past
+`starvation_minutes` gets the node to itself: nothing else starts there until it has. On Windows the peak is exact
+(the Job Object counts it); on Linux and macOS the supervisor looks once a second, so a spike shorter than that
+can be missed.
 
 ## Build folders
 

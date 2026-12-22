@@ -68,6 +68,9 @@ func nodesCmd(cl client.Client, args []string, stdout io.Writer) (int, error) {
 		if len(n.Caps) > 0 {
 			fmt.Fprintf(stdout, "%-20s has %s\n", "", strings.Join(capability.Sorted(n.Caps), ", "))
 		}
+		if n.FreeMB > 0 && n.MemoryMB > 0 && !n.Lost {
+			fmt.Fprintf(stdout, "%-20s memory %d of %d MB free\n", "", n.FreeMB, n.MemoryMB)
+		}
 		if len(n.Tags) > 0 {
 			fmt.Fprintf(stdout, "%-20s tags %s\n", "", strings.Join(n.Tags, ", "))
 		}
