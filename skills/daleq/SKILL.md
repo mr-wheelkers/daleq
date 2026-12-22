@@ -73,7 +73,7 @@ tool's ignore option.
 
 | situation | options |
 | --- | --- |
-| build / test suite | `kind: cpu`, `weight` 2–4 for heavy builds, 1 for lint/unit tests |
+| build / test suite | `kind: cpu`; `weight` = the number of cores it should use (the build tool is told: `CARGO_BUILD_JOBS`, `MAKEFLAGS`, `DALEQ_CPUS`), e.g. a third of the machine for a heavy build so three can run; 1 for lint/unit tests |
 | download, install, API polling | `kind: io` |
 | dev server, emulator, anything you use while it runs | `kind: io`, `ready_on: "listening on|ready in"`, then `daleq_wait` with `until_ready: true`; `daleq_cancel` when done. Without `timeout_sec` it runs until it is not needed (daleq asks after an hour, below); with one (up to `timeout_sec: 21600`) the wall clock stops it even when ready. `stops_at` in the result says when |
 | server that logs nothing reliable, or logs "listening" before it answers | a ready probe instead of, or beside, `ready_on` (the first to pass counts; `ready_by` in the result names it): `ready_http: "http://localhost:3000/health"` (2xx/3xx), `ready_tcp: "localhost:5432"`, or `ready_cmd: "pg_isready -q"` (exit 0; same shell, cwd and env as `cmd`). HTTP and TCP probes reach only this machine; for another host use `ready_cmd` |
