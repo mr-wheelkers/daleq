@@ -19,7 +19,7 @@ func groupRSSMB(out string, pgid int) int {
 			kb += n
 		}
 	}
-	return int(kb >> 10)
+	return int((kb + 1<<10 - 1) >> 10) // rounded up: 0 means unknown, not small
 }
 
 // vmStatFreeMB reads vm_stat's output: "Mach Virtual Memory Statistics: (page size of 16384 bytes)" and lines

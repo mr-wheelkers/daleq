@@ -40,7 +40,7 @@ func TreeMemoryMB(pid int) int {
 			pages += rss
 		}
 	}
-	return int(pages * int64(os.Getpagesize()) >> 20)
+	return int((pages*int64(os.Getpagesize()) + 1<<20 - 1) >> 20) // rounded up: 0 means unknown, not small
 }
 
 // FreeMemoryMB is the memory this machine can still hand out without swapping (MemAvailable), in MiB; 0 when
